@@ -151,7 +151,13 @@ impl Loaded {
         let name = folder_name(project.path.as_deref()?);
         let of = |memory: &&Memory| {
             let folder = memory.path.parent().and_then(Path::file_name);
-            folder.is_some_and(|folder| folder.eq_ignore_ascii_case(&name))
+            folder.is_some_and(|folder| {
+                if self.data.case_sensitive_projects {
+                    folder == name.as_str()
+                } else {
+                    folder.eq_ignore_ascii_case(&name)
+                }
+            })
         };
         self.data.memories.iter().find(of)
     }

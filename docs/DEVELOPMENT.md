@@ -18,18 +18,7 @@ cargo test --locked --no-fail-fast
 
 The debug executable is `target/debug/kleaner.exe` on Windows and `target/debug/kleaner` on Linux. For an optimized build run `cargo build --release --locked` and look in `target/release`. A local Linux build may require the build host's glibc version.
 
-On Windows expect the ordinary tests to pass. The Linux baseline has 92 passes and eight known failures. Compare names as well as counts. Keep running the full suite while these are open.
-
-```text
-claude::tests::only_the_project_paths_are_read_from_the_settings_file
-plan::tests::a_purge_plan_has_the_files_of_the_memory
-plan::tests::a_shared_folder_keeps_the_other_project_and_the_memory
-plan::tests::purge_follows_its_dry_run
-plan::tests::the_users_own_files_block_a_deletion_and_a_purge
-ui::screen::tests::projects_without_sessions_are_listed_apart_and_cannot_be_selected
-ui::screen::tests::the_filter_of_a_project_that_is_gone_stays_and_can_be_cleared
-ui::screen::tests::the_smallest_window_shows_three_rows
-```
+Expect all ordinary tests to pass on both platforms. The Linux baseline is 105 passed and 0 failed.
 
 ## Check Windows from Linux
 
@@ -51,6 +40,7 @@ Use disposable homes and temporary directories for all tests. Never use real Cla
 (
   set -eu
   base=$(mktemp -d)
+  trap 'rm -rf -- "$base"' EXIT
   export HOME="$base/home" CLAUDE_CONFIG_DIR="$base/claude" CODEX_HOME="$base/codex"
   export CODEX_SQLITE_HOME="$CODEX_HOME" CLAUDE_CODE_TMPDIR="$base/claude-tmp"
   export TMPDIR="$base/tmp" TEMP="$base/tmp" TMP="$base/tmp"

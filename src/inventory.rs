@@ -30,6 +30,7 @@ pub struct ProviderData {
     pub codex_state: codex::State,
     pub unassigned: Vec<Kept>,
     pub memories: Vec<Memory>,
+    pub case_sensitive_projects: bool,
     pub notes: Vec<&'static str>,
     /// Programs of the provider, which can have sessions open.
     pub running: Vec<Running>,
@@ -159,6 +160,7 @@ impl Found {
             codex_state: state,
             unassigned: inventory.unassigned,
             memories: inventory.memories,
+            case_sensitive_projects: inventory.case_sensitive_projects,
             notes: inventory.notes,
             running: processes.running(provider),
             blocked: inventory.blocked,
@@ -192,7 +194,7 @@ fn folder_missing(path: &Path) -> Option<bool> {
         .then(|| fs::metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound))
 }
 
-/// One project for all spellings of an entry. Only paths with a drive letter.
+/// One project for all spellings of an absolute entry. Windows requires a drive letter.
 fn without_sessions(entries: &[String], projects: &[Project]) -> Vec<Project> {
     let known = |id: &str| {
         projects
@@ -202,10 +204,11 @@ fn without_sessions(entries: &[String], projects: &[Project]) -> Vec<Project> {
     let mut found = BTreeMap::new();
     for entry in entries {
         let path = purge_path(Path::new(entry));
-        let drive = matches!(path.components().next(),
+        let supported = !cfg!(windows)
+            || matches!(path.components().next(),
             Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_)));
         let id = key(&path);
-        if path.is_absolute() && drive && !known(&id) {
+        if path.is_absolute() && supported && !known(&id) {
             found.entry(id).or_insert_with(|| Project {
                 folder_missing: folder_missing(&path),
                 path: Some(path),

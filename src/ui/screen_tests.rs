@@ -272,7 +272,7 @@ fn the_filter_of_a_project_that_is_gone_stays_and_can_be_cleared() {
     app.tabs[0].filter.project = Some(filter);
     let [mut codex, claude] = fixture.collect();
     // Another project is still there.
-    codex.projects[0].path = Some(PathBuf::from("D:\\another"));
+    codex.projects[0].path = Some(fixture.path("another"));
     show(&mut app, [codex, claude]);
     let mut harness = harness(app, 680.0);
     harness.run();
@@ -297,8 +297,21 @@ fn the_filter_of_a_project_that_is_gone_stays_and_can_be_cleared() {
     // The footer counts the projects of what is selected.
     harness.get_by_label("Select all").click();
     harness.run();
-    ask(&mut harness, "About these actions");
-    harness.get_by_label("Selected: 2 sessions in 1 project.");
+    #[cfg(windows)]
+    {
+        ask(&mut harness, "About these actions");
+        harness.get_by_label("Selected: 2 sessions in 1 project.");
+    }
+    #[cfg(not(windows))]
+    {
+        harness.get_by_label_contains("2 selected ·");
+        let app = harness.state();
+        assert_eq!(
+            app.tabs[0].selected_projects(app.loaded[0].as_ref().unwrap()),
+            1
+        );
+        assert!(harness.query_by_label("About these actions").is_none());
+    }
 }
 
 #[test]
@@ -491,7 +504,13 @@ fn projects_without_sessions_are_listed_apart_and_cannot_be_selected() {
         .get_by_label_contains("Details of tiny")
         .rect()
         .bottom();
+    #[cfg(windows)]
     let bar = harness.get_by_label("Delete selected").rect().top();
+    #[cfg(not(windows))]
+    let bar = harness
+        .get_by_label("1 selected hidden by the filter")
+        .rect()
+        .top();
     assert!(bottom <= bar, "{bottom} {bar}");
     harness.set_size(egui::vec2(680.0, 680.0));
     harness.run();
@@ -502,17 +521,39 @@ fn projects_without_sessions_are_listed_apart_and_cannot_be_selected() {
     harness.run();
     assert!(harness.query_by_label("Delete all sessions").is_none());
     let purge = "Purge project data and memory";
-    let right = harness
-        .get_all_by_label(purge)
-        .last()
-        .unwrap()
-        .rect()
-        .right();
-    assert!(right <= 680.0);
+    #[cfg(not(windows))]
+    {
+        assert!(harness.query_by_label(purge).is_none());
+        assert!(harness.query_by_label("Delete selected").is_none());
+        let copy = harness.get_by_label("Copy project path");
+        assert!(copy.rect().right() <= 680.0);
+    }
+    #[cfg(windows)]
+    {
+        let right = harness
+            .get_all_by_label(purge)
+            .last()
+            .unwrap()
+            .rect()
+            .right();
+        assert!(right <= 680.0);
+    }
     let loaded = harness.state().loaded[1].as_ref().unwrap();
     let project = view::project_key(&loaded.data.without_sessions[0]);
     let details = view::details(loaded, &Chosen::Project(project)).unwrap();
     assert!(format!("{:?}", details.sections).contains("Project memory"));
+
+    #[cfg(target_os = "linux")]
+    {
+        fixture.settings(&[&shown("old app"), &shown("Old app")]);
+        let [_, mut data] = fixture.collect();
+        data.case_sensitive_projects = true;
+        let loaded = Loaded::new(data);
+        let projects = &loaded.data.without_sessions;
+        assert_eq!(projects.len(), 2);
+        assert_eq!(loaded.memory_size(&projects[0]), 0);
+        assert_eq!(loaded.memory_size(&projects[1]), 2048);
+    }
 
     // The reason, if they are unknown.
     write(&fixture.home(".claude.json"), "{");
@@ -664,7 +705,13 @@ fn the_smallest_window_shows_three_rows() {
     assert!(again.right() <= 680.0, "{again}");
     let blocked = harness.get_by_label_contains("Sessions that are or may be open");
     assert!(blocked.rect().right() <= again.left());
+    #[cfg(windows)]
     let footer = harness.get_by_label("Delete selected").rect().top();
+    #[cfg(not(windows))]
+    let footer = {
+        assert!(harness.query_by_label("Delete selected").is_none());
+        harness.get_by_label("0 selected").rect().top()
+    };
     let rows = harness.get_all_by_label_contains("Details of");
     let whole = rows.filter(|row| row.rect().bottom() < footer).count();
     assert!(whole >= 3, "{whole} rows");

@@ -329,8 +329,8 @@ const THESE_STAY: &str = "These stay, because they may belong to ";
 /// other projects, and `None` if it says anything else.
 fn nothing_left(output: &run::Output, project: &Path, roots: &[Root]) -> Option<Vec<String>> {
     let home = ready_root(roots, RootKind::ClaudeHome)?;
-    // Claude Code shows `\`, whatever it was given.
-    let native = |text: &str| text.replace('/', "\\");
+    // On Windows Claude Code shows `\`, whatever it was given.
+    let native = |text: &str| text.replace('/', std::path::MAIN_SEPARATOR_STR);
     let (shown, home) = (project.display(), home.display());
     let expected = format!("No Claude Code project data found for {shown} under {home}.");
     if !matches!(output.outcome, Outcome::Exited(1))

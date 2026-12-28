@@ -106,6 +106,8 @@ pub struct Inventory {
     /// Data that belongs to no listed session.
     pub unassigned: Vec<Kept>,
     pub memories: Vec<Memory>,
+    /// Whether Claude's projects directory is known to distinguish case.
+    pub case_sensitive_projects: bool,
     /// What the inventory could not see.
     pub notes: Vec<&'static str>,
     /// Why nothing may be deleted, with or without a session.

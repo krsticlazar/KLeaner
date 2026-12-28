@@ -141,6 +141,10 @@ pub fn inventory(env: Env, roots: &[Root], transcripts: &mut Memo<Transcript>) -
         out.notes.push("the projects folder cannot be read");
         Vec::new()
     });
+    #[cfg(target_os = "linux")]
+    {
+        out.case_sensitive_projects = case_sensitive_projects(&projects);
+    }
     // Such a folder can hold a second transcript of any session.
     const HIDDEN: &str = "a project folder cannot be read";
     for project in projects {
@@ -264,6 +268,30 @@ pub fn inventory(env: Env, roots: &[Root], transcripts: &mut Memo<Transcript>) -
     out
 }
 
+/// A Linux directory can ignore case. Check an existing name without creating a probe file.
+/// If the result is unclear, keep blocking purges that might remove shared memory.
+#[cfg(target_os = "linux")]
+fn case_sensitive_projects(projects: &[Entry]) -> bool {
+    let Some(entry) = projects.iter().find(|entry| {
+        entry.is_dir()
+            && entry.name.is_ascii()
+            && entry.name.bytes().any(|b| b.is_ascii_alphabetic())
+    }) else {
+        return false;
+    };
+    let mut other = entry.name.to_ascii_lowercase();
+    if other == entry.name {
+        other.make_ascii_uppercase();
+    }
+    if projects.iter().any(|p| p.name == other) {
+        return true;
+    }
+    // The original must still exist when the alternate spelling is missing.
+    store::entry_metadata(&entry.path.with_file_name(other))
+        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        && store::entry_metadata(&entry.path).is_ok_and(|m| m.is_dir())
+}
+
 /// Adds the sessions of one folder below `projects`. Similar project paths can share it.
 fn scan_project(
     reader: &mut Reader,
@@ -292,7 +320,7 @@ fn scan_project(
         session.name = transcript.name;
         session.created = transcript.created;
         session.blocked = transcript.blocked;
-        match project(&transcript.cwds, folder) {
+        match project(&transcript.cwds, folder, out.case_sensitive_projects) {
             Ok(cwd) => session.cwd = Some(cwd),
             Err(reason) => block(&mut session, reason),
         }
@@ -579,7 +607,7 @@ fn title(text: Option<String>) -> Option<String> {
 
 /// The project comes from the working folders in the transcript. The folder below `projects` only
 /// helps to choose between several, because `my-app` and `my_app` share one.
-fn project(cwds: &[PathBuf], folder: &str) -> Result<PathBuf, &'static str> {
+fn project(cwds: &[PathBuf], folder: &str, case_sensitive: bool) -> Result<PathBuf, &'static str> {
     if cwds.is_empty() {
         return Err("its transcript does not name a project folder");
     }
@@ -589,7 +617,7 @@ fn project(cwds: &[PathBuf], folder: &str) -> Result<PathBuf, &'static str> {
     // The session may have moved into a subfolder of its project.
     let mut matches: Vec<&Path> = Vec::new();
     for path in cwds.iter().flat_map(|cwd| cwd.ancestors()) {
-        if folder_name(path).eq_ignore_ascii_case(folder)
+        if same_folder_name(&folder_name(path), folder, case_sensitive)
             && !matches.iter().any(|known| key(known) == key(path))
         {
             matches.push(path);
@@ -599,6 +627,14 @@ fn project(cwds: &[PathBuf], folder: &str) -> Result<PathBuf, &'static str> {
         ([only], _) => Ok(only.to_path_buf()),
         ([], [only]) => Ok(only.clone()),
         _ => Err("its transcript names several project folders"),
+    }
+}
+
+pub fn same_folder_name(a: &str, b: &str, case_sensitive: bool) -> bool {
+    if case_sensitive {
+        a == b
+    } else {
+        a.eq_ignore_ascii_case(b)
     }
 }
 
@@ -1021,7 +1057,7 @@ mod tests {
         let folder = folder_name(&app);
         let project = |cwds: &[&PathBuf], folder: &str| {
             let cwds: Vec<_> = cwds.iter().map(|cwd| cwd.to_path_buf()).collect();
-            super::project(&cwds, folder).ok()
+            super::project(&cwds, folder, !cfg!(windows)).ok()
         };
         assert_eq!(project(&[&app, &sub, &other], &folder), Some(app.clone()));
         assert_eq!(project(&[&sub], &folder), Some(app));
@@ -1031,6 +1067,21 @@ mod tests {
         assert_eq!(project(&[], &folder), None);
         assert_eq!(project(&[&"relative".into()], "relative"), None);
         assert_eq!(folder_name(Path::new("D:\\a č東.b")), "D--a----b");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_the_exact_case_identifies_a_project_on_case_sensitive_storage() {
+        let cwds = [
+            PathBuf::from("/work/App/sub"),
+            PathBuf::from("/work/app/sub"),
+        ];
+        let folder = folder_name(Path::new("/work/App"));
+        assert_eq!(
+            project(&cwds, &folder, true).unwrap(),
+            Path::new("/work/App")
+        );
+        assert!(project(&cwds, &folder, false).is_err());
     }
 
     #[test]
@@ -1156,7 +1207,8 @@ mod tests {
         fs::create_dir(&home).unwrap();
         let text = r#"{"token": "SECRET", "projects": {"D:/b": {"env": "SECRET"}, "d:/b": 1}}"#;
         fs::write(temp.path().join(".claude.json"), text).unwrap();
-        let default = || entries(&roots(&env(&[("USERPROFILE", temp.path())])));
+        let profile = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let default = || entries(&roots(&env(&[(profile, temp.path())])));
         let custom = || entries(&roots(&env(&[("CLAUDE_CONFIG_DIR", &home)])));
         assert_eq!(default().unwrap(), ["D:/b", "d:/b"]);
         // With the variable, the file is in the folder.

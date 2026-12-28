@@ -2,7 +2,7 @@
 //! planner works on a fresh inventory, and the only function that looks at the disk is `check_paths`.
 
 use crate::{
-    claude::folder_name,
+    claude::{folder_name, same_folder_name},
     codex,
     inventory::{ProviderData, key},
     model::{
@@ -1114,9 +1114,12 @@ fn unexplained(line: &str) -> Option<String> {
     (!explained).then(|| line.replace(char::is_control, "\u{fffd}"))
 }
 
-/// How a project is named to `claude purge`. For `d:`, its dry run lists one data folder twice, and
-/// its answers always have `\`. A purge with `D:` also takes what is recorded with `d:`.
+/// How a project is named to `claude purge`. On Windows, for `d:`, its dry run lists one data
+/// folder twice and always uses `\`. A purge with `D:` also takes what is recorded with `d:`.
 pub fn purge_path(path: &Path) -> PathBuf {
+    if !cfg!(windows) {
+        return path.into();
+    }
     let Some(text) = path.to_str() else {
         return path.into();
     };
@@ -1177,7 +1180,7 @@ fn purge(
     }
     let one = |reason: String| vec![reason];
     // Its data would go too.
-    let inside = key(path) + "\\";
+    let inside = key(path) + std::path::MAIN_SEPARATOR_STR;
     let below = |other: &Path| key(other).starts_with(&inside);
     let projects = data.projects.iter().filter_map(|p| p.path.as_deref());
     reasons.extend(projects.clone().filter(|p| below(p)).map(|p| {
@@ -1354,7 +1357,8 @@ fn purge(
         } else if goes {
             // Claude Code says nothing if the other project has no sessions.
             let same_folder = |other: &&Path| {
-                !is(other, path) && folder_name(other).eq_ignore_ascii_case(&folder_name(path))
+                !is(other, path)
+                    && same_folder_name(&folder_name(other), &name, data.case_sensitive_projects)
             };
             if let Some(other) = projects.clone().chain(entries.clone()).find(same_folder) {
                 reasons.push(format!(
@@ -1581,6 +1585,14 @@ pub mod tests {
         fs::write(path, text).unwrap();
     }
 
+    fn settings_path(path: &str) -> String {
+        if cfg!(windows) {
+            path.replace('\\', "/")
+        } else {
+            path.to_owned()
+        }
+    }
+
     /// Both providers in one disposable folder. Every root is a custom one.
     pub struct Fixture(tempfile::TempDir);
 
@@ -1729,7 +1741,7 @@ pub mod tests {
         pub fn bare_project(&self) {
             let project = self.path("my app");
             fs::create_dir_all(&project).unwrap();
-            self.settings(&[&project.to_str().unwrap().replace('\\', "/")]);
+            self.settings(&[&settings_path(project.to_str().unwrap())]);
             write(&self.home("history.jsonl"), "{}\n{}\n");
             write(&self.bare_folder().join("memory/MEMORY.md"), "12345");
         }
@@ -1751,7 +1763,7 @@ pub mod tests {
             });
             let entry = format!(
                 "  config: projects[\"{}\"]\n           project entry",
-                project.replace('\\', "/")
+                settings_path(&project)
             );
             let prompts = self.home("history.jsonl");
             let prompts = format!("  filter: {}\n           2 prompt(s)", prompts.display());
@@ -1787,7 +1799,7 @@ pub mod tests {
                 ),
                 format!(
                     "  config: projects[\"{}\"]\n           project entry",
-                    project.replace('\\', "/")
+                    settings_path(&project)
                 ),
                 format!(
                     "  filter: {}\n           2 prompt(s)",
@@ -2530,18 +2542,27 @@ pub mod tests {
         // The same project with another drive letter. A third entry of the same spelling is not
         // that.
         let config = |path: &str| format!("  config: projects[\"{path}\"]");
-        let known = path.replace('\\', "/");
-        let spelled = known.replacen(|c: char| c.is_ascii_alphabetic(), "?", 1);
-        let drive = known.chars().next().unwrap();
-        let drive = if drive.is_ascii_uppercase() {
-            drive.to_ascii_lowercase()
-        } else {
-            drive.to_ascii_uppercase()
-        };
-        let spelled = spelled.replacen('?', &drive.to_string(), 1);
-        let text = fixture.dry_run(" and memory/", &[&config(&spelled)], "");
-        let both = format!("two spellings of its path ({known} and {spelled})");
-        blocked(&text, &both);
+        let known = settings_path(path);
+        #[cfg(windows)]
+        {
+            let spelled = known.replacen(|c: char| c.is_ascii_alphabetic(), "?", 1);
+            let drive = known.chars().next().unwrap();
+            let drive = if drive.is_ascii_uppercase() {
+                drive.to_ascii_lowercase()
+            } else {
+                drive.to_ascii_uppercase()
+            };
+            let spelled = spelled.replacen('?', &drive.to_string(), 1);
+            let text = fixture.dry_run(" and memory/", &[&config(&spelled)], "");
+            let both = format!("two spellings of its path ({known} and {spelled})");
+            blocked(&text, &both);
+        }
+        #[cfg(not(windows))]
+        {
+            let other = known.replace("my app", "My app");
+            let text = fixture.dry_run(" and memory/", &[&config(&other)], "");
+            blocked(&text, &format!("also remove the settings entry of {other}"));
+        }
         let text = fixture.dry_run(" and memory/", &[&config(&known)], "");
         blocked(&text, "unexpected item");
         blocked(&fixture.dry_run("", &["  link:   x"], ""), "unknown item");
@@ -2574,6 +2595,72 @@ pub mod tests {
         assert_blocked(&purge(&data, TESTED_CLAUDE[1], &good), path, "not known");
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_project_paths_keep_case_and_literal_backslashes() {
+        let fixture = Fixture::new();
+        let paths = ["App", "app", r"app\sub", "app/sub"].map(|name| fixture.path(name));
+        let entries = paths.each_ref().map(|path| path.to_str().unwrap());
+        fixture.settings(&[
+            entries[0], entries[1], entries[2], entries[3], "relative", "D:/app",
+        ]);
+        let [_, data] = fixture.collect();
+        assert_eq!(data.without_sessions.len(), paths.len());
+        for path in paths {
+            assert_eq!(purge_path(&path).as_os_str(), path.as_os_str());
+            assert!(
+                data.without_sessions
+                    .iter()
+                    .any(|p| p.path.as_ref() == Some(&path))
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn purge_distinguishes_case_but_blocks_possible_shared_memory() {
+        let fixture = Fixture::new();
+        fixture.bare_project();
+        let project = fixture.path("my app");
+        let item = project.to_str().unwrap();
+        let shown = |name: &str| fixture.path(name).display().to_string();
+        let purge = |data: &ProviderData| {
+            let dry_run = DryRun::parse(&fixture.bare_dry_run(Some(ALL), &[], ""), "");
+            tested(
+                data,
+                Request::Purge {
+                    project: &project,
+                    dry_run,
+                },
+            )
+        };
+        fixture.settings(&[
+            item,
+            &shown("My app"),
+            &shown(r"my app\sub"),
+            &shown("My app/sub"),
+        ]);
+        let [_, mut data] = fixture.collect();
+        let alternate = fixture
+            .bare_folder()
+            .with_file_name(folder_name(&fixture.path("My app")));
+        assert_eq!(data.case_sensitive_projects, !alternate.exists());
+        data.case_sensitive_projects = true;
+        let plan = purge(&data);
+        assert_eq!(plan.blocked, []);
+        assert_eq!(plan.warnings.len(), 1);
+        data.case_sensitive_projects = false;
+        blocked_by(&purge(&data), item, "My app shares");
+
+        // Claude encodes spaces, hyphens and literal backslashes alike.
+        for other in ["my-app", r"my\app"] {
+            fixture.settings(&[item, &shown(other)]);
+            let [_, data] = fixture.collect();
+            blocked_by(&purge(&data), item, &format!("{other} shares"));
+        }
+    }
+
+    #[cfg(windows)]
     #[test]
     fn purge_paths_have_one_form() {
         for (path, expected) in [
@@ -2586,7 +2673,6 @@ pub mod tests {
         }
     }
 
-    #[cfg(windows)]
     #[test]
     fn other_projects_can_block_a_purge_or_are_named_in_its_plan() {
         let fixture = Fixture::new();
@@ -2617,15 +2703,21 @@ pub mod tests {
         assert!(!data.blocked.is_empty());
 
         // A similar name matters only if the memory goes, a longer one never.
-        fixture.settings(&[&shown("MY-APP"), &shown("my app 2"), &shown("my")]);
+        let similar = if cfg!(windows) { "MY-APP" } else { "my_app" };
+        fixture.settings(&[&shown(similar), &shown("my app 2"), &shown("my")]);
         let [_, data] = fixture.collect();
-        assert_blocked(&purge(&data, gone), item, "MY-APP shares");
+        assert_blocked(&purge(&data, gone), item, &format!("{similar} shares"));
         assert_eq!(purge(&data, "").blocked, []);
         assert_eq!(purge(&data, "").warnings.len(), 1);
 
         // A project below it, once for both spellings, and then with a session.
         let below = shown("my app/sub");
-        fixture.settings(&[&below, &below.replace('\\', "/")]);
+        let second = if cfg!(windows) {
+            settings_path(&below)
+        } else {
+            format!("{below}/")
+        };
+        fixture.settings(&[&below, &second]);
         let [_, data] = fixture.collect();
         let plan = purge(&data, gone);
         assert_eq!((plan.operations.len(), plan.warnings.len()), (1, 2));
@@ -2675,7 +2767,6 @@ pub mod tests {
     const ALL: &str = "project transcripts (.jsonl) and memory/";
     const TRANSCRIPTS: &str = "project transcripts (.jsonl)";
 
-    #[cfg(windows)]
     #[test]
     fn a_project_without_sessions_can_be_purged() {
         let fixture = Fixture::new();
@@ -2691,7 +2782,7 @@ pub mod tests {
         let [found] = data.without_sessions.as_slice() else {
             panic!("one project");
         };
-        // With `\`, although the entry has `/`.
+        // On Windows the entry has `/` and the resulting path has `\`.
         assert_eq!(
             found.path.as_deref().unwrap().as_os_str(),
             project.as_os_str()
@@ -2793,14 +2884,12 @@ pub mod tests {
         assert_eq!(plan.operations[0].folders.len(), 1);
     }
 
-    #[cfg(windows)]
     #[track_caller]
     fn blocked_by(plan: &Plan, item: &str, reason: &str) {
         assert!(plan.operations.is_empty());
         assert_blocked(plan, item, reason);
     }
 
-    #[cfg(windows)]
     #[test]
     fn what_else_uses_the_memory_blocks_a_project_without_sessions() {
         let fixture = Fixture::new();
@@ -2828,7 +2917,12 @@ pub mod tests {
 
         // Two spellings of the path.
         let shown = |name: &str| fixture.path(name).display().to_string();
-        fixture.settings(&[item, &item.replace('\\', "/")]);
+        let second = if cfg!(windows) {
+            item.replace('\\', "/")
+        } else {
+            format!("{item}/")
+        };
+        fixture.settings(&[item, &second]);
         let [_, data] = fixture.collect();
         assert_eq!(data.without_sessions.len(), 1);
         blocked_by(&purge(&data, None, ""), item, "under two spellings");
