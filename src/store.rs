@@ -37,7 +37,13 @@ mod windows;
 #[cfg(windows)]
 pub use windows::on_local_drive;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+#[path = "store/linux.rs"]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::on_local_drive;
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn on_local_drive(_: &Path) -> bool {
     true
 }
@@ -285,6 +291,38 @@ pub mod tests {
         assert!(status.success());
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn junction(link: &Path, target: &Path) {
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    pub fn remove_junction(link: &Path) {
+        #[cfg(windows)]
+        fs::remove_dir(link).unwrap();
+        #[cfg(target_os = "linux")]
+        fs::remove_file(link).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn without_listing<T>(folder: &Path, check: impl FnOnce() -> T) -> T {
+        use std::os::unix::fs::PermissionsExt;
+        let original = fs::metadata(folder).unwrap().permissions();
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o100)).unwrap();
+        let result = check();
+        fs::set_permissions(folder, original).unwrap();
+        result
+    }
+
+    #[cfg(windows)]
+    pub fn without_listing<T>(folder: &Path, check: impl FnOnce() -> T) -> T {
+        // S-1-1-0 is Everyone; RD denies only listing this disposable folder.
+        icacls(folder, ["/deny", "*S-1-1-0:(RD)"]);
+        let result = check();
+        icacls(folder, ["/remove:d", "*S-1-1-0"]);
+        result
+    }
+
     #[cfg(windows)]
     pub fn icacls(folder: &Path, args: [&str; 2]) {
         let status = std::process::Command::new("icacls")
@@ -363,7 +401,7 @@ pub mod tests {
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn links_are_refused_below_the_root_but_the_root_may_be_one() {
         let temp = tempfile::tempdir().unwrap();
@@ -421,16 +459,15 @@ pub mod tests {
         ));
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn folder_without_list_permission_is_unreadable() {
         let temp = tempfile::tempdir().unwrap();
         let folder = temp.path().join("denied");
         fs::create_dir(&folder).unwrap();
-        // S-1-1-0 is Everyone; RD denies only listing this disposable folder.
-        icacls(&folder, ["/deny", "*S-1-1-0:(RD)"]);
-        let denied = root(RootKind::CodexHome, Origin::Default, folder.clone());
-        icacls(&folder, ["/remove:d", "*S-1-1-0"]);
+        let denied = without_listing(&folder, || {
+            root(RootKind::CodexHome, Origin::Default, folder.clone())
+        });
         assert_eq!(denied.state, RootState::Unreadable(folder.clone()));
         let restored = root(RootKind::CodexHome, Origin::Default, folder.clone());
         assert_eq!(restored.state, RootState::Ready(folder));

@@ -1222,7 +1222,16 @@ mod tests {
                 .execute(row, [id, path.to_str().unwrap()])
                 .unwrap();
         };
-        drop(database(home, "state_5.sqlite"));
+        let connection = database(home, "state_5.sqlite");
+        // A relative rollout path cannot prove that the file is missing on Linux.
+        #[cfg(target_os = "linux")]
+        connection
+            .execute(
+                "UPDATE threads SET rollout_path = ?1 WHERE id = ?2",
+                [home.join("b.jsonl").to_str().unwrap(), B],
+            )
+            .unwrap();
+        drop(connection);
         add(C, &temp.path().join("gone.jsonl"));
         write(home, &rollout(DAY, 1, A), meta(A, ""));
 
@@ -1244,7 +1253,7 @@ mod tests {
         assert_eq!(session(&checked(home, &[home]), D).blocked.len(), 1);
         // Not looked at, so it must not count as gone.
         add(E, Path::new(r"\\192.0.2.1\share\gone.jsonl"));
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         assert_eq!(session(&checked(home, &[home]), E).blocked.len(), 1);
         add("not an id", &elsewhere);
         let found = checked(home, &[home]);

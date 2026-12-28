@@ -328,6 +328,7 @@ mod tests {
         let env = env(&[
             ("CODEX_HOME", temp.path()),
             ("CLAUDE_CONFIG_DIR", temp.path()),
+            ("TMPDIR", temp.path()),
         ]);
         let blocked = |processes: fn() -> Processes| {
             collect(&env, processes).map(|data| {

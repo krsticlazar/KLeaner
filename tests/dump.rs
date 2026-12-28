@@ -32,6 +32,8 @@ fn kleaner(root: &Path, arguments: &[&str]) -> Output {
         ("CODEX_HOME", "codex"),
         ("CODEX_SQLITE_HOME", "codex"),
         ("CLAUDE_CONFIG_DIR", "claude-home"),
+        #[cfg(target_os = "linux")]
+        ("TMPDIR", "temp"),
         ("TEMP", "temp"),
         ("TMP", "temp"),
         ("PATH", "bin"),

@@ -1569,6 +1569,7 @@ fn purged_memory(files: &[PlannedFile], transcripts: &[(&Path, bool)]) -> String
 pub mod tests {
     use super::*;
     use crate::{
+        claude::tests::{TEMP_VAR, temp_name},
         inventory::collect,
         proc::tests::{claude_in_node, none, with_a_secret},
         store::tests::env,
@@ -1603,7 +1604,7 @@ pub mod tests {
                 "codex č 東",
                 "databases",
                 "home č 東/projects",
-                "tmp/claude",
+                &format!("tmp/{}", temp_name()),
             ] {
                 fs::create_dir_all(fixture.path(folder)).unwrap();
             }
@@ -1638,7 +1639,7 @@ pub mod tests {
                 ("CODEX_HOME", &self.path("codex č 東")),
                 ("CODEX_SQLITE_HOME", &self.path("databases")),
                 ("CLAUDE_CONFIG_DIR", &self.home("")),
-                ("TEMP", &self.path("tmp")),
+                (TEMP_VAR, &self.path("tmp")),
             ])
         }
 
@@ -1730,7 +1731,7 @@ pub mod tests {
             write(&self.home(&format!("tasks/{A}/1.json")), "12345");
             write(&self.home(&format!("debug/{A}.txt")), "12345");
             write(
-                &self.path(&format!("tmp/claude/2fee/{A}/x.output")),
+                &self.path(&format!("tmp/{}/2fee/{A}/x.output", temp_name())),
                 "12345",
             );
             write(&self.home("projects/p/memory/MEMORY.md"), "12345");
@@ -2287,7 +2288,7 @@ pub mod tests {
             fixture.home(&format!("projects/p/{A}/subagents/agent-a1.jsonl")),
             fixture.home(&format!("tasks/{A}/1.json")),
             fixture.home(&format!("debug/{A}.txt")),
-            fixture.path(&format!("tmp/claude/2fee/{A}/x.output")),
+            fixture.path(&format!("tmp/{}/2fee/{A}/x.output", temp_name())),
         ];
         expected.sort();
         assert_eq!(files, expected);
@@ -2368,7 +2369,7 @@ pub mod tests {
         assert_eq!(tested(&data, Request::Delete(&selected)).blocked, []);
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn changes_after_planning_are_found() {
         use crate::store::tests::junction;
@@ -2593,6 +2594,29 @@ pub mod tests {
         write(&fixture.home("projects/p/notes.txt"), "x");
         let [_, data] = fixture.collect();
         assert_blocked(&purge(&data, TESTED_CLAUDE[1], &good), path, "not known");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn settings_and_session_paths_are_checked_before_reporting_missing_folders() {
+        let fixture = Fixture::new();
+        let link = fixture.path("link");
+        std::os::unix::fs::symlink(fixture.path("gone"), &link).unwrap();
+        fixture.claude("link/session", A);
+        let missing = fixture.path("gone");
+        let redirected = link.join("other");
+        fixture.settings(&[
+            missing.to_str().unwrap(),
+            redirected.to_str().unwrap(),
+            "/proc/kleaner-missing",
+        ]);
+        let [_, data] = fixture.collect();
+        assert_eq!(data.projects[0].folder_missing, None);
+        assert_eq!(data.without_sessions.len(), 3);
+        for project in data.without_sessions {
+            let expected = (project.path.as_ref() == Some(&missing)).then_some(true);
+            assert_eq!(project.folder_missing, expected);
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -3015,14 +3039,14 @@ pub mod tests {
         assert!(check_paths(&operation.files, &operation.folders).is_err());
         assert_ne!(purge().operations, before.operations);
 
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             use crate::store::tests::junction;
             let item = project.to_str().unwrap();
             fs::create_dir(fixture.path("outside")).unwrap();
             junction(&memory.join("link"), &fixture.path("outside"));
             assert_blocked(&purge(), item, "is a link or has");
-            fs::remove_dir(memory.join("link")).unwrap();
+            crate::store::tests::remove_junction(&memory.join("link"));
             assert_eq!(purge().blocked, []);
             // The memory folder itself.
             fs::rename(&memory, fixture.path("moved")).unwrap();
@@ -3048,7 +3072,7 @@ pub mod tests {
         ] {
             for place in [
                 format!("home č 東/tasks/{A}"),
-                format!("tmp/claude/2fee/{A}"),
+                format!("tmp/{}/2fee/{A}", temp_name()),
             ] {
                 let fixture = Fixture::new();
                 fixture.claude_project();
@@ -3074,7 +3098,7 @@ pub mod tests {
         assert_eq!(tested(&data, Request::Delete(&ids(&[A]))).blocked, []);
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn a_plan_knows_where_its_roots_really_are() {
         use crate::store::tests::junction;
@@ -3090,7 +3114,7 @@ pub mod tests {
         junction(&home, &copies[0]);
         let before = plan();
         // The same files, with the same times, in another folder.
-        fs::remove_dir(&home).unwrap();
+        crate::store::tests::remove_junction(&home);
         fs::rename(&copies[0], &copies[1]).unwrap();
         junction(&home, &copies[1]);
         let after = plan();
@@ -3102,7 +3126,7 @@ pub mod tests {
             after.targets[0],
             Some(fs::canonicalize(&copies[1]).unwrap())
         );
-        fs::remove_dir(&home).unwrap();
+        crate::store::tests::remove_junction(&home);
         assert_eq!(plan().targets[0], None);
     }
 

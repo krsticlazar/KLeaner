@@ -16,9 +16,16 @@ use std::{
     time::SystemTime,
 };
 
-// Other systems currently use the same temporary folder lookup.
+#[cfg(target_os = "linux")]
+#[path = "claude/linux.rs"]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux::temp_root;
+
+#[cfg(not(target_os = "linux"))]
 #[path = "claude/windows.rs"]
 mod windows;
+#[cfg(not(target_os = "linux"))]
 use windows::temp_root;
 
 /// The Claude home first, then its temp folder.
@@ -27,7 +34,9 @@ use windows::temp_root;
 pub fn roots(env: Env) -> Vec<Root> {
     let home = store::home_root(env, RootKind::ClaudeHome, "CLAUDE_CONFIG_DIR", ".claude");
     let settings = home.ready().and_then(settings);
-    let temp = if mentions(&settings, &["CLAUDE_CODE_TMPDIR", "TEMP", "TMP"]) {
+    let temp = if mentions(&settings, &["CLAUDE_CODE_TMPDIR", "TEMP", "TMP"])
+        || (cfg!(target_os = "linux") && mentions(&settings, &["TMPDIR"]))
+    {
         store::unknown(
             RootKind::ClaudeTemp,
             Origin::ProviderSettings,
@@ -769,9 +778,22 @@ fn list(folder: &Path) -> io::Result<Vec<Entry>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::store::tests::{env, listed, measured};
+
+    pub const TEMP_VAR: &str = if cfg!(target_os = "linux") {
+        "TMPDIR"
+    } else {
+        "TEMP"
+    };
+
+    pub fn temp_name() -> String {
+        #[cfg(target_os = "linux")]
+        return format!("claude-{}", rustix::process::getuid().as_raw());
+        #[cfg(not(target_os = "linux"))]
+        "claude".into()
+    }
 
     fn found(kind: RootKind, origin: Origin, state: RootState) -> Root {
         Root {
@@ -784,12 +806,12 @@ mod tests {
     #[test]
     fn default_roots() {
         let temp = tempfile::tempdir().unwrap();
-        let [home, tmp] = [".claude", "claude"].map(|name| temp.path().join(name));
+        let [home, tmp] = [".claude", &temp_name()].map(|name| temp.path().join(name));
         fs::create_dir(&home).unwrap();
         let env = env(&[
             ("USERPROFILE", temp.path()),
             ("HOME", temp.path()),
-            ("TEMP", temp.path()),
+            (TEMP_VAR, temp.path()),
         ]);
         assert_eq!(
             roots(&env),
@@ -813,13 +835,13 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let [home, base] = ["home", "tmp"].map(|name| temp.path().join(name));
         fs::create_dir(&home).unwrap();
-        fs::create_dir_all(base.join("claude")).unwrap();
+        fs::create_dir_all(base.join(temp_name())).unwrap();
         fs::write(home.join("settings.json"), r#"{"env":{"OTHER":"x"}}"#).unwrap();
         let env = env(&[
             ("USERPROFILE", Path::new("unused")),
             ("CLAUDE_CONFIG_DIR", &home),
             ("CLAUDE_CODE_TMPDIR", &base),
-            ("TEMP", temp.path()),
+            (TEMP_VAR, temp.path()),
         ]);
         assert_eq!(
             roots(&env),
@@ -832,7 +854,7 @@ mod tests {
                 found(
                     RootKind::ClaudeTemp,
                     Origin::Environment,
-                    RootState::Ready(base.join("claude"))
+                    RootState::Ready(base.join(temp_name()))
                 ),
             ]
         );
@@ -843,7 +865,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("home");
         let unknown = |root: &Root| matches!(root.state, RootState::Unknown(_));
-        let custom = env(&[("CLAUDE_CONFIG_DIR", &home), ("TEMP", temp.path())]);
+        let custom = env(&[("CLAUDE_CONFIG_DIR", &home), (TEMP_VAR, temp.path())]);
 
         let missing = roots(&custom);
         assert_eq!(missing[0].state, RootState::Missing(home.clone()));
@@ -851,12 +873,17 @@ mod tests {
 
         fs::create_dir(&home).unwrap();
         assert!(!unknown(&roots(&custom)[1]));
-        let no_temp = env(&[("CLAUDE_CONFIG_DIR", &home)]);
-        assert!(unknown(&roots(&no_temp)[1]));
+        #[cfg(not(target_os = "linux"))]
+        assert!(unknown(&roots(&env(&[("CLAUDE_CONFIG_DIR", &home)]))[1]));
 
         let settings = home.join("settings.json");
         fs::write(&settings, r#"{"env":{"CLAUDE_CODE_TMPDIR":"D:\\t"}}"#).unwrap();
         assert!(unknown(&roots(&custom)[1]));
+        #[cfg(target_os = "linux")]
+        {
+            fs::write(&settings, r#"{"env":{"TMPDIR":"/other"}}"#).unwrap();
+            assert!(unknown(&roots(&custom)[1]));
+        }
         fs::write(&settings, b"\xff").unwrap();
         assert!(unknown(&roots(&custom)[1]));
 
@@ -890,7 +917,7 @@ mod tests {
     impl Fixture {
         fn new() -> Self {
             let fixture = Self(tempfile::tempdir().unwrap());
-            for folder in ["home/projects", "claude"] {
+            for folder in ["home/projects", &temp_name()] {
                 fs::create_dir_all(fixture.path(folder)).unwrap();
             }
             fixture
@@ -924,11 +951,11 @@ mod tests {
         fn inventory(&self) -> Inventory {
             let env = env(&[
                 ("CLAUDE_CONFIG_DIR", &self.path("home")),
-                ("TEMP", self.0.path()),
+                (TEMP_VAR, self.0.path()),
             ]);
             let inventory = inventory(&env, &roots(&env), &mut Memo::new());
             let places = [
-                "claude",
+                &temp_name(),
                 "home/projects",
                 "home/file-history",
                 "home/tasks",
@@ -978,7 +1005,7 @@ mod tests {
             format!("home/file-history/{A}/x@v1"),
             format!("home/tasks/{A}/1.json"),
             format!("home/debug/{A}.txt"),
-            format!("claude/2fee/{A}/tasks/x.output"),
+            format!("{}/2fee/{A}/tasks/x.output", temp_name()),
         ];
         let kept = [
             format!("{project}/{A}.jsonl.superseded-1"),
@@ -990,7 +1017,7 @@ mod tests {
         let unassigned = [
             format!("{project}/memory/MEMORY.md"),
             format!("home/file-history/{C}/x@v1"),
-            "claude/s/1/scratchpad/a.txt".into(),
+            format!("{}/s/1/scratchpad/a.txt", temp_name()),
         ];
         for name in owned.iter().chain(&kept).chain(&unassigned) {
             fixture.write(name, "12345");
@@ -1208,8 +1235,18 @@ mod tests {
         let text = r#"{"token": "SECRET", "projects": {"D:/b": {"env": "SECRET"}, "d:/b": 1}}"#;
         fs::write(temp.path().join(".claude.json"), text).unwrap();
         let profile = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-        let default = || entries(&roots(&env(&[(profile, temp.path())])));
-        let custom = || entries(&roots(&env(&[("CLAUDE_CONFIG_DIR", &home)])));
+        let default = || {
+            entries(&roots(&env(&[
+                (profile, temp.path()),
+                (TEMP_VAR, temp.path()),
+            ])))
+        };
+        let custom = || {
+            entries(&roots(&env(&[
+                ("CLAUDE_CONFIG_DIR", &home),
+                (TEMP_VAR, temp.path()),
+            ])))
+        };
         assert_eq!(default().unwrap(), ["D:/b", "d:/b"]);
         // With the variable, the file is in the folder.
         assert!(custom().is_err());
@@ -1287,10 +1324,10 @@ mod tests {
             inventory(&env, &roots(&env), &mut Memo::new()).notes
         };
         let base: (&str, &Path) = ("CLAUDE_CONFIG_DIR", &home);
-        let temp: (&str, &Path) = ("TEMP", fixture.0.path());
+        let temp: (&str, &Path) = (TEMP_VAR, fixture.0.path());
         assert_eq!(notes(&[base, temp]), [""; 0]);
-        assert_eq!(notes(&[base]).len(), 1);
-        assert_eq!(notes(&[base, ("TEMP", &home)]).len(), 1);
+        assert_eq!(notes(&[base, (TEMP_VAR, Path::new("relative"))]).len(), 1);
+        assert_eq!(notes(&[base, (TEMP_VAR, &home)]).len(), 1);
         let logs = ("CLAUDE_CODE_DEBUG_LOGS_DIR", Path::new("x"));
         assert_eq!(notes(&[base, temp, logs]).len(), 1);
         fixture.write(
@@ -1312,10 +1349,10 @@ mod tests {
         assert_eq!(find(&inventory, A).name.as_deref(), Some("Renamed"));
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn unreadable_project_folders_block_every_session() {
-        use crate::store::tests::{icacls, junction};
+        use crate::store::tests::{junction, without_listing};
         let fixture = Fixture::new();
         fixture.session("demo", A);
         fixture.write("home/projects/note.txt", "x");
@@ -1325,12 +1362,9 @@ mod tests {
         fs::create_dir(&hidden).unwrap();
         let env = env(&[
             ("CLAUDE_CONFIG_DIR", &fixture.path("home")),
-            ("TEMP", fixture.0.path()),
+            (TEMP_VAR, fixture.0.path()),
         ]);
-        // S-1-1-0 is Everyone; RD denies only listing this disposable folder.
-        icacls(&hidden, ["/deny", "*S-1-1-0:(RD)"]);
-        let denied = inventory(&env, &roots(&env), &mut Memo::new());
-        icacls(&hidden, ["/remove:d", "*S-1-1-0"]);
+        let denied = without_listing(&hidden, || inventory(&env, &roots(&env), &mut Memo::new()));
         assert_eq!(
             find(&denied, A).blocked,
             ["a project folder cannot be read"]
@@ -1346,7 +1380,7 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn links_and_unexpected_types_block_the_session() {
         use crate::store::tests::junction;
