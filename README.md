@@ -123,7 +123,7 @@ KLeaner deletes only data on your computer and sends no deletion request to Open
 
 ## Technical details
 
-KLeaner is written in [Rust](https://www.rust-lang.org/) with [egui](https://github.com/emilk/egui). Build it with `cargo build --release`.
+KLeaner is written in [Rust](https://www.rust-lang.org/) with [egui](https://github.com/emilk/egui). See [Development](docs/DEVELOPMENT.md) for build and test instructions.
 
 The [guide](docs/GUIDE.md) has the commands, storage locations, blocked cases, [tested versions](docs/GUIDE.md#tested-versions) and [limits](docs/GUIDE.md#limits). The app shows the same text under Information.
 
