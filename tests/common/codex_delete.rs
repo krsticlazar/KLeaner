@@ -24,7 +24,7 @@ use std::{
 type Row =
     unsafe extern "system" fn(*mut c_void, c_int, *mut *mut c_char, *mut *mut c_char) -> c_int;
 
-// From the SQLite that MASKL's modules bring into this program. Windows' own would clash with it.
+// From the SQLite that KLeaner's modules bring into this program. Windows' own would clash with it.
 unsafe extern "system" {
     fn sqlite3_open_v2(
         name: *const c_char,
@@ -381,7 +381,7 @@ impl Lab {
             "codex",
             args,
             Duration::from_secs(90),
-            &[("MASKL_MOCK_API_KEY", "mock-key")],
+            &[("KLEANER_MOCK_API_KEY", "mock-key")],
         )
         .unwrap();
         println!(
@@ -475,7 +475,7 @@ impl Lab {
             "codex",
             &args,
             Duration::from_secs(150),
-            &[("MASKL_MOCK_API_KEY", "mock-key")],
+            &[("KLEANER_MOCK_API_KEY", "mock-key")],
             |screen| {
                 let waited = |seconds| since.elapsed() >= Duration::from_secs(seconds);
                 let line = lines.get(step / 3).copied();
@@ -777,7 +777,7 @@ impl Lab {
         self.follow_leftovers(affected, &after);
     }
 
-    /// Lets MASKL plan the deletion of these sessions and, depending on `mode`, carry it out.
+    /// Lets KLeaner plan the deletion of these sessions and, depending on `mode`, carry it out.
     fn executor(&self, mode: Mode, sessions: &[usize]) -> Answer {
         let ids: Vec<_> = sessions
             .iter()
@@ -786,7 +786,7 @@ impl Lab {
         executor::run(&self.sandbox, self.driver, "codex", &ids, mode, &[])
     }
 
-    /// Selects `sessions` in MASKL and requires exactly `affected` to be gone.
+    /// Selects `sessions` in KLeaner and requires exactly `affected` to be gone.
     fn execute(&self, sessions: &[usize], affected: &[usize]) {
         let before = self.state();
         let answer = self.executor(Mode::Execute, sessions);
@@ -951,7 +951,7 @@ fn codex_delete_with_custom_sqlite_home() {
     lab.finish();
 }
 
-/// C's project folder is gone. MASKL deletes C; D, from the same folder, stays.
+/// C's project folder is gone. KLeaner deletes C; D, from the same folder, stays.
 #[test]
 #[ignore]
 fn codex_executor_deletes_a_session_without_its_folder() {
@@ -1293,7 +1293,7 @@ fn codex_dump_open_writer_lock() {
         let output = process::run_in(
             &lab.sandbox,
             folder,
-            "maskl",
+            "kleaner",
             &["--dump"],
             Duration::from_secs(30),
             &[],
@@ -1650,7 +1650,7 @@ fn codex_delete_while_a_server_runs() {
                 "codex",
                 &["app-server", "--listen", "unix://"],
                 Duration::from_secs(55),
-                &[("MASKL_MOCK_API_KEY", "mock-key")],
+                &[("KLEANER_MOCK_API_KEY", "mock-key")],
             )
             .unwrap()
         });

@@ -1,4 +1,4 @@
-//! Operates MASKL's window on a sandbox as a user does, and reads the results from it.
+//! Operates KLeaner's window on a sandbox as a user does, and reads the results from it.
 //!
 //! The window runs the providers in the same neutral folder as the released program. That folder is
 //! outside the sandbox, so the tests also check that the providers record nothing about it.
@@ -128,7 +128,7 @@ pub fn operate(
             assert!(Path::new(path).starts_with(root), "{line}");
         }
     }
-    // MASKL deletes the files of a Claude Code session itself.
+    // KLeaner deletes the files of a Claude Code session itself.
     let by_command = purge || provider == Provider::Codex;
     assert_eq!(commands, if by_command { targets.len() } else { 0 });
     let boxes: Vec<_> = window

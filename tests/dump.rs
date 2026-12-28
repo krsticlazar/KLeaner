@@ -20,8 +20,8 @@ fn write(root: &Path, name: &str, text: &str) -> u64 {
 }
 
 /// Nothing is inherited, so the program cannot find the real provider homes.
-fn maskl(root: &Path, arguments: &[&str]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_maskl"));
+fn kleaner(root: &Path, arguments: &[&str]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_kleaner"));
     command.args(arguments).env_clear();
     if let Some(folder) = std::env::var_os("SystemRoot") {
         command.env("SystemRoot", folder);
@@ -103,7 +103,7 @@ fn dump_shows_the_inventory_without_secrets_or_prompts() {
         &format!(r#"{{"env":{{"KEY":"{SECRET}"}}}}"#),
     );
 
-    let output = maskl(root, &["--dump"]);
+    let output = kleaner(root, &["--dump"]);
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
@@ -209,7 +209,7 @@ fn no_flag_can_do_more_than_plan() {
     let before = ["codex", "claude-home", "temp"].map(|folder| listing(&root.join(folder)));
     let project = cwd.to_str().unwrap();
     let plan = |arguments: &[&str]| {
-        let output = maskl(root, arguments);
+        let output = kleaner(root, arguments);
         let text = String::from_utf8(output.stdout).unwrap();
         assert!(!text.contains(PROMPT));
         (output.status.success(), text)

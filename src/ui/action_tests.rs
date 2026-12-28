@@ -53,7 +53,7 @@ fn window<'a>(lab: &Lab) -> (Harness<'a, App>, SyncSender<()>) {
         }),
         folder: lab.fixture.path("bin"),
         lock: {
-            let exe = lab.fixture.path("maskl.exe");
+            let exe = lab.fixture.path("kleaner.exe");
             Box::new(move || lock_job(&exe))
         },
     };
@@ -147,7 +147,7 @@ fn select_and(harness: &mut Harness<App>, action: &str) {
     wait_for_plan(harness);
 }
 
-const NEWER: &str = "I accept a version of Codex that MASKL was not tested with.";
+const NEWER: &str = "I accept a version of Codex that KLeaner was not tested with.";
 
 #[test]
 fn only_the_confirmed_plan_runs_and_enter_does_not_confirm() {
@@ -765,7 +765,7 @@ fn a_double_click_does_not_confirm_and_the_button_enables_by_itself() {
 fn a_deletion_and_an_update_block_each_other() {
     let lab = Lab::codex(&[A]);
     lab.deletes(A, &[A], &[A]);
-    let exe = lab.fixture.path("maskl.exe");
+    let exe = lab.fixture.path("kleaner.exe");
     let (mut harness, go) = window(&lab);
     select_and(&mut harness, "Delete selected");
     let confirm = "Permanently delete 1 session";
@@ -775,7 +775,7 @@ fn a_deletion_and_an_update_block_each_other() {
     harness.run_steps(3);
     assert!(shows(
         &harness,
-        "MASKL is being updated, so nothing was started."
+        "KLeaner is being updated, so nothing was started."
     ));
     assert!(shows(&harness, "Cancel"));
     drop(update);

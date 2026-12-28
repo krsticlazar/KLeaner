@@ -16,11 +16,11 @@ use std::{
 };
 
 const USAGE: &str = "\
-MASKL prints a plan; it archives and deletes nothing. Usage:
-  maskl --plan claude delete SESSION-ID...
-  maskl --plan claude delete-project FOLDER
-  maskl --plan codex delete|archive|unarchive SESSION-ID...
-  maskl --plan codex delete-project FOLDER
+KLeaner prints a plan; it archives and deletes nothing. Usage:
+  kleaner --plan claude delete SESSION-ID...
+  kleaner --plan claude delete-project FOLDER
+  kleaner --plan codex delete|archive|unarchive SESSION-ID...
+  kleaner --plan codex delete-project FOLDER
 The preview of a purge is only in the app.
 ";
 
@@ -86,7 +86,7 @@ fn describe(plan: &Plan) -> String {
         out.push('\n');
     };
     line(
-        "MASKL plan. Nothing was archived or deleted. Sizes are estimates: file lengths, not space on disk."
+        "KLeaner plan. Nothing was archived or deleted. Sizes are estimates: file lengths, not space on disk."
             .into(),
     );
     for note in &plan.notes {
@@ -119,7 +119,7 @@ fn describe(plan: &Plan) -> String {
         }
         match &operation.method {
             Method::DeleteFiles => {
-                line("  MASKL deletes these files, then the empty folders".into());
+                line("  KLeaner deletes these files, then the empty folders".into());
             }
             Method::Run(commands) => {
                 for command in commands {

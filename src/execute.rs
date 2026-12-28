@@ -165,7 +165,7 @@ pub fn execute(plan: ConfirmedPlan, access: &Access, cache: Cache) -> Vec<ItemRe
             let there = entries.iter().any(|entry| key(Path::new(entry)) == project);
             if result.status == Status::Skipped && certain && !there {
                 result.status = Status::Unknown;
-                let reason = "its settings entry is gone, although MASKL did not run a purge";
+                let reason = "its settings entry is gone, although KLeaner did not run a purge";
                 add_reason(&mut result.reason, reason);
             } else if result.status == Status::Deleted && there {
                 result.status = Status::Partial;
@@ -179,7 +179,7 @@ pub fn execute(plan: ConfirmedPlan, access: &Access, cache: Cache) -> Vec<ItemRe
         {
             result.status = Status::Unknown;
             let reason = format!(
-                "the data of {} is gone, although MASKL did not run anything for it",
+                "the data of {} is gone, although KLeaner did not run anything for it",
                 gone.id
             );
             add_reason(&mut result.reason, &reason);
@@ -765,7 +765,7 @@ fn still_there(now: &DryRun, path: &Path) -> Vec<String> {
     now.shared().map(line).collect()
 }
 
-/// Without its sessions and its settings entry, MASKL does not list the project any more.
+/// Without its sessions and its settings entry, KLeaner does not list the project any more.
 fn how_to_finish(project: &Path) -> String {
     let project = project.display().to_string();
     // The user may copy it into a shell, which would read these inside quotes.
@@ -776,7 +776,9 @@ fn how_to_finish(project: &Path) -> String {
     } else {
         format!("`claude purge \"{project}\"`")
     };
-    format!("MASKL may no longer list the project; to remove the rest, run {command} in a terminal")
+    format!(
+        "KLeaner may no longer list the project; to remove the rest, run {command} in a terminal"
+    )
 }
 
 /// Whether the operation archives (`true`) or unarchives (`false`) a session.
@@ -1095,7 +1097,7 @@ fn verify_archive(
     }
 }
 
-/// Codex's databases and the versions that MASKL was tested with. `true` if rows can stay.
+/// Codex's databases and the versions that KLeaner was tested with. `true` if rows can stay.
 const DATABASES: [(&str, u32, bool); 7] = [
     ("state", 5, false),
     ("thread_history", 1, false),
@@ -2446,7 +2448,7 @@ fn main() {
                 folder("projects/p"),
                 folder(&format!("tasks/{A}")),
                 format!("remove|{}", debug.display()),
-                // Now the dry run has a form that MASKL does not know.
+                // Now the dry run has a form that KLeaner does not know.
                 format!("remove|{}", lab.fixture.path("bin/plan").display()),
                 format!(
                     "copy|{}|{}",

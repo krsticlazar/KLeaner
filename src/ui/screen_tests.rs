@@ -472,7 +472,7 @@ fn projects_without_sessions_are_listed_apart_and_cannot_be_selected() {
     assert!(harness.query_by_label_contains("old app").is_none());
     ask(&mut harness, "Help and information");
     harness.get_by_label_contains("2 projects without sessions");
-    harness.get_by_label_contains("MASKL found no sessions that ran in these folders.");
+    harness.get_by_label_contains("KLeaner found no sessions that ran in these folders.");
     close_help(&mut harness);
     harness.state_mut().tabs[1].selected = set(&[B]);
     harness.state_mut().tabs[1].filter.status = view::Status::NoSessions;
@@ -910,7 +910,7 @@ fn information_and_delete_on_server_open_links_only_on_a_click_and_lead_back() {
     harness.get_by_label("Information").click();
     harness.run();
     for title in [
-        "What MASKL deletes",
+        "What KLeaner deletes",
         "Tested versions",
         "Updates",
         "Limits",
@@ -931,7 +931,7 @@ fn information_and_delete_on_server_open_links_only_on_a_click_and_lead_back() {
     ask(&mut harness, "Help and information");
     harness.get_by_label("Delete on server").click();
     harness.run();
-    harness.get_by_label("Do this first, before you delete in MASKL.");
+    harness.get_by_label("Do this first, before you delete in KLeaner.");
     // What was not confirmed is one click away. Escape closes only that.
     let limit = "Not confirmed: the steps in the app";
     assert!(harness.query_by_label_contains(limit).is_none());
@@ -939,7 +939,7 @@ fn information_and_delete_on_server_open_links_only_on_a_click_and_lead_back() {
     harness.get_by_label_contains(limit);
     close_help(&mut harness);
     assert!(harness.query_by_label_contains(limit).is_none());
-    let step = "Quit the app fully and press Refresh in MASKL. Delete what is still listed.";
+    let step = "Quit the app fully and press Refresh in KLeaner. Delete what is still listed.";
     harness.get_by_label(step).click();
     harness.run();
     use egui_kittest::kittest::NodeT;

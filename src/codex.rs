@@ -100,7 +100,7 @@ fn expand_home(env: Env, text: &str) -> PathBuf {
 /// Reads one top-level string from TOML without a parser. Anything that is not plainly
 /// `key = "value"` before the first table is an error, never a guess.
 fn string_setting(config: &str, key: &str) -> Result<Option<String>, &'static str> {
-    const UNCLEAR: &str = "config.toml sets this folder in a form MASKL does not understand";
+    const UNCLEAR: &str = "config.toml sets this folder in a form KLeaner does not understand";
     let mut found = None;
     let mut top_level = true;
     for line in config.lines().map(str::trim) {
@@ -497,7 +497,7 @@ pub fn names(home: &Path) -> io::Result<HashMap<String, Option<String>>> {
     Ok(names)
 }
 
-/// The version of Codex's state database that MASKL was tested with.
+/// The version of Codex's state database that KLeaner was tested with.
 const STATE_VERSION: u32 = 5;
 
 /// The folders that can hold databases, each once. A note for every one that cannot be read.
@@ -1238,7 +1238,7 @@ mod tests {
         assert_eq!(found.inventory.links, found.state.links);
         assert!(!format!("{found:?}").contains("secret"));
 
-        // Its file still exists, but not where MASKL looks.
+        // Its file still exists, but not where KLeaner looks.
         write(home, "elsewhere.jsonl.zst", "x");
         add(D, &elsewhere);
         assert_eq!(session(&checked(home, &[home]), D).blocked.len(), 1);
@@ -1392,7 +1392,7 @@ mod tests {
         files
     }
 
-    const DATABASE_FOLDER: &str = "MASKL_TEST_DATABASE_FOLDER";
+    const DATABASE_FOLDER: &str = "KLEANER_TEST_DATABASE_FOLDER";
 
     /// Not a test by itself: the next one starts it as a second process.
     #[test]
@@ -1491,7 +1491,7 @@ mod tests {
         let connection = database(&live, "state_5.sqlite");
         let files =
             || ["", "-wal"].map(|s| fs::read(live.join(format!("state_5.sqlite{s}"))).unwrap());
-        // What MASKL says of these two files, and how many threads SQLite finds in them.
+        // What KLeaner says of these two files, and how many threads SQLite finds in them.
         let check = |database: &[u8], wal: &[u8]| {
             let copy = tempfile::tempdir_in(temp.path()).unwrap();
             let path = copy.path().join("state_5.sqlite");

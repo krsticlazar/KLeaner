@@ -65,7 +65,7 @@ pub fn connect_output() -> io::Result<()> {
 fn write(out: &mut String, data: &[ProviderData]) -> fmt::Result {
     writeln!(
         out,
-        "MASKL inventory. Sizes are estimates: file lengths, not space on disk."
+        "KLeaner inventory. Sizes are estimates: file lengths, not space on disk."
     )?;
     for provider in data {
         write_provider(out, provider)?;

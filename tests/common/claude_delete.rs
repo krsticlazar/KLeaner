@@ -982,7 +982,7 @@ fn claude_single_session_delete() {
     );
 }
 
-/// A's project folder is gone. MASKL deletes A alone; B and the project memory stay.
+/// A's project folder is gone. KLeaner deletes A alone; B and the project memory stay.
 #[test]
 #[ignore]
 fn claude_executor_deletes_a_session_without_its_folder() {
@@ -1108,7 +1108,7 @@ fn claude_running_process_is_recognised() {
     crate::assert_isolated(&sandbox, &files, &[]);
 }
 
-/// Whether the process list holds `pid` as a Claude process. MASKL tells this
+/// Whether the process list holds `pid` as a Claude process. KLeaner tells this
 /// only through the state of a session with a live record, so one is made up for `pid`.
 fn counts_as_claude(pid: u32) -> bool {
     let millis = SystemTime::now()
@@ -1267,7 +1267,7 @@ pub(super) fn print_end(path: &Path) {
 }
 
 /// Claude Code is killed in the middle of a turn: right after the prompt, while it waits for the
-/// first answer, after tool calls, and while a subagent waits. MASKL deletes each session, except
+/// first answer, after tool calls, and while a subagent waits. KLeaner deletes each session, except
 /// one that was killed before its transcript named the project folder. B stays.
 #[test]
 #[ignore]

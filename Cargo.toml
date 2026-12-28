@@ -1,5 +1,5 @@
 [package]
-name = "maskl"
+name = "kleaner"
 version = "0.3.0"
 edition = "2024"
 license = "MIT"

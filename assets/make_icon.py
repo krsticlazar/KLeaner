@@ -1,4 +1,4 @@
-"""Draw the MASKL icon and its Windows resource."""
+"""Draw the KLeaner icon and its Windows resource."""
 from pathlib import Path
 
 from PIL import Image, ImageDraw

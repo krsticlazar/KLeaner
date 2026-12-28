@@ -1,4 +1,4 @@
-//! Windows side of the update: the per-exe locks for an update and for jobs, closing the other MASKL processes of this
+//! Windows side of the update: the per-exe locks for an update and for jobs, closing the other KLeaner processes of this
 //! exact exe path, the rename swap with rollback, the relaunch handshake and cleanup.
 //!
 //! Contract with the version that is replaced:
@@ -34,6 +34,7 @@ use windows_sys::Win32::{
 
 use super::{CURRENT, Progress, Version};
 
+// MASKL 0.1.0 to 0.3.0 wait for this exact line before accepting an update.
 const STARTED_LINE: &str = "maskl-update-started";
 const CLOSE_WAIT: Duration = Duration::from_secs(15);
 const START_WAIT: Duration = Duration::from_secs(30);
@@ -53,20 +54,21 @@ fn sibling(exe: &Path, suffix: &str) -> PathBuf {
     exe.with_file_name(name)
 }
 
-/// The version in `maskl-<version>-windows-x86_64.exe`; `None` for any other name.
+/// The version in a KLeaner or MASKL release file name.
 fn named_version(exe: &Path) -> Option<Version> {
     let name = exe.file_name()?.to_str()?;
     Version::parse(
-        name.strip_prefix("maskl-")?
+        name.strip_prefix("kleaner-")
+            .or_else(|| name.strip_prefix("maskl-"))?
             .strip_suffix("-windows-x86_64.exe")?,
     )
 }
 
-/// `maskl-<other version>-windows-x86_64.exe` renamed to this version; `None` for any other name,
-/// because a name the user chose stays.
+/// Rename a release file from another version to the current KLeaner name.
+/// Keep any name the user chose.
 fn versioned(exe: &Path) -> Option<PathBuf> {
     (named_version(exe)? != Version::current())
-        .then(|| exe.with_file_name(format!("maskl-{CURRENT}-windows-x86_64.exe")))
+        .then(|| exe.with_file_name(format!("kleaner-{CURRENT}-windows-x86_64.exe")))
 }
 
 /// Where `exe` is now: Windows keeps reporting the path a process was started from, also after
@@ -98,6 +100,7 @@ const JOB: &str = "job";
 pub struct Lock(#[allow(dead_code)] Handle);
 
 fn mutex_name(exe: &Path, kind: &str) -> Vec<u16> {
+    // Keep the shared file name and mutex prefix used by MASKL 0.1.0 to 0.3.0.
     // An update changes the version in a release file name, so all versions share one lock.
     let exe = match named_version(exe) {
         Some(_) => exe.with_file_name("maskl-windows-x86_64.exe"),
@@ -117,7 +120,7 @@ fn create(exe: &Path, kind: &str) -> Result<(Lock, bool), String> {
     let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
     let existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
     if handle.is_null() {
-        return Err("MASKL could not check what its other windows do.".to_owned());
+        return Err("KLeaner could not check what its other windows do.".to_owned());
     }
     Ok((Lock(Handle(handle)), existed))
 }
@@ -140,11 +143,11 @@ fn exists(exe: &Path, kind: &str) -> bool {
 pub fn lock_update(exe: &Path) -> Result<Lock, String> {
     let (lock, existed) = create(exe, UPDATE)?;
     if existed {
-        return Err("Another MASKL window is already updating this copy of MASKL.".to_owned());
+        return Err("Another KLeaner window is already updating this copy of KLeaner.".to_owned());
     }
     if exists(exe, JOB) {
         return Err(
-            "A MASKL window is archiving or deleting. Wait until it has finished, then try again."
+            "A KLeaner window is archiving or deleting. Wait until it has finished, then try again."
                 .to_owned(),
         );
     }
@@ -156,14 +159,14 @@ pub fn lock_job(exe: &Path) -> Result<Lock, String> {
     let (lock, _) = create(exe, JOB)?;
     if exists(exe, UPDATE) {
         return Err(
-            "MASKL is being updated, so nothing was started. Try again after the update."
+            "KLeaner is being updated, so nothing was started. Try again after the update."
                 .to_owned(),
         );
     }
     Ok(lock)
 }
 
-/// After `staging` is verified: closes the other MASKL processes of `exe`, swaps `staging` into
+/// After `staging` is verified: closes the other KLeaner processes of `exe`, swaps `staging` into
 /// place, relaunches with `--updated`, waits for the start line and rolls back on failure.
 pub fn apply(exe: &Path, staging: &Path, progress: &dyn Fn(Progress)) -> Result<(), String> {
     progress(Progress::PreparingRestart);
@@ -220,7 +223,7 @@ pub fn apply(exe: &Path, staging: &Path, progress: &dyn Fn(Progress)) -> Result<
 
 fn rolled_back(exe: &Path, staging: &Path, old: &Path, reason: &str) -> String {
     match rollback(exe, staging, old) {
-        Ok(()) => format!("{reason}, so MASKL kept version {CURRENT}."),
+        Ok(()) => format!("{reason}, so KLeaner kept version {CURRENT}."),
         Err(error) => format!(
             "{reason}, and the previous version could not be restored ({error}). \
              It is saved as {}.",
@@ -230,7 +233,7 @@ fn rolled_back(exe: &Path, staging: &Path, old: &Path, reason: &str) -> String {
 }
 
 /// Swaps `staging` into place at `exe`, keeping the running exe as `old`. The two renames are not
-/// atomic: between them no file exists at `exe`. The update mutex keeps other MASKL copies from
+/// atomic: between them no file exists at `exe`. The update mutex keeps other KLeaner copies from
 /// starting meanwhile, and a failure of the second rename puts the old exe back.
 fn swap(exe: &Path, staging: &Path, old: &Path) -> Result<(), String> {
     if old.exists() {
@@ -242,7 +245,7 @@ fn swap(exe: &Path, staging: &Path, old: &Path) -> Result<(), String> {
         })?;
     }
     fs::rename(exe, old)
-        .map_err(|error| format!("Could not move the running MASKL aside ({error})."))?;
+        .map_err(|error| format!("Could not move the running KLeaner aside ({error})."))?;
     if let Err(error) = fs::rename(staging, exe) {
         let restored = fs::rename(old, exe);
         return Err(match restored {
@@ -276,7 +279,7 @@ fn close_others(exe: &Path) -> Result<(), String> {
             if unsafe { GetLastError() } == ERROR_INVALID_PARAMETER {
                 continue; // exited since the scan
             }
-            return Err("Could not check the other MASKL windows.".to_owned());
+            return Err("Could not check the other KLeaner windows.".to_owned());
         }
         pids.push(pid);
         handles.push(Handle(handle));
@@ -290,7 +293,7 @@ fn close_others(exe: &Path) -> Result<(), String> {
         let left = deadline.saturating_duration_since(Instant::now());
         if unsafe { WaitForSingleObject(handle.0, left.as_millis() as u32) } != WAIT_OBJECT_0 {
             return Err(
-                "Another MASKL window did not close. Close it and choose Update & restart again."
+                "Another KLeaner window did not close. Close it and choose Update & restart again."
                     .to_owned(),
             );
         }
@@ -310,7 +313,7 @@ unsafe extern "system" fn close_window(window: HWND, pids: LPARAM) -> i32 {
 
 /// PIDs of the other processes whose image is exactly `exe`; never matched by process name.
 fn other_pids(exe: &Path) -> Result<Vec<u32>, String> {
-    let scan_failed = || "Could not check the other MASKL windows.".to_owned();
+    let scan_failed = || "Could not check the other KLeaner windows.".to_owned();
     let mut system = System::new().map_err(|_| scan_failed())?;
     let kind = ProcessRefreshKind::nothing()
         .without_tasks()
@@ -356,7 +359,7 @@ pub fn startup(updated: bool) -> Result<(), String> {
         return Ok(());
     };
     if exists(&exe, UPDATE) {
-        return Err("MASKL is being updated. Start it again in a few seconds.".to_owned());
+        return Err("KLeaner is being updated. Start it again in a few seconds.".to_owned());
     }
     Ok(())
 }
@@ -414,7 +417,7 @@ mod tests {
     impl Dir {
         fn new(tag: &str) -> Self {
             let dir = std::env::temp_dir().join(format!(
-                "maskl update test {tag} {} Ağent Монитор",
+                "kleaner update test {tag} {} Ağent Монитор",
                 std::process::id()
             ));
             let _ = fs::remove_dir_all(&dir);
@@ -437,7 +440,7 @@ mod tests {
 
     #[test]
     fn sibling_names_keep_the_exe_file_name() {
-        for name in ["maskl.exe", "Agent Monitor.exe", "Ağent Монитор.exe"] {
+        for name in ["kleaner.exe", "Agent Monitor.exe", "Ağent Монитор.exe"] {
             let exe = Path::new(r"C:\Program Files\Ağent Монитор dir").join(name);
             let dir = exe.parent().unwrap();
             assert_eq!(staging_path(&exe), dir.join(format!("{name}.update-new")));
@@ -446,15 +449,22 @@ mod tests {
     }
 
     #[test]
+    fn start_signal_matches_previous_releases() {
+        assert_eq!(STARTED_LINE, "maskl-update-started");
+    }
+
+    #[test]
     fn only_a_release_file_name_follows_the_version() {
         let dir = Dir::new("versioned");
-        let current = dir.file(&format!("maskl-{CURRENT}-windows-x86_64.exe"), "new");
-        let old = current.with_file_name("maskl-0.0.1-windows-x86_64.exe");
+        let current = dir.file(&format!("kleaner-{CURRENT}-windows-x86_64.exe"), "new");
+        let old = current.with_file_name("kleaner-0.0.1-windows-x86_64.exe");
+        let legacy = current.with_file_name("maskl-0.1.0-windows-x86_64.exe");
+        assert_eq!(versioned(&legacy).as_ref(), Some(&current));
         assert_eq!(versioned(&old).as_ref(), Some(&current));
         for name in [
-            "maskl.exe",
+            "kleaner.exe",
             "Agent Monitor.exe",
-            "maskl-0.0.1-windows-x86_64 (1).exe",
+            "kleaner-0.0.1-windows-x86_64 (1).exe",
         ] {
             assert_eq!(versioned(&current.with_file_name(name)), None);
         }
@@ -485,7 +495,7 @@ mod tests {
     #[test]
     fn swap_without_staging_leaves_the_exe_unchanged() {
         let dir = Dir::new("missing");
-        let exe = dir.file("maskl.exe", "old");
+        let exe = dir.file("kleaner.exe", "old");
         let old = old_path(&exe);
         let error = swap(&exe, &staging_path(&exe), &old).unwrap_err();
         assert!(error.contains("new version"), "{error}");
@@ -496,7 +506,7 @@ mod tests {
     #[test]
     fn locks_follow_the_exe_and_not_its_spelling() {
         let dir = Dir::new("lock");
-        let exe = dir.file("maskl.exe", "");
+        let exe = dir.file("kleaner.exe", "");
         let other = dir.file("other.exe", "");
         let first = lock_update(&exe).unwrap();
         assert!(
@@ -520,19 +530,21 @@ mod tests {
         drop(lock_update(&exe).unwrap());
 
         // The name of a release file changes with an update, its lock does not.
-        let release = |version| exe.with_file_name(format!("maskl-{version}-windows-x86_64.exe"));
+        let release = |version| exe.with_file_name(format!("kleaner-{version}-windows-x86_64.exe"));
         let _job = lock_job(&release("0.1.0")).unwrap();
         assert!(lock_update(&release("0.2.0")).is_err());
+        let legacy = exe.with_file_name("maskl-0.3.0-windows-x86_64.exe");
+        assert!(lock_update(&legacy).is_err());
     }
 
     /// The other process of the next test: takes a lock, says how that went and holds it.
     #[test]
     fn lock_holder() {
-        let Some(exe) = std::env::var_os("MASKL_TEST_LOCK_EXE") else {
+        let Some(exe) = std::env::var_os("KLEANER_TEST_LOCK_EXE") else {
             return;
         };
         let exe = Path::new(&exe);
-        let _lock = match std::env::var("MASKL_TEST_LOCK").as_deref() {
+        let _lock = match std::env::var("KLEANER_TEST_LOCK").as_deref() {
             Ok(UPDATE) => lock_update(exe),
             _ => lock_job(exe),
         }
@@ -544,13 +556,13 @@ mod tests {
     #[test]
     fn an_update_and_a_job_in_two_processes_exclude_each_other_until_one_dies() {
         let dir = Dir::new("processes");
-        let exe = dir.file("maskl.exe", "");
+        let exe = dir.file("kleaner.exe", "");
         for held in [JOB, UPDATE] {
             let mut holder = Command::new(std::env::current_exe().unwrap())
                 .args(["update::windows::tests::lock_holder", "--exact"])
                 .arg("--nocapture")
-                .env("MASKL_TEST_LOCK_EXE", &exe)
-                .env("MASKL_TEST_LOCK", held)
+                .env("KLEANER_TEST_LOCK_EXE", &exe)
+                .env("KLEANER_TEST_LOCK", held)
                 .stdout(Stdio::piped())
                 .spawn()
                 .unwrap();
@@ -572,9 +584,9 @@ mod tests {
     #[test]
     fn only_leftover_files_are_removed_and_none_during_an_update() {
         let dir = Dir::new("leftover");
-        let exe = dir.file("maskl.exe", "keep");
-        dir.file("maskl.exe.update-new", "x");
-        dir.file("maskl.exe.update-old", "x");
+        let exe = dir.file("kleaner.exe", "keep");
+        dir.file("kleaner.exe.update-new", "x");
+        dir.file("kleaner.exe.update-old", "x");
         let update = lock_update(&exe).unwrap();
         clean_up(&exe);
         assert!(staging_path(&exe).exists() && old_path(&exe).exists());
@@ -611,14 +623,14 @@ mod tests {
     #[test]
     fn a_new_version_that_does_not_start_is_rolled_back() {
         let dir = Dir::new("rollback");
-        let exe = dir.file("maskl.exe", "old");
+        let exe = dir.file("kleaner.exe", "old");
         let staging = staging_path(&exe);
         let system = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap();
         // Exits at once without the start line.
         fs::copy(system.join("System32").join("where.exe"), &staging).unwrap();
         let error = apply(&exe, &staging, &|_| {}).unwrap_err();
         assert!(
-            error.contains("did not start, so MASKL kept version"),
+            error.contains("did not start, so KLeaner kept version"),
             "{error}"
         );
         assert_eq!(fs::read_to_string(&exe).unwrap(), "old");

@@ -1506,6 +1506,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "kleaner"
+version = "0.3.0"
+dependencies = [
+ "eframe",
+ "egui_kittest",
+ "minisign-verify",
+ "rfd",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sysinfo",
+ "tempfile",
+ "ureq",
+ "window-vibrancy",
+ "windows-sys 0.61.2",
+ "winresource",
+ "zstd",
+]
+
+[[package]]
 name = "kurbo"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1594,27 +1615,6 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
-
-[[package]]
-name = "maskl"
-version = "0.3.0"
-dependencies = [
- "eframe",
- "egui_kittest",
- "minisign-verify",
- "rfd",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "sysinfo",
- "tempfile",
- "ureq",
- "window-vibrancy",
- "windows-sys 0.61.2",
- "winresource",
- "zstd",
-]
 
 [[package]]
 name = "memchr"

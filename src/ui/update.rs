@@ -11,7 +11,7 @@ use eframe::egui::{self, ProgressBar, RichText, Spinner, Ui, ViewportCommand};
 use super::{fonts, icons, theme, view::size_text, widgets};
 use crate::update::{self, Progress, Release};
 
-const NOTICE: &str = "MASKL downloads the new version from GitHub and checks its signature. Then it \
+const NOTICE: &str = "KLeaner downloads the new version from GitHub and checks its signature. Then it \
 closes its open windows and starts again. It does not start an update while a window archives or \
 deletes.";
 enum Msg {
@@ -140,7 +140,7 @@ impl Updater {
                     );
                 }
                 Stage::Installing(progress) => {
-                    title(ui, icons::UPDATE, theme::ACCENT, "Updating MASKL");
+                    title(ui, icons::UPDATE, theme::ACCENT, "Updating KLeaner");
                     show_progress(ui, *progress);
                 }
                 Stage::Failed(error) => {
@@ -205,7 +205,7 @@ fn show_progress(ui: &mut Ui, progress: Progress) {
             return;
         }
         Progress::Verifying => "Checking the download",
-        Progress::PreparingRestart => "Closing the other MASKL windows",
+        Progress::PreparingRestart => "Closing the other KLeaner windows",
         Progress::Updating => "Starting the new version",
     };
     ui.horizontal(|ui| {
@@ -290,7 +290,7 @@ mod tests {
             harness.state_mut().install = Some(receiver);
             harness.key_press(Key::Escape);
             harness.run_steps(3);
-            harness.get_by_label("Updating MASKL");
+            harness.get_by_label("Updating KLeaner");
             let viewports = &mut harness.input_mut().viewports;
             let root = viewports.entry(ViewportId::ROOT).or_default();
             root.events.push(ViewportEvent::Close);

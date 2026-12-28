@@ -296,18 +296,18 @@ impl Action {
                         Err(TryRecvError::Disconnected) => {
                             // The thread died, so nothing is certain about the rest.
                             let rest = &preview.plan.operations[results.len()..];
-                            results.extend(
-                                rest.iter().map(|operation| ItemResult {
+                            results.extend(rest.iter().map(|operation| {
+                                ItemResult {
                                     item: Preview::item(operation).to_owned(),
                                     status: Status::Unknown,
                                     reason:
-                                        "MASKL stopped unexpectedly before this item was checked"
+                                        "KLeaner stopped unexpectedly before this item was checked"
                                             .into(),
                                     leftovers: Vec::new(),
                                     before: None,
                                     after: None,
-                                }),
-                            );
+                                }
+                            }));
                             finished = true;
                             break;
                         }
@@ -891,7 +891,7 @@ fn accepts(request: &Request, preview: &Preview) -> Vec<Accept> {
             what: Some(what),
             text: match what {
                 Acknowledgement::NewerVersion => format!(
-                    "I accept a version of {} that MASKL was not tested with.",
+                    "I accept a version of {} that KLeaner was not tested with.",
                     name(plan.provider)
                 ),
                 Acknowledgement::ProjectPurge => {
@@ -1013,7 +1013,7 @@ fn describe(request: &Request, preview: &Preview) -> Vec<Line> {
         )),
         _ => {
             lines.push(Line::warning(
-                "This cannot be undone, and MASKL makes no backup. Copy what you want to keep to \
+                "This cannot be undone, and KLeaner makes no backup. Copy what you want to keep to \
                  another folder first.",
             ));
             lines.push(Line::text(
@@ -1081,7 +1081,7 @@ fn describe(request: &Request, preview: &Preview) -> Vec<Line> {
         lines.push(Line::item(preview.label(Preview::item(operation))));
         match &operation.method {
             Method::DeleteFiles => lines.push(Line::text(
-                "MASKL deletes these files, then these folders once they are empty:",
+                "KLeaner deletes these files, then these folders once they are empty:",
             )),
             Method::Run(commands) => lines.extend(
                 commands

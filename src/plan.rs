@@ -22,7 +22,7 @@ use std::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Version(pub u32, pub u32, pub u32);
 
-/// The oldest and the newest version that MASKL was tested with.
+/// The oldest and the newest version that KLeaner was tested with.
 pub const TESTED_CLAUDE: [Version; 2] = [Version(2, 1, 355), Version(2, 1, 358)];
 pub const TESTED_CODEX: [Version; 2] = [Version(0, 179, 0), Version(0, 180, 0)];
 /// Older versions could purge the data of a project with a similar path.
@@ -68,7 +68,7 @@ pub enum Request<'a> {
 /// What the user must accept in addition to the plan itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Acknowledgement {
-    /// The provider's program is newer than every version that MASKL was tested with.
+    /// The provider's program is newer than every version that KLeaner was tested with.
     NewerVersion,
     /// A purge removes more than sessions: memory, prompts and the project's settings.
     ProjectPurge,
@@ -159,7 +159,7 @@ pub struct Operation {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Method {
-    /// MASKL deletes exactly `files`, then the empty `folders`.
+    /// KLeaner deletes exactly `files`, then the empty `folders`.
     DeleteFiles,
     /// The provider's program does the work, and `files` are what it is expected to change. Each
     /// command is an argument list that starts with the program's name. The first failure ends the
@@ -715,12 +715,12 @@ fn check_version(
     }
     if version < oldest {
         return Err(format!(
-            "{name} {version} is older than {oldest}, the oldest version that MASKL was tested with"
+            "{name} {version} is older than {oldest}, the oldest version that KLeaner was tested with"
         ));
     }
     Ok((version > newest).then(|| {
         format!(
-            "{name} {version} is newer than {newest}, the newest version that MASKL was tested with"
+            "{name} {version} is newer than {newest}, the newest version that KLeaner was tested with"
         )
     }))
 }
@@ -1206,7 +1206,7 @@ fn purge(
     let two_spellings = |a: &str, b: &str| {
         format!(
             "Claude Code lists this project under two spellings of its path ({a} and {b}), which \
-             MASKL does not purge"
+             KLeaner does not purge"
         )
     };
     // Without sessions, only its name shows which data folder is the project's.
@@ -1219,7 +1219,7 @@ fn purge(
     if bare {
         // Claude Code shortens a longer name and adds a code.
         if name.len() > 200 {
-            let reason = "its path is too long for MASKL to find its data folder";
+            let reason = "its path is too long for KLeaner to find its data folder";
             return Err(one(reason.into()));
         }
         let mut spellings = data.entries.iter().flatten();
@@ -1487,7 +1487,7 @@ fn purge(
         Some((folder, _)) => format!(
             "Project memory is DELETED. It is in {}. If this is a Git repository, its subfolders and \
              worktrees use the same memory and lose it too. Folders with a similar name, such as \
-             my-app and my_app, also use the same one. MASKL knows of no other here.",
+             my-app and my_app, also use the same one. KLeaner knows of no other here.",
             folder.join("memory").display()
         ),
         None => {
@@ -1508,13 +1508,13 @@ fn purge(
     if let Some(missing) = missing.filter(|_| memory_goes) {
         let memory = purged_memory(&files, &transcripts);
         warnings.memory_unchecked = Some(format!(
-            "{missing}, so MASKL cannot check whether a Git worktree elsewhere uses this memory. \
+            "{missing}, so KLeaner cannot check whether a Git worktree elsewhere uses this memory. \
              Purge deletes these memory files: {memory}"
         ));
     }
     if let Err(reason) = data.entries {
         warnings.others.push(format!(
-            "MASKL could not check completely which projects are below this folder or share its \
+            "KLeaner could not check completely which projects are below this folder or share its \
              memory: {reason}"
         ));
     }
@@ -2568,7 +2568,7 @@ pub mod tests {
             change(&mut data, &id, |session| session.state = RunState::Unknown);
             assert_blocked(&purge(&data, TESTED_CLAUDE[1], &good), path, "not certain");
         }
-        // Something in the project's folder that MASKL cannot explain.
+        // Something in the project's folder that KLeaner cannot explain.
         write(&fixture.home("projects/p/notes.txt"), "x");
         let [_, data] = fixture.collect();
         assert_blocked(&purge(&data, TESTED_CLAUDE[1], &good), path, "not known");
@@ -2780,7 +2780,7 @@ pub mod tests {
         assert!(purge(&data, Some(ALL), &[], "").operations.is_empty());
         fs::remove_file(extra).unwrap();
 
-        // MASKL deleted the sessions, and the empty folder stayed.
+        // KLeaner deleted the sessions, and the empty folder stayed.
         fs::remove_dir_all(folder.join("memory")).unwrap();
         let [_, data] = fixture.collect();
         blocked_by(
@@ -2872,20 +2872,20 @@ pub mod tests {
     fn long_and_remote_projects_without_sessions() {
         let fixture = Fixture::new();
         let long = format!(r"D:\{}", "a".repeat(200));
-        fixture.settings(&[&long, r"\\server\share\x", "relative", "/x", "d:/maskl-x"]);
+        fixture.settings(&[&long, r"\\server\share\x", "relative", "/x", "d:/kleaner-x"]);
         let [_, data] = fixture.collect();
         let paths = data
             .without_sessions
             .iter()
             .map(|p| p.path.as_deref().unwrap());
         let paths: Vec<_> = paths.map(|path| path.to_str().unwrap()).collect();
-        assert_eq!(paths, [long.as_str(), r"D:\maskl-x"]);
+        assert_eq!(paths, [long.as_str(), r"D:\kleaner-x"]);
         let text = fixture.bare_dry_run(None, &[], "");
         let shown = fixture.path("my app").display().to_string();
         let project = Path::new(&long);
         let dry_run = DryRun::parse(&text.replace(&shown, &long), "");
         let plan = tested(&data, Request::Purge { project, dry_run });
-        blocked_by(&plan, &long, "too long for MASKL to find its data folder");
+        blocked_by(&plan, &long, "too long for KLeaner to find its data folder");
     }
 
     #[test]

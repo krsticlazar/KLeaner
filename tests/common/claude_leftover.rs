@@ -1,4 +1,4 @@
-//! MASKL purges projects that have no sessions left, with the real Claude Code.
+//! KLeaner purges projects that have no sessions left, with the real Claude Code.
 //!
 //! The settings entries, prompts and memory are fixtures. Sessions, where a test has any, are real.
 
@@ -29,7 +29,7 @@ struct Home {
     other: String,
 }
 
-/// What is gone after MASKL ran.
+/// What is gone after KLeaner ran.
 #[derive(Debug, Default, PartialEq)]
 struct Gone {
     /// Files and folders, relative to the Claude home and with `/`.
@@ -147,7 +147,7 @@ impl Home {
         (entries.collect(), prompts.collect())
     }
 
-    /// Lets MASKL purge `target` and checks that nothing else changed than what the answer has.
+    /// Lets KLeaner purge `target` and checks that nothing else changed than what the answer has.
     fn purge(&self, target: &str) -> (Answer, Gone) {
         println!("\n######## {target}");
         let project = self.root().join("project");
@@ -172,7 +172,7 @@ impl Home {
             &env,
         );
         let after = settled(self.root());
-        print_diff("MASKL", &before, &after);
+        print_diff("KLeaner", &before, &after);
         let new = self.shared();
         // Claude Code can change its settings and copy them.
         let settings = |path: &Path| {
@@ -207,7 +207,7 @@ impl Home {
         (answer, gone)
     }
 
-    /// MASKL purges `target`: its entry, its prompt if there is one, and `data`.
+    /// KLeaner purges `target`: its entry, its prompt if there is one, and `data`.
     #[track_caller]
     fn purges(&self, target: &str, data: &[String]) -> Answer {
         let prompt = self.shared().1.iter().any(|project| project == target);
@@ -536,7 +536,7 @@ fn claude_leftover_files_in_use() {
         assert_eq!(status, expected, "{answer:?}");
         assert_eq!(gone.data, [""; 0]);
         if prompts {
-            // MASKL no longer lists the project, so it says what stays and how to finish.
+            // KLeaner no longer lists the project, so it says what stays and how to finish.
             assert_eq!(gone.entries, [slashes(&folder)]);
             assert!(gone.prompts.is_empty());
             assert!(

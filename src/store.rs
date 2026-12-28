@@ -97,7 +97,7 @@ pub fn metadata_below(root: &Path, path: &Path) -> io::Result<Metadata> {
     Err(refused("unexpected path"))
 }
 
-/// The only way MASKL opens a provider file, except for SQLite's own reads of a Codex database.
+/// The only way KLeaner opens a provider file, except for SQLite's own reads of a Codex database.
 /// Credentials are refused by name.
 pub fn open(root: &Path, path: &Path) -> io::Result<File> {
     let relative = path

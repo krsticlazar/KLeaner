@@ -164,7 +164,7 @@ impl Sandbox {
             }
         }
         let root = tempfile::Builder::new()
-            .prefix(&format!("maskl-provider-{suffix}"))
+            .prefix(&format!("kleaner-provider-{suffix}"))
             .tempdir_in(env::temp_dir())?
             .keep();
         guard.check(&root)?;
@@ -332,7 +332,7 @@ pub fn traces(home: &Path, ids: &[String]) -> io::Result<Vec<PathBuf>> {
         Ok(())
     }
     let mut needles: Vec<_> = ids.iter().map(|id| id.to_lowercase()).collect();
-    needles.push("maskl-provider-".into());
+    needles.push("kleaner-provider-".into());
     let mut found = Vec::new();
     for folder in [".claude", ".codex"] {
         let root = home.join(folder);

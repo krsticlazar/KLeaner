@@ -114,7 +114,7 @@ pub fn running_texts(provider: Provider, running: &[Running]) -> Vec<String> {
                 "close it",
             ),
             RunningKind::Unreadable => (
-                format!("{name} is running, but MASKL cannot read how it was started"),
+                format!("{name} is running, but KLeaner cannot read how it was started"),
                 "close it",
             ),
         };

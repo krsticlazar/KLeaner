@@ -1327,7 +1327,7 @@ fn totals(ui: &mut Ui, loaded: &Loaded) {
     text.push_str(" · sizes are estimates");
     widgets::wrapped(ui, &text);
     if others > 0 {
-        let text = "The status filter \"No sessions left\" lists projects without sessions: MASKL \
+        let text = "The status filter \"No sessions left\" lists projects without sessions: KLeaner \
                     found no sessions that ran in these folders. Worktrees are listed separately.";
         widgets::wrapped(ui, text);
     }

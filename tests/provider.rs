@@ -1,5 +1,5 @@
 mod common;
-// MASKL has no library, so the executor's tests compile its modules again.
+// KLeaner has no library, so the executor's tests compile its modules again.
 #[cfg(windows)]
 #[allow(dead_code)]
 #[path = "../src/claude.rs"]
@@ -526,12 +526,12 @@ fn traces_matches_names_only() {
     let home = sandbox.root().join("profile");
     assert!(common::traces(&home, &[]).unwrap().is_empty());
     let sessions = home.join(".codex/sessions");
-    let project = home.join(".claude/projects/C--Temp-MASKL-provider-x");
+    let project = home.join(".claude/projects/C--Temp-KLEANER-provider-x");
     fs::create_dir_all(&sessions).unwrap();
     fs::create_dir_all(&project).unwrap();
     let rollout = sessions.join("rollout-time-ABC-123.jsonl");
     fs::write(&rollout, b"").unwrap();
-    fs::write(sessions.join("other"), b"abc-123 maskl-provider-").unwrap();
+    fs::write(sessions.join("other"), b"abc-123 kleaner-provider-").unwrap();
     // A link's own name counts; what it points to does not.
     #[cfg(windows)]
     {
@@ -649,7 +649,7 @@ plugins = false
 [model_providers.mock]
 name = "Disposable mock"
 base_url = "{}/v1"
-env_key = "MASKL_MOCK_API_KEY"
+env_key = "KLEANER_MOCK_API_KEY"
 wire_api = "responses"
 supports_websockets = false
 requires_openai_auth = false
@@ -678,7 +678,7 @@ fn codex_creates_session() {
             "read-only",
             "Say hello.",
         ],
-        &[("MASKL_MOCK_API_KEY", "mock-key")],
+        &[("KLEANER_MOCK_API_KEY", "mock-key")],
     );
     assert!(mock.requests().contains(&"POST /v1/responses".to_owned()));
     assert!(files.iter().any(|(path, state)| {

@@ -36,7 +36,7 @@ fn main() -> eframe::Result {
     if let Err(message) = update::windows::startup(updated) {
         rfd::MessageDialog::new()
             .set_level(rfd::MessageLevel::Info)
-            .set_title("MASKL")
+            .set_title("KLeaner")
             .set_description(message)
             .show();
         return Ok(());
@@ -49,9 +49,9 @@ fn main() -> eframe::Result {
     if let Err(error) = &result {
         rfd::MessageDialog::new()
             .set_level(rfd::MessageLevel::Error)
-            .set_title("MASKL")
+            .set_title("KLeaner")
             .set_description(format!(
-                "MASKL could not start its window. It needs a graphics driver with OpenGL 2.0 or newer.\n\n{error}"
+                "KLeaner could not start its window. It needs a graphics driver with OpenGL 2.0 or newer.\n\n{error}"
             ))
             .show();
     }
@@ -60,7 +60,7 @@ fn main() -> eframe::Result {
 
 fn run(transparent: bool, updated: bool) -> eframe::Result {
     eframe::run_native(
-        "MASKL",
+        "KLeaner",
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
                 .with_inner_size([960.0, 680.0])

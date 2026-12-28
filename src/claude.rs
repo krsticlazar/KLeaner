@@ -73,7 +73,7 @@ pub fn entries(roots: &[Root]) -> Result<Vec<String>, &'static str> {
     // Claude Code uses it instead of `.claude.json`.
     match fs::symlink_metadata(home.join(".config.json")) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        _ => return Err("the Claude home has a .config.json, which MASKL does not read"),
+        _ => return Err("the Claude home has a .config.json, which KLeaner does not read"),
     }
     let folder = match root.origin {
         Origin::Default => home.parent().ok_or(UNREAD)?,
@@ -99,7 +99,7 @@ fn mentions(settings: &Option<Vec<String>>, names: &[&str]) -> bool {
 }
 
 /// Claude Code may have run with another environment, so `Origin::Default` is only a candidate.
-// shortcut: Windows folder name only; add `claude-<uid>` if MASKL supports other systems.
+// shortcut: Windows folder name only; add `claude-<uid>` if KLeaner supports other systems.
 fn temp_root(env: Env) -> Root {
     let configured = store::var(env, "CLAUDE_CODE_TMPDIR").map(|path| (Origin::Environment, path));
     let system = || {
@@ -677,7 +677,7 @@ fn add(session: &mut Session, entry: &Entry) {
 
 struct Entry {
     path: PathBuf,
-    /// Not exact if the name is not valid Unicode. Such a name matches nothing MASKL looks for.
+    /// Not exact if the name is not valid Unicode. Such a name matches nothing KLeaner looks for.
     name: String,
     /// An error for a link.
     metadata: io::Result<Metadata>,

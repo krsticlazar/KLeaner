@@ -16,8 +16,8 @@ use std::{
 const REPLY: &str = "Hello from mock.";
 
 /// The only shell command that a test may request, and only `claude_shell_session_delete` does.
-const SHELL_COMMAND: &str = "echo maskl-shell-marker";
-const SHELL_OUTPUT: &str = "maskl-shell-marker";
+const SHELL_COMMAND: &str = "echo kleaner-shell-marker";
+const SHELL_OUTPUT: &str = "kleaner-shell-marker";
 
 /// First-run questions, without whitespace. The sandbox config should prevent them all.
 const DIALOGS: [&str; 2] = ["Yes,Itrustthisfolder", "DoyouwanttousethisAPIkey?"];
@@ -541,7 +541,7 @@ fn delete_interactive_session(shell: bool) {
     );
 }
 
-/// An interactive Claude Code is killed while it waits for an answer. MASKL deletes its session.
+/// An interactive Claude Code is killed while it waits for an answer. KLeaner deletes its session.
 #[test]
 #[ignore]
 fn claude_executor_deletes_a_crashed_interactive_session() {

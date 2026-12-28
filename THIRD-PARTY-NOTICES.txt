@@ -1,6 +1,6 @@
-Third-party notices for MASKL
+Third-party notices for KLeaner
 
-MASKL contains the code and fonts below. Their licenses apply to them, not to MASKL itself. Where a crate offers a choice that includes the Apache License 2.0, MASKL uses it under that license. SQLite, which is also part of MASKL, is in the public domain.
+KLeaner contains the code and fonts below. Their licenses apply to them, not to KLeaner itself. Where a crate offers a choice that includes the Apache License 2.0, KLeaner uses it under that license. SQLite, which is also part of KLeaner, is in the public domain.
 
 ------------------------------------------------------------
 Apache License 2.0

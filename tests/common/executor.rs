@@ -1,4 +1,4 @@
-//! Runs MASKL's planner and executor on a sandbox. They work in a process of their own, because the
+//! Runs KLeaner's planner and executor on a sandbox. They work in a process of their own, because the
 //! programs they start inherit its environment, and it must hold only the sandbox's folders.
 
 use super::{Sandbox, gui, process};
@@ -19,13 +19,13 @@ use std::{
 };
 
 /// Holds the path of the request file. Only the harness sets it.
-pub const REQUEST: &str = "MASKL_TEST_REQUEST";
+pub const REQUEST: &str = "KLEANER_TEST_REQUEST";
 pub const REQUEST_FILE: &str = "temp/request.json";
 const ANSWER_FILE: &str = "temp/answer.json";
 const PLANNED_FILE: &str = "temp/planned";
 const GO_FILE: &str = "temp/go";
 /// Tests plant it in settings. No output may show it.
-pub const SECRET: &str = "maskl-planted-secret";
+pub const SECRET: &str = "kleaner-planted-secret";
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Mode {
@@ -103,7 +103,7 @@ pub fn run(
     println!("\nexecutor: {request}");
     let output = process::run_with_env(
         sandbox,
-        "maskl-executor",
+        "kleaner-executor",
         &[
             "--exact",
             "common::executor::executor_process",
@@ -156,7 +156,7 @@ fn executor_process() {
     // Before anything else: every folder that a provider uses is in the sandbox.
     let root = request.ancestors().nth(2).unwrap();
     let name = root.file_name().unwrap().to_str().unwrap();
-    assert!(name.starts_with("maskl-provider-"));
+    assert!(name.starts_with("kleaner-provider-"));
     for variable in [
         "CODEX_HOME",
         "CODEX_SQLITE_HOME",

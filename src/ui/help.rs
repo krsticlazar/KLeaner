@@ -48,7 +48,7 @@ struct Section {
 // them when the guide needs them.
 fn parse(text: &str) -> Vec<Section> {
     let mut sections = vec![Section {
-        title: "About MASKL".into(),
+        title: "About KLeaner".into(),
         blocks: Vec::new(),
     }];
     let mut header: Option<Vec<&str>> = None;
@@ -440,8 +440,8 @@ mod tests {
             section
         };
         for title in [
-            "About MASKL",
-            "What MASKL deletes",
+            "About KLeaner",
+            "What KLeaner deletes",
             "Actions",
             "Codex",
             "Claude Code",
@@ -542,7 +542,7 @@ mod tests {
         }
         for name in used {
             assert!(
-                name == "maskl" || named.contains(name.as_str()),
+                name == "kleaner" || named.contains(name.as_str()),
                 "add the license of {name} to THIRD-PARTY-NOTICES.txt"
             );
         }

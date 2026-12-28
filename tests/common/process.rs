@@ -364,7 +364,7 @@ fn prepare(
         if ![
             "ANTHROPIC_BASE_URL",
             "ANTHROPIC_API_KEY",
-            "MASKL_MOCK_API_KEY",
+            "KLEANER_MOCK_API_KEY",
             "DISABLE_TELEMETRY",
             "DISABLE_AUTOUPDATER",
             "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
@@ -389,11 +389,11 @@ fn prepare(
             return Err(refused());
         }
     }
-    // MASKL's dump can run while a provider holds files open. Its output is filtered by UUID
+    // KLeaner's dump can run while a provider holds files open. Its output is filtered by UUID
     // by the calling test, and isolation is checked after the provider exits.
-    let dump = name == "maskl" && args == ["--dump"] && !terminal;
+    let dump = name == "kleaner" && args == ["--dump"] && !terminal;
     // This test binary again. It starts providers, so it is checked like one.
-    let own = name == "maskl-executor" && !terminal;
+    let own = name == "kleaner-executor" && !terminal;
     let provider = !["cmd", "powershell"].contains(&name) && !dump;
     let home = PathBuf::from(env::var_os("USERPROFILE").ok_or_else(refused)?);
     if provider || dump {
@@ -407,7 +407,7 @@ fn prepare(
         trusted(Path::new(path), &forbidden)?;
     }
     let mut executable = if dump {
-        PathBuf::from(env!("CARGO_BIN_EXE_maskl"))
+        PathBuf::from(env!("CARGO_BIN_EXE_kleaner"))
     } else if own {
         env::current_exe()?
     } else {

@@ -27,7 +27,7 @@ pub fn current_exe() -> std::io::Result<std::path::PathBuf> {
 /// The owner's minisign public key, which signs `SHA256SUMS.txt`. Key ID 6C1501DF1964B2B8.
 const RELEASE_PUBLIC_KEY: &str = "RWS4smQZ3wEVbODDvM9RefY1xXAIS9cVRvS/lZVeeJ6klmHpJkDT9O7t";
 
-const REPO: &str = "krsticlazar/multi-agent-session-kleaner";
+const REPO: &str = "krsticlazar/KLeaner";
 const MAX_EXE_SIZE: u64 = 64 << 20;
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct Version {
@@ -73,7 +73,7 @@ pub struct Release {
     pub version: Version,
     /// GitHub release page, opened by "View release notes".
     pub page_url: String,
-    /// `maskl-<ver>-windows-x86_64.exe`.
+    /// `kleaner-<ver>-windows-x86_64.exe`.
     pub asset_name: String,
     pub asset_url: String,
     pub asset_size: u64,
@@ -111,13 +111,13 @@ fn endpoints() -> Endpoints {
     // Test hooks for local end-to-end runs; compiled out of release builds.
     #[cfg(debug_assertions)]
     {
-        if let Ok(server) = std::env::var("MASKL_UPDATE_SERVER") {
+        if let Ok(server) = std::env::var("KLEANER_UPDATE_SERVER") {
             let server = server.trim_end_matches('/');
             endpoints.api = format!("{server}/repos/{REPO}/releases/latest");
             endpoints.base = format!("{server}/{REPO}");
             endpoints.https_only = false;
         }
-        if let Ok(key) = std::env::var("MASKL_UPDATE_KEY") {
+        if let Ok(key) = std::env::var("KLEANER_UPDATE_KEY") {
             endpoints.key = key;
         }
     }
@@ -154,7 +154,7 @@ pub fn parse_release(json: &[u8], current: Version, base: &str) -> Result<Option
         return Ok(None);
     }
 
-    let asset_name = format!("maskl-{version}-windows-x86_64.exe");
+    let asset_name = format!("kleaner-{version}-windows-x86_64.exe");
     let sums_name = "SHA256SUMS.txt";
     let signature_name = "SHA256SUMS.txt.minisig";
     let assets = root["assets"].as_array().map_or(&[][..], Vec::as_slice);
@@ -267,7 +267,7 @@ fn open(
         .into();
     let mut request = agent
         .get(url)
-        .header("User-Agent", format!("maskl/{CURRENT}"));
+        .header("User-Agent", format!("kleaner/{CURRENT}"));
     for (name, value) in headers {
         request = request.header(*name, *value);
     }
@@ -295,7 +295,7 @@ fn get_capped(
 
 /// For an archive, a deletion or a purge in this window: no update of this exe can run meanwhile.
 pub fn lock_job() -> Result<windows::Lock, String> {
-    let exe = current_exe().map_err(|e| format!("MASKL cannot find its own file: {e}"))?;
+    let exe = current_exe().map_err(|e| format!("KLeaner cannot find its own file: {e}"))?;
     windows::lock_job(&exe)
 }
 
@@ -329,7 +329,7 @@ fn check_at(endpoints: &Endpoints) -> Option<Release> {
 /// runs and has confirmed its start, so this process must close its window now. Errors are readable
 /// sentences for the dialog.
 pub fn install(release: &Release, progress: &dyn Fn(Progress)) -> Result<(), String> {
-    let exe = current_exe().map_err(|e| format!("MASKL cannot find its own file: {e}"))?;
+    let exe = current_exe().map_err(|e| format!("KLeaner cannot find its own file: {e}"))?;
     let _lock = windows::lock_update(&exe)?;
     let staging = windows::staging_path(&exe);
     download(&endpoints(), release, &staging, progress)?;
@@ -348,10 +348,10 @@ fn download(
     let _ = fs::remove_file(staging);
     let file = File::create_new(staging).map_err(|e| match e.kind() {
         std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => format!(
-            "MASKL cannot write to {}. Move MASKL to a folder you can write to, or download the new version by hand.",
+            "KLeaner cannot write to {}. Move KLeaner to a folder you can write to, or download the new version by hand.",
             staging.parent().unwrap_or(staging).display()
         ),
-        _ => format!("MASKL cannot create {}: {e}", staging.display()),
+        _ => format!("KLeaner cannot create {}: {e}", staging.display()),
     })?;
     fetch_verified(endpoints, release, file, progress).inspect_err(|_| {
         let _ = fs::remove_file(staging);
@@ -406,7 +406,7 @@ fn fetch_verified(
         }
         hasher.update(&buffer[..n]);
         file.write_all(&buffer[..n])
-            .map_err(|e| format!("MASKL cannot write the update to disk: {e}"))?;
+            .map_err(|e| format!("KLeaner cannot write the update to disk: {e}"))?;
         done += n as u64;
         if done - reported >= 64 << 10 {
             progress(Progress::Downloading { done, total });
@@ -426,7 +426,7 @@ fn fetch_verified(
     }
     file.flush()
         .and_then(|()| file.sync_all())
-        .map_err(|e| format!("MASKL cannot finish writing the update: {e}"))
+        .map_err(|e| format!("KLeaner cannot finish writing the update: {e}"))
 }
 
 #[cfg(test)]
@@ -434,8 +434,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    const BASE: &str = "https://github.com/krsticlazar/multi-agent-session-kleaner";
-    const EXE: &str = "maskl-0.2.0-windows-x86_64.exe";
+    const BASE: &str = "https://github.com/krsticlazar/KLeaner";
+    const EXE: &str = "kleaner-0.2.0-windows-x86_64.exe";
     const SUMS: &str = include_str!("../../tests/fixtures/update/SHA256SUMS.txt");
     const SIGNATURE: &str = include_str!("../../tests/fixtures/update/SHA256SUMS.txt.minisig");
     const TEST_KEY: &str = include_str!("../../tests/fixtures/update/test.pub");
@@ -451,7 +451,7 @@ mod tests {
     }
 
     fn release_json(base: &str, tag: &str) -> Value {
-        let exe = format!("maskl-{}-windows-x86_64.exe", &tag[1..]);
+        let exe = format!("kleaner-{}-windows-x86_64.exe", &tag[1..]);
         let url = |name: &str| format!("{base}/releases/download/{tag}/{name}");
         json!({
             "tag_name": tag,
@@ -549,7 +549,7 @@ mod tests {
         }
         // Only an exact asset name counts.
         let mut release = ok.clone();
-        release["assets"][0]["name"] = json!("maskl-0.2.0-windows-x86_64.exe.zip");
+        release["assets"][0]["name"] = json!("kleaner-0.2.0-windows-x86_64.exe.zip");
         assert!(parse(&release, "0.1.0").unwrap().is_none());
     }
 
@@ -558,9 +558,9 @@ mod tests {
         let ok = release_json(BASE, "v0.2.0");
         let mut cases = Vec::new();
         for host in [
-            "https://github.com.evil.example/krsticlazar/multi-agent-session-kleaner",
-            "https://github.com/other/multi-agent-session-kleaner",
-            "http://github.com/krsticlazar/multi-agent-session-kleaner",
+            "https://github.com.evil.example/krsticlazar/KLeaner",
+            "https://github.com/other/KLeaner",
+            "http://github.com/krsticlazar/KLeaner",
         ] {
             let mut release = ok.clone();
             release["assets"][1]["browser_download_url"] =
@@ -663,12 +663,12 @@ mod tests {
 
     #[test]
     fn release_builds_default_to_https_production() {
-        // MASKL_UPDATE_* are not set by the test run, so this is the production configuration.
-        if std::env::var_os("MASKL_UPDATE_SERVER").is_none() {
+        // KLEANER_UPDATE_* are not set by the test run, so this is the production configuration.
+        if std::env::var_os("KLEANER_UPDATE_SERVER").is_none() {
             let endpoints = endpoints();
             assert_eq!(
                 endpoints.api,
-                "https://api.github.com/repos/krsticlazar/multi-agent-session-kleaner/releases/latest"
+                "https://api.github.com/repos/krsticlazar/KLeaner/releases/latest"
             );
             assert_eq!(endpoints.base, BASE);
             assert!(endpoints.https_only);
@@ -733,17 +733,15 @@ mod tests {
 
         fn endpoints_at(origin: &str, key: &str) -> Endpoints {
             Endpoints {
-                api: format!(
-                    "{origin}/repos/krsticlazar/multi-agent-session-kleaner/releases/latest"
-                ),
-                base: format!("{origin}/krsticlazar/multi-agent-session-kleaner"),
+                api: format!("{origin}/repos/krsticlazar/KLeaner/releases/latest"),
+                base: format!("{origin}/krsticlazar/KLeaner"),
                 key: key.to_owned(),
                 https_only: false,
             }
         }
 
         fn latest(origin: &str, _path: &str) -> Vec<u8> {
-            let base = format!("{origin}/krsticlazar/multi-agent-session-kleaner");
+            let base = format!("{origin}/krsticlazar/KLeaner");
             let body = serde_json::to_vec(&release_json(&base, "v99.0.0")).unwrap();
             response("200 OK", "Content-Type: application/json\r\n", &body)
         }
@@ -753,16 +751,20 @@ mod tests {
             let (origin, requests) = serve(latest);
             let release = check_at(&endpoints_at(&origin, "key")).unwrap();
             assert_eq!(release.version, v("99.0.0"));
-            assert_eq!(release.asset_name, "maskl-99.0.0-windows-x86_64.exe");
+            assert_eq!(release.asset_name, "kleaner-99.0.0-windows-x86_64.exe");
             let requests = requests.lock().unwrap();
             assert_eq!(requests.len(), 1);
-            let head = requests[0].to_lowercase();
-            assert!(head.starts_with(
-                "get /repos/krsticlazar/multi-agent-session-kleaner/releases/latest "
-            ));
-            assert!(head.contains(&format!("user-agent: maskl/{CURRENT}\r\n")));
-            assert!(head.contains("accept: application/vnd.github+json\r\n"));
-            assert!(head.contains("x-github-api-version: 2022-11-28\r\n"));
+            let head = &requests[0];
+            assert!(head.starts_with("GET /repos/krsticlazar/KLeaner/releases/latest "));
+            let header = |name: &str| {
+                head.lines().find_map(|line| {
+                    let (key, value) = line.split_once(": ")?;
+                    key.eq_ignore_ascii_case(name).then_some(value)
+                })
+            };
+            assert_eq!(header("User-Agent").unwrap(), format!("kleaner/{CURRENT}"));
+            assert_eq!(header("Accept"), Some("application/vnd.github+json"));
+            assert_eq!(header("X-GitHub-Api-Version"), Some("2022-11-28"));
         }
 
         #[test]
@@ -839,9 +841,9 @@ mod tests {
             // Per server port, because tests that share a folder race to create and remove it.
             let port = origin.rsplit(':').next().unwrap();
             let dir = std::env::temp_dir()
-                .join(format!("maskl-update-test-{}-{port}", std::process::id()));
+                .join(format!("kleaner-update-test-{}-{port}", std::process::id()));
             fs::create_dir_all(&dir).unwrap();
-            let staging = dir.join("maskl.exe.update-new");
+            let staging = dir.join("kleaner.exe.update-new");
             fs::write(&staging, b"leftover").unwrap();
             let steps = RefCell::new(Vec::new());
             let result = download(&endpoints_at(&origin, key), &release, &staging, &|p| {
