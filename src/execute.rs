@@ -22,6 +22,10 @@ use std::{
     time::Duration,
 };
 
+#[path = "execute/windows.rs"]
+mod windows;
+use windows::how_to_finish;
+
 /// Long, because a program that is stopped in the middle leaves an unknown state.
 pub const TIMEOUT: Duration = Duration::from_secs(300);
 const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
@@ -763,22 +767,6 @@ impl Executor<'_> {
 fn still_there(now: &DryRun, path: &Path) -> Vec<String> {
     let line = |item| format!("{item} still has data of {}", path.display());
     now.shared().map(line).collect()
-}
-
-/// Without its sessions and its settings entry, KLeaner does not list the project any more.
-fn how_to_finish(project: &Path) -> String {
-    let project = project.display().to_string();
-    // The user may copy it into a shell, which would read these inside quotes.
-    // PowerShell takes the curly quotes for `"`.
-    const SPECIAL: [char; 8] = ['"', '\u{201c}', '\u{201d}', '\u{201e}', '$', '`', '%', '!'];
-    let command = if project.contains(SPECIAL) {
-        "`claude purge` with its folder".into()
-    } else {
-        format!("`claude purge \"{project}\"`")
-    };
-    format!(
-        "KLeaner may no longer list the project; to remove the rest, run {command} in a terminal"
-    )
 }
 
 /// Whether the operation archives (`true`) or unarchives (`false`) a session.

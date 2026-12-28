@@ -16,6 +16,11 @@ use std::{
     time::SystemTime,
 };
 
+// Other systems currently use the same temporary folder lookup.
+#[path = "claude/windows.rs"]
+mod windows;
+use windows::temp_root;
+
 /// The Claude home first, then its temp folder.
 // shortcut: managed settings are not read; read them if Claude Code users on managed PCs report
 // sessions in a folder that is not listed.
@@ -96,24 +101,6 @@ fn mentions(settings: &Option<Vec<String>>, names: &[&str]) -> bool {
         keys.iter()
             .any(|key| names.iter().any(|name| key.eq_ignore_ascii_case(name)))
     })
-}
-
-/// Claude Code may have run with another environment, so `Origin::Default` is only a candidate.
-// shortcut: Windows folder name only; add `claude-<uid>` if KLeaner supports other systems.
-fn temp_root(env: Env) -> Root {
-    let configured = store::var(env, "CLAUDE_CODE_TMPDIR").map(|path| (Origin::Environment, path));
-    let system = || {
-        let path = store::var(env, "TEMP").or_else(|| store::var(env, "TMP"))?;
-        Some((Origin::Default, path))
-    };
-    match configured.or_else(system) {
-        Some((origin, path)) => store::root(RootKind::ClaudeTemp, origin, path.join("claude")),
-        None => store::unknown(
-            RootKind::ClaudeTemp,
-            Origin::Default,
-            "the temp folder is not set",
-        ),
-    }
 }
 
 const NOT_PROVEN: &str = "it is not proven that this belongs to the session alone";
