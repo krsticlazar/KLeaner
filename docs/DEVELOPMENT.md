@@ -32,7 +32,11 @@ For a release on both platforms, regenerate **one** `SHA256SUMS.txt` on Linux wi
 
 In either case, keep the default two spaces between each hash and filename and use LF line endings. The installer is stricter than the updaters and rejects `HASH *name` entries and Windows (CRLF) line endings.
 
-Verify all entries against the final files. The owner signs the final list with the Ed25519 release key. Before publishing, run the release's `install.sh` against the final signed files with a disposable `HOME` and `minisign` installed. Confirm that signature verification, checksum checks and installation all succeed. Publish the list and its `SHA256SUMS.txt.minisig` signature alongside the files.
+Verify all entries against the final files. The owner signs the final list with the Ed25519 release key.
+
+Before publishing, make a temporary copy of the generated `install.sh`. Change only `base` to the local release directory's `file://` URL and curl's `--proto` argument from `'=https'` to `'=file'`. Keep the release public key unchanged. Run the copy with a disposable `HOME` and `minisign` installed. Confirm that signature verification, checksum checks and installation all succeed.
+
+Publish the original installer and other release files alongside `SHA256SUMS.txt` and `SHA256SUMS.txt.minisig`. After publishing, set a fresh disposable `HOME` in the shell and run the installation command from the release notes unchanged once.
 
 ## Check Windows from Linux
 

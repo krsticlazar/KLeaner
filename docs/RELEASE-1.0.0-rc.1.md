@@ -28,4 +28,6 @@ minisign -Vm SHA256SUMS.txt -x SHA256SUMS.txt.minisig -P RWQ/bVJ5HI7oe6XkZR2U4UU
 
 Distribution tests used an earlier build in ten Linux container images. They covered installation, session listing, blocked action previews on synthetic sessions and removal. These tests did not open the window, use real session data, run provider commands or verify a live GitHub download.
 
-On Fedora 45, desktop review was limited to captured frames of the Codex list on Wayland and XWayland. The title bar, clipboard and other screens remain unchecked. Back up your data before trying permanent deletion.
+Separate container tests ran Codex 0.180.0 and Claude Code 2.1.358. Linux updater tests used a script as the new version. No one has yet run an update between two real Linux builds.
+
+On Fedora 45, desktop review was limited to captured frames of the Codex list on Wayland and XWayland. The title bar, clipboard and other screens remain unchecked. No one has yet deleted sessions through the KLeaner window on a real desktop. Back up your data before trying permanent deletion.
