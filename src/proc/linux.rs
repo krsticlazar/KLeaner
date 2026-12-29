@@ -25,7 +25,8 @@ impl Process {
 
     fn script(&self, product: &str) -> bool {
         self.matches(|name| matches!(name, "node" | "nodejs" | "bun"))
-            && (self.args.is_empty()
+            && (self.exe.is_none()
+                || self.args.is_empty()
                 || self
                     .args
                     .iter()
@@ -80,35 +81,85 @@ impl LiveRecord {
 }
 
 // Field 2 can contain spaces, ')' and non-UTF8 bytes. Field 22 is procStart.
-fn stat(dir: &Path) -> io::Result<Option<u64>> {
+fn stat(dir: &Path) -> io::Result<Option<(u32, u64)>> {
     let bytes = fs::read(dir.join("stat"))?;
     let end = bytes
         .iter()
         .rposition(|&b| b == b')')
         .ok_or(io::ErrorKind::InvalidData)?;
-    let mut fields = std::str::from_utf8(&bytes[end + 1..])
+    let fields: Vec<_> = std::str::from_utf8(&bytes[end + 1..])
         .map_err(|_| io::ErrorKind::InvalidData)?
-        .split_ascii_whitespace();
-    if matches!(fields.next(), Some("Z" | "X")) {
-        return Ok(None);
+        .split_ascii_whitespace()
+        .collect();
+    let number = |field: usize| {
+        fields
+            .get(field - 3)
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or(io::ErrorKind::InvalidData)
+    };
+    if matches!(fields.first(), Some(&"Z" | &"X")) {
+        // A dead leader can still have live threads holding session files.
+        return if number(20)? == 1 {
+            Ok(None)
+        } else {
+            Err(io::ErrorKind::InvalidData.into())
+        };
     }
-    let flags: u64 = fields
-        .nth(5)
-        .and_then(|s| s.parse().ok())
-        .ok_or(io::ErrorKind::InvalidData)?;
-    if flags & 0x0020_0000 != 0 {
+    if number(9)? & 0x0020_0000 != 0 {
         // PF_KTHREAD
         return Ok(None);
     }
-    let ticks = fields
-        .nth(12)
-        .and_then(|s| s.parse().ok())
-        .ok_or(io::ErrorKind::InvalidData)?;
-    Ok(Some(ticks))
+    let parent = u32::try_from(number(4)?).map_err(|_| io::ErrorKind::InvalidData)?;
+    Ok(Some((parent, number(22)?)))
+}
+
+fn inspect(dir: &Path, pid: u32) -> io::Result<Option<(u32, Process)>> {
+    let Some((parent, start)) = stat(dir)? else {
+        return Ok(None);
+    };
+    let name = String::from_utf8_lossy(&fs::read(dir.join("comm"))?)
+        .trim_end()
+        .to_ascii_lowercase();
+    // Even our own service manager may deny access to exe. Keep both other
+    // sources of identity, and treat unidentified script runtimes conservatively.
+    let exe = fs::read_link(dir.join("exe")).ok();
+    let cmd = fs::read(dir.join("cmdline"))?;
+    if cmd.is_empty() || cmd[0] == 0 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut words = cmd
+        .split(|&b| b == 0)
+        .map(|a| String::from_utf8_lossy(a).into_owned());
+    let args = words.next().into_iter().collect();
+    let mut process = Process {
+        pid,
+        name,
+        exe,
+        args,
+        start,
+    };
+    if process.is_claude()
+        || process.is_codex()
+        || process.matches(|n| matches!(n, "node" | "nodejs" | "bun"))
+    {
+        process.args.extend(words);
+    }
+    Ok(
+        (process.is_claude() || process.is_codex() || process.is_desktop_app(Provider::Codex))
+            .then_some((parent, process)),
+    )
+}
+
+fn candidate(dir: &Path, pid: u32) -> io::Result<Option<(u32, Process)>> {
+    match inspect(dir, pid) {
+        Err(_) if !dir.try_exists()? => Ok(None),
+        result => result,
+    }
 }
 
 fn scan(root: &Path) -> io::Result<Vec<Process>> {
     let mut found = Vec::new();
+    let mut native_parents = HashSet::new();
     let mut saw_self = false;
     for entry in fs::read_dir(root)? {
         let entry = entry?;
@@ -116,44 +167,52 @@ fn scan(root: &Path) -> io::Result<Vec<Process>> {
             continue;
         };
         saw_self |= pid == std::process::id();
-        let dir = entry.path();
-        let Some(start) = stat(&dir)? else { continue };
-        let name = String::from_utf8_lossy(&fs::read(dir.join("comm"))?)
-            .trim_end()
-            .to_ascii_lowercase();
-        let ours = entry.metadata()?.uid() == rustix::process::geteuid().as_raw();
-        let exe = fs::read_link(dir.join("exe"));
-        let cmd = fs::read(dir.join("cmdline"));
-        // Another user's exe is normally inaccessible. Still count visible provider names.
-        let cmd = cmd.unwrap_or_default();
-        if ours && (exe.is_err() || cmd.is_empty() || cmd[0] == 0) {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        let mut words = cmd
-            .split(|&b| b == 0)
-            .map(|a| String::from_utf8_lossy(a).into_owned());
-        let args = words.next().filter(|a| !a.is_empty()).into_iter().collect();
-        let mut process = Process {
-            pid,
-            name,
-            exe: exe.ok(),
-            args,
-            start,
-        };
-        // Only interpret later arguments for providers and script runtimes.
-        if process.is_claude()
-            || process.is_codex()
-            || process.matches(|n| matches!(n, "node" | "nodejs" | "bun"))
-        {
-            process.args.extend(words);
-        }
-        if process.is_claude() || process.is_codex() || process.is_desktop_app(Provider::Codex) {
+        if let Some((parent, process)) = candidate(&entry.path(), pid)? {
+            if process.exe.as_ref().is_some_and(|p| p.ends_with("codex")) {
+                native_parents.insert(parent);
+            }
             found.push(process);
         }
     }
+    // npm waits for the native child. Without that direct child the script
+    // itself remains a possible writer.
+    found.retain(|p| {
+        !(matches!(p.name.as_str(), "node" | "nodejs")
+            && native_parents.contains(&p.pid)
+            && p.exe.is_some()
+            && p.args
+                .get(1)
+                .is_some_and(|s| Path::new(s).ends_with("@openai/codex/bin/codex.js")))
+    });
     saw_self
         .then_some(found)
         .ok_or(io::ErrorKind::InvalidData.into())
+}
+
+fn flock_inodes(root: &Path) -> io::Result<HashSet<u64>> {
+    let mut inodes = HashSet::new();
+    for line in fs::read_to_string(root.join("locks"))?.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let invalid = io::ErrorKind::InvalidData;
+        fields
+            .next()
+            .and_then(|id| id.strip_suffix(':')?.parse::<u64>().ok())
+            .ok_or(invalid)?;
+        let mut kind = fields.next().ok_or(invalid)?;
+        if kind == "->" {
+            kind = fields.next().ok_or(invalid)?;
+        }
+        if kind == "FLOCK" {
+            // btrfs may report a different device here. A coincident inode
+            // on another filesystem can only make us block unnecessarily.
+            let inode = fields
+                .nth(3)
+                .and_then(|s| s.rsplit_once(':')?.1.parse().ok())
+                .ok_or(invalid)?;
+            inodes.insert(inode);
+        }
+    }
+    Ok(inodes)
 }
 
 impl Processes {
@@ -196,11 +255,15 @@ impl Processes {
                 held.extend(locks);
             }
         }
+        // Catch writers that appeared after the process snapshot.
+        let flocks = flock_inodes(root);
         for session in &mut inventory.sessions {
             session.state = RunState::Unknown;
+            let Ok(inodes) = &flocks else { continue };
             let file = home.join(LOCKS).join(format!("{}.lock", session.id));
             match store::file_metadata(home, &file) {
                 Ok(m) if held.contains(&(m.dev(), m.ino())) => session.state = RunState::Alive,
+                Ok(m) if inodes.contains(&m.ino()) => {}
                 Ok(_) if trusted => session.state = RunState::Dead,
                 Err(e) if trusted && e.kind() == io::ErrorKind::NotFound => {
                     session.state = RunState::Dead
@@ -209,6 +272,23 @@ impl Processes {
             }
         }
     }
+}
+
+fn writer_info(info: &str, pid: u32, inode: u64) -> bool {
+    info.lines().any(|line| {
+        let mut fields = line.split_ascii_whitespace();
+        fields.next() == Some("lock:")
+            && fields.nth(1) == Some("FLOCK")
+            && fields.next() == Some("ADVISORY")
+            && fields.next() == Some("WRITE")
+            && fields.next().and_then(|s| s.parse().ok()) == Some(pid)
+            && fields
+                .next()
+                .and_then(|s| s.rsplit(':').next()?.parse().ok())
+                == Some(inode)
+            && fields.next() == Some("0")
+            && fields.next() == Some("EOF")
+    })
 }
 
 // Compare stat on both ends. The device printed in lock records can differ on btrfs.
@@ -233,26 +313,15 @@ fn writer_locks(dir: &Path, process: &Process, home: &Path) -> io::Result<HashSe
             return Err(io::ErrorKind::InvalidData.into());
         }
         let info = fs::read_to_string(dir.join("fdinfo").join(entry.file_name()))?;
-        let locked = info.lines().any(|line| {
-            let mut fields = line.split_ascii_whitespace();
-            fields.next() == Some("lock:")
-                && fields.nth(1) == Some("FLOCK")
-                && fields.next() == Some("ADVISORY")
-                && fields.next() == Some("WRITE")
-                && fields.next().and_then(|s| s.parse().ok()) == Some(process.pid)
-                && fields
-                    .next()
-                    .and_then(|s| s.rsplit(':').next()?.parse().ok())
-                    == Some(m.ino())
-                && fields.next() == Some("0")
-                && fields.next() == Some("EOF")
-        });
-        if !locked || !m.is_file() || fs::read_link(entry.path())? != target {
+        if !writer_info(&info, process.pid, m.ino())
+            || !m.is_file()
+            || fs::read_link(entry.path())? != target
+        {
             return Err(io::ErrorKind::InvalidData.into());
         }
         held.insert((m.dev(), m.ino()));
     }
-    if stat(dir)? != Some(process.start) {
+    if stat(dir)?.map(|(_, start)| start) != Some(process.start) {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(held)
@@ -298,6 +367,13 @@ mod tests {
                 "/x/v",
                 Provider::Claude,
             ),
+            (
+                "5",
+                "/x/claude/versions/2.1.358",
+                "/proc/self/fd/5",
+                Provider::Claude,
+            ),
+            ("5", "/x/codex", "/proc/self/fd/5", Provider::Codex),
             ("renamed", "/x/other", "/bin/claude", Provider::Claude),
             ("claude-private!", "/x/other", "other", Provider::Claude),
             ("renamed", "/x/codex (deleted)", "other", Provider::Codex),
@@ -339,11 +415,105 @@ mod tests {
         fixture(root, "other", "/bin/other", "other");
         let dir = root.join(std::process::id().to_string());
         fs::remove_file(dir.join("exe")).unwrap();
+        assert!(scan(root).unwrap().is_empty());
+        fs::write(dir.join("cmdline"), "").unwrap();
         assert!(scan(root).is_err());
-        fs::write(dir.join("stat"), "1 (gone) Z").unwrap();
+        fs::write(
+            dir.join("stat"),
+            "1 (gone) Z 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 2",
+        )
+        .unwrap();
+        assert!(scan(root).is_err());
+        fs::write(
+            dir.join("stat"),
+            "1 (gone) Z 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 1",
+        )
+        .unwrap();
         assert!(scan(root).unwrap().is_empty());
         fs::write(dir.join("stat"), "1 (bad) S").unwrap();
         assert!(scan(root).is_err());
+    }
+
+    #[test]
+    fn unreadable_executable_keeps_provider_and_runtime_candidates() {
+        for (name, arg, expected) in [
+            ("systemd", "/usr/lib/systemd/systemd", [false, false]),
+            ("claude", "other", [true, false]),
+            ("other", "/bin/codex", [false, true]),
+            ("node", "other", [true, true]),
+            ("other", "/bin/bun", [true, true]),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            fixture(root, name, "/bin/other", arg);
+            fs::remove_file(root.join(std::process::id().to_string()).join("exe")).unwrap();
+            let processes = Processes(Some(scan(root).unwrap()));
+            assert_eq!(
+                [Provider::Claude, Provider::Codex].map(|p| !processes.running(p).is_empty()),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_vanished_process_can_be_ignored_on_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("42");
+        fs::create_dir(&dir).unwrap();
+        assert!(candidate(&dir, 42).is_err());
+        fs::remove_dir(&dir).unwrap();
+        assert!(candidate(&dir, 42).unwrap().is_none());
+    }
+
+    #[test]
+    fn npm_wrapper_needs_its_own_native_child() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let pid = std::process::id();
+        fixture(root, "node", "/bin/node", "node");
+        let parent = root.join(pid.to_string());
+        fs::write(
+            parent.join("cmdline"),
+            b"node\0/lib/@openai/codex/bin/codex.js\0",
+        )
+        .unwrap();
+        assert_eq!(scan(root).unwrap().len(), 1);
+        let child = root.join((pid + 1).to_string());
+        fs::create_dir(&child).unwrap();
+        fs::write(child.join("comm"), "codex").unwrap();
+        fs::write(child.join("cmdline"), b"codex\0").unwrap();
+        symlink("/vendor/bin/codex", child.join("exe")).unwrap();
+        for (ppid, count) in [(0, 2), (pid, 1)] {
+            fs::write(
+                child.join("stat"),
+                format!("1 (codex) S {ppid} 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 905"),
+            )
+            .unwrap();
+            let found = scan(root).unwrap();
+            assert_eq!(found.len(), count);
+            assert!(found.iter().any(|p| p.pid == pid + 1));
+        }
+    }
+
+    #[test]
+    fn real_flock_is_visible_even_after_an_empty_snapshot() {
+        use std::os::fd::AsRawFd;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        fs::create_dir(home.join(LOCKS)).unwrap();
+        let processes = Processes(Some(vec![]));
+        let file = fs::File::create(home.join(LOCKS).join("a.lock")).unwrap();
+        let inode = file.metadata().unwrap().ino();
+        file.try_lock().unwrap();
+        let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd())).unwrap();
+        assert!(writer_info(&info, std::process::id(), inode));
+        assert!(flock_inodes(Path::new("/proc")).unwrap().contains(&inode));
+        let mut inventory = Inventory {
+            sessions: vec![Session::new("a".into())],
+            ..Inventory::default()
+        };
+        processes.set_codex_states(Some(home), &mut inventory);
+        assert_eq!(inventory.sessions[0].state, RunState::Unknown);
     }
 
     #[test]
@@ -385,6 +555,21 @@ mod tests {
         fs::write(&info, line.replace("0 EOF", "0 1")).unwrap();
         assert_eq!(read(&p), [Unknown; 2]);
         fs::write(&info, line).unwrap();
+        assert_eq!(read(&p), [Unknown; 2]);
+        let empty = Processes(Some(vec![]));
+        assert_eq!(read(&empty), [Unknown; 2]);
+        fs::write(root.join("locks"), "1: FLOCK").unwrap();
+        assert_eq!(read(&empty), [Unknown; 2]);
+        fs::write(
+            root.join("locks"),
+            format!(
+                "1: FLOCK ADVISORY READ 55 ff:ff:{} 0 EOF",
+                fs::metadata(&path).unwrap().ino()
+            ),
+        )
+        .unwrap();
+        assert_eq!(read(&empty), [Unknown, Dead]);
+        fs::write(root.join("locks"), "").unwrap();
         assert_eq!(read(&p), [Alive, Dead]);
         let mut unknown = scan(&root).unwrap();
         unknown[0].name = "codex-helper".into();

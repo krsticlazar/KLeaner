@@ -562,7 +562,6 @@ pub mod tests {
         assert!(process(r"C:\codex-x86_64-pc-windows-msvc.exe", &[]).is_codex());
     }
 
-    #[cfg(not(target_os = "linux"))]
     #[test]
     fn the_real_process_list_can_be_read() {
         assert!(Processes::read().readable());
