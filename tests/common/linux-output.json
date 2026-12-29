@@ -1,0 +1,32 @@
+{
+  "archive": {
+    "code": 0,
+    "stdout": "Archived session {id}.\n",
+    "stderr": ""
+  },
+  "unarchive": {
+    "code": 0,
+    "stdout": "Unarchived session {id}.\n",
+    "stderr": ""
+  },
+  "delete": {
+    "code": 0,
+    "stdout": "Deleted session {id}.\n",
+    "stderr": ""
+  },
+  "busy": {
+    "code": 1,
+    "stdout": "",
+    "stderr": "Error: failed to delete session\n"
+  },
+  "--dry-run": {
+    "code": 0,
+    "stdout": "\nPurge plan for {root}/project/x/App:\n\n  dir:    {root}/claude/projects/{folder}\n           project transcripts (.jsonl) and memory/\n  config: projects[\"{key}\"]\n           project entry in {root}/claude/.claude.json (trust, history, MCP servers)\n  filter: {root}/claude/history.jsonl\n           1 prompt(s) typed in this project\n\n\nPurging deletes data only on this computer, not anything stored by Anthropic.\nTranscripts may stay for any git worktrees outside the project folder, even removed ones. Run `claude purge <path>` for each.\nDry run: 3 item(s) would be deleted.\n",
+    "stderr": "backups/ may still contain this project entry in old .claude.json snapshots ({root}/claude/backups); at most 5 are kept and they rotate out automatically\n"
+  },
+  "--yes": {
+    "code": 0,
+    "stdout": "\nPurge plan for {root}/project/x/App:\n\n  dir:    {root}/claude/projects/{folder}\n           project transcripts (.jsonl) and memory/\n  config: projects[\"{key}\"]\n           project entry in {root}/claude/.claude.json (trust, history, MCP servers)\n  filter: {root}/claude/history.jsonl\n           1 prompt(s) typed in this project\n\n\nPurging deletes data only on this computer, not anything stored by Anthropic.\nTranscripts may stay for any git worktrees outside the project folder, even removed ones. Run `claude purge <path>` for each.\nDeleted:\n  project transcripts (.jsonl) and memory/\n  project entry in {root}/claude/.claude.json (trust, history, MCP servers)\n  1 prompt(s) typed in this project\nPurged 3 items for {root}/project/x/App.\n",
+    "stderr": "backups/ may still contain this project entry in old .claude.json snapshots ({root}/claude/backups); at most 5 are kept and they rotate out automatically\n"
+  }
+}

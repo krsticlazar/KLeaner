@@ -158,7 +158,9 @@ fn main() {
     let mut log = fs::File::options().append(true).create(true).open(log).unwrap();
     writeln!(log, "{}", args.join(" ")).unwrap();
     match program.file_stem().unwrap().to_str() {
+        Some("codex") if cfg!(target_os = "linux") => println!("codex-cli 0.180.0"),
         Some("codex") => println!("codex-cli 0.179.0"),
+        _ if cfg!(target_os = "linux") => println!("2.1.358 (Claude Code)"),
         _ => println!("2.1.355 (Claude Code)"),
     }
 }

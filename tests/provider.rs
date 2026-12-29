@@ -1,10 +1,8 @@
 mod common;
 // KLeaner has no library, so the executor's tests compile its modules again.
-#[cfg(windows)]
 #[allow(dead_code)]
 #[path = "../src/claude.rs"]
 mod claude;
-#[cfg(windows)]
 #[allow(dead_code)]
 #[path = "../src/codex.rs"]
 mod codex;
@@ -12,27 +10,22 @@ mod codex;
 #[allow(dead_code)]
 #[path = "../src/execute.rs"]
 mod execute;
-#[cfg(windows)]
 #[allow(dead_code)]
 #[path = "../src/inventory.rs"]
 mod inventory;
-#[cfg(windows)]
 #[allow(dead_code)]
 #[path = "../src/model.rs"]
 mod model;
-#[cfg(windows)]
 #[allow(dead_code)]
 #[path = "../src/plan.rs"]
 mod plan;
-#[cfg(windows)]
 #[allow(dead_code)]
 #[path = "../src/proc.rs"]
 mod proc;
-#[cfg(windows)]
 #[allow(dead_code)]
+#[cfg_attr(target_os = "linux", allow(unused_imports))]
 #[path = "../src/run.rs"]
 mod run;
-#[cfg(windows)]
 #[allow(dead_code)]
 #[path = "../src/store.rs"]
 mod store;
@@ -418,9 +411,18 @@ fn timeout_kills_live_descendant() {
     });
 }
 
-#[cfg(windows)]
+fn provider_sandbox() -> Sandbox {
+    #[cfg(target_os = "linux")]
+    {
+        common::process::container().expect("use tests/providers-linux.sh");
+        Sandbox::named("case").unwrap()
+    }
+    #[cfg(windows)]
+    Sandbox::new().unwrap()
+}
+
 fn version(name: &str) {
-    let sandbox = Sandbox::new().unwrap();
+    let sandbox = provider_sandbox();
     let output = common::process::run(
         &sandbox,
         name,
@@ -438,14 +440,12 @@ fn version(name: &str) {
     assert!(!output.stdout.is_empty() || !output.stderr.is_empty());
 }
 
-#[cfg(windows)]
 #[test]
 #[ignore]
 fn codex_version() {
     version("codex");
 }
 
-#[cfg(windows)]
 #[test]
 #[ignore]
 fn claude_version() {
@@ -458,7 +458,6 @@ fn real_home() -> PathBuf {
 
 /// Fails if the sandbox names the real home's provider folders, or they name one of its sessions.
 /// `deleted` lists session IDs that `files` no longer shows.
-#[cfg(windows)]
 fn assert_isolated(sandbox: &Sandbox, files: &common::Snapshot, deleted: &[&str]) {
     let home = real_home();
     let mut ids: Vec<_> = deleted.iter().map(|id| id.to_string()).collect();
@@ -533,10 +532,12 @@ fn traces_matches_names_only() {
     fs::write(&rollout, b"").unwrap();
     fs::write(sessions.join("other"), b"abc-123 kleaner-provider-").unwrap();
     // A link's own name counts; what it points to does not.
-    #[cfg(windows)]
     {
         let outside = sandbox.root().join("project");
         fs::write(outside.join("abc-123"), b"").unwrap();
+        #[cfg(target_os = "linux")]
+        std::os::unix::fs::symlink(&outside, home.join(".claude/link")).unwrap();
+        #[cfg(windows)]
         create_junction(&sandbox, &home.join(".claude").join("link"), &outside);
     }
     let mut found = common::traces(&home, &["abc-123".to_owned()]).unwrap();
@@ -544,7 +545,6 @@ fn traces_matches_names_only() {
     assert_eq!(found, [project, rollout]);
 }
 
-#[cfg(windows)]
 fn model_turn(
     sandbox: &Sandbox,
     mock: &common::mock::Mock,
@@ -552,7 +552,9 @@ fn model_turn(
     args: &[&str],
     extra: &[(&str, &str)],
 ) -> common::Snapshot {
+    #[cfg(windows)]
     version(name);
+    #[cfg(windows)]
     println!("command: {name} {args:?}");
     let output = common::process::run_with_env(
         sandbox,
@@ -562,6 +564,7 @@ fn model_turn(
         extra,
     )
     .unwrap();
+    #[cfg(windows)]
     println!(
         "exit: {} (timeout: {})\nstdout:\n{}\nstderr:\n{}",
         output.status,
@@ -572,18 +575,22 @@ fn model_turn(
     println!("mock requests: {:?}", mock.requests());
     let files = snapshot(sandbox.root()).unwrap();
     assert_isolated(sandbox, &files, &[]);
+    #[cfg(windows)]
     for (path, state) in &files {
         match state {
             Entry::File { size, .. } => println!("{} ({size} bytes)", path.display()),
             _ => println!("{} ({state:?})", path.display()),
         }
     }
-    assert!(!output.timed_out && output.status.success());
+    assert!(
+        !output.timed_out && output.status.success(),
+        "{:?}",
+        output.status
+    );
     assert!(String::from_utf8_lossy(&output.stdout).contains("Hello from mock."));
     files
 }
 
-#[cfg(windows)]
 fn claude_env(url: &str) -> Vec<(&str, &str)> {
     vec![
         ("ANTHROPIC_BASE_URL", url),
@@ -597,11 +604,10 @@ fn claude_env(url: &str) -> Vec<(&str, &str)> {
     ]
 }
 
-#[cfg(windows)]
 #[test]
 #[ignore]
 fn claude_creates_session() {
-    let sandbox = Sandbox::new().unwrap();
+    let sandbox = provider_sandbox();
     let mock = common::mock::Mock::start().unwrap();
     let files = model_turn(
         &sandbox,
@@ -628,7 +634,6 @@ fn claude_creates_session() {
     }));
 }
 
-#[cfg(windows)]
 fn configure_codex_mock(sandbox: &Sandbox, mock: &common::mock::Mock) {
     fs::write(
         sandbox.root().join("codex/config.toml"),
@@ -660,11 +665,10 @@ requires_openai_auth = false
     .unwrap();
 }
 
-#[cfg(windows)]
 #[test]
 #[ignore]
 fn codex_creates_session() {
-    let sandbox = Sandbox::new().unwrap();
+    let sandbox = provider_sandbox();
     let mock = common::mock::Mock::start().unwrap();
     configure_codex_mock(&sandbox, &mock);
     let files = model_turn(
@@ -691,7 +695,6 @@ fn codex_creates_session() {
     }));
 }
 
-#[cfg(windows)]
 #[test]
 fn harness_rejects_isolation_overrides() {
     let sandbox = Sandbox::new().unwrap();
@@ -714,3 +717,7 @@ fn harness_rejects_isolation_overrides() {
         );
     }
 }
+
+#[cfg(target_os = "linux")]
+#[path = "common/linux.rs"]
+mod linux;
