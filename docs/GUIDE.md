@@ -246,12 +246,21 @@ Not confirmed: what you see after pressing Delete, and which accounts have this 
 
 ## Tested versions
 
+Windows 11
+
 | Program | Oldest tested | Newest tested |
 | --- | --- | --- |
 | Codex | 0.179.0 | 0.180.0 |
 | Claude Code | 2.1.355 | 2.1.358 |
 
 The tests ran on Windows 11 with the real programs, disposable sessions and a local stand-in for the model. The last full run was on 2026-12-24, with Codex 0.180.0 and Claude Code 2.1.358. Codex 0.179.0 passed the full run of 2026-12-23. Claude Code 2.1.355 passed the earlier tests of deletion and purge, not the last full run.
+
+Linux provider tests on 2026-12-29 used disposable sessions in rootless Podman with a local model stand-in. KLeaner still disables deletion and archiving on Linux.
+
+| Program | Oldest tested | Newest tested |
+| --- | --- | --- |
+| Codex | 0.180.0 | 0.180.0 |
+| Claude Code | 2.1.358 | 2.1.358 |
 
 - A version newer than the newest tested one works only after you accept that it was not tested.
 - An older or unknown version is blocked.

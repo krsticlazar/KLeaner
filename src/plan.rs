@@ -23,8 +23,14 @@ use std::{
 pub struct Version(pub u32, pub u32, pub u32);
 
 /// The oldest and the newest version that KLeaner was tested with.
+#[cfg(windows)]
 pub const TESTED_CLAUDE: [Version; 2] = [Version(2, 1, 355), Version(2, 1, 358)];
+#[cfg(windows)]
 pub const TESTED_CODEX: [Version; 2] = [Version(0, 179, 0), Version(0, 180, 0)];
+#[cfg(target_os = "linux")]
+pub const TESTED_CLAUDE: [Version; 2] = [Version(2, 1, 358); 2];
+#[cfg(target_os = "linux")]
+pub const TESTED_CODEX: [Version; 2] = [Version(0, 180, 0); 2];
 /// Older versions could purge the data of a project with a similar path.
 pub const SAFE_PURGE: Version = Version(2, 1, 353);
 
@@ -1867,9 +1873,12 @@ pub mod tests {
         let parse = Version::parse;
         assert_eq!(
             parse(Claude, "2.1.355 (Claude Code)\r\n"),
-            Some(TESTED_CLAUDE[0])
+            Some(Version(2, 1, 355))
         );
-        assert_eq!(parse(Codex, "codex-cli 0.179.0\n"), Some(TESTED_CODEX[0]));
+        assert_eq!(
+            parse(Codex, "codex-cli 0.179.0\n"),
+            Some(Version(0, 179, 0))
+        );
         for unknown in [
             "",
             "0.179.0",
@@ -1889,14 +1898,22 @@ pub mod tests {
         for (data, old, tested_versions, new) in [
             (
                 codex,
-                Version(0, 178, 9),
-                vec![Version(0, 179, 0), Version(0, 180, 0)],
+                if cfg!(windows) {
+                    Version(0, 178, 9)
+                } else {
+                    Version(0, 179, 0)
+                },
+                TESTED_CODEX,
                 Version(0, 180, 1),
             ),
             (
                 claude,
-                Version(2, 1, 354),
-                vec![Version(2, 1, 355), Version(2, 1, 358)],
+                if cfg!(windows) {
+                    Version(2, 1, 354)
+                } else {
+                    Version(2, 1, 357)
+                },
+                TESTED_CLAUDE,
                 Version(2, 1, 359),
             ),
         ] {

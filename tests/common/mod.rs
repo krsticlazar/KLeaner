@@ -22,8 +22,11 @@ mod codex_delete;
 mod executor;
 #[cfg(windows)]
 mod gui;
-#[cfg(windows)]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub mod mock;
+#[cfg(target_os = "linux")]
+#[path = "process_linux.rs"]
+pub mod process;
 #[cfg(windows)]
 pub mod process;
 
@@ -272,6 +275,14 @@ pub fn snapshot(root: &Path) -> io::Result<Snapshot> {
                 hash: hasher.finalize().into(),
             }
         } else {
+            #[cfg(target_os = "linux")]
+            if std::os::unix::fs::FileTypeExt::is_socket(&metadata.file_type()) {
+                entries.insert(
+                    path.strip_prefix(root).unwrap().into(),
+                    Entry::Link(PathBuf::new()),
+                );
+                return Ok(());
+            }
             return Err(io::Error::other("unsupported entry type"));
         };
         if path != root {

@@ -112,10 +112,7 @@ fn stat(dir: &Path) -> io::Result<Option<(u32, u64)>> {
     Ok(Some((parent, number(22)?)))
 }
 
-fn inspect(dir: &Path, pid: u32) -> io::Result<Option<(u32, Process)>> {
-    let Some((parent, start)) = stat(dir)? else {
-        return Ok(None);
-    };
+fn identity(dir: &Path, pid: u32, start: u64) -> io::Result<Process> {
     let name = String::from_utf8_lossy(&fs::read(dir.join("comm"))?)
         .trim_end()
         .to_ascii_lowercase();
@@ -143,19 +140,32 @@ fn inspect(dir: &Path, pid: u32) -> io::Result<Option<(u32, Process)>> {
     {
         process.args.extend(words);
     }
-    Ok(
-        (process.is_claude() || process.is_codex() || process.is_desktop_app(Provider::Codex))
-            .then_some((parent, process)),
-    )
+    Ok(process)
 }
 
 fn candidate(dir: &Path, pid: u32) -> io::Result<Option<(u32, Process)>> {
+    retry(dir, || {
+        let Some((parent, start)) = stat(dir)? else {
+            return Ok(None);
+        };
+        let process = identity(dir, pid, start)?;
+        Ok(
+            (process.is_claude() || process.is_codex() || process.is_desktop_app(Provider::Codex))
+                .then_some((parent, process)),
+        )
+    })
+}
+
+fn retry<T>(
+    dir: &Path,
+    mut inspect: impl FnMut() -> io::Result<Option<T>>,
+) -> io::Result<Option<T>> {
     // During exit cmdline can already be empty while the leader still
     // looks live. Retry this PID, keeping the rest of the observations.
     // A persistent error must invalidate the scan, never drop the PID.
     let mut delays = [1, 2, 4, 8, 16].into_iter();
     loop {
-        match inspect(dir, pid) {
+        match inspect() {
             Err(_) if !dir.try_exists()? => return Ok(None),
             Err(error) => {
                 let Some(ms) = delays.next() else {
@@ -200,30 +210,77 @@ fn scan(root: &Path) -> io::Result<Vec<Process>> {
         .ok_or(io::ErrorKind::InvalidData.into())
 }
 
-fn flock_inodes(root: &Path) -> io::Result<HashSet<u64>> {
-    let mut inodes = HashSet::new();
-    for line in fs::read_to_string(root.join("locks"))?.lines() {
-        let mut fields = line.split_ascii_whitespace();
-        let invalid = io::ErrorKind::InvalidData;
-        fields
-            .next()
-            .and_then(|id| id.strip_suffix(':')?.parse::<u64>().ok())
-            .ok_or(invalid)?;
-        let mut kind = fields.next().ok_or(invalid)?;
-        if kind == "->" {
-            kind = fields.next().ok_or(invalid)?;
-        }
-        if kind == "FLOCK" {
-            // btrfs may report a different device here. The fd check
-            // independently compares the actual device and inode.
-            let inode = fields
-                .nth(3)
-                .and_then(|s| s.rsplit_once(':')?.1.parse().ok())
-                .ok_or(invalid)?;
-            inodes.insert(inode);
-        }
+/// One fresh scan for a batch of files. Repeat immediately before deletion.
+/// Failure means none of the files can be assumed closed.
+pub(crate) struct OpenFiles(HashSet<(u64, u64)>);
+
+impl OpenFiles {
+    pub(crate) fn read() -> io::Result<Self> {
+        Self::scan(Path::new("/proc"))
     }
-    Ok(inodes)
+
+    pub(crate) fn contains(&self, file: &fs::Metadata) -> bool {
+        self.0.contains(&(file.dev(), file.ino()))
+    }
+
+    fn scan(root: &Path) -> io::Result<Self> {
+        let mut files = Self(HashSet::new());
+        let mut saw_self = false;
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            let Ok(pid) = entry.file_name().to_string_lossy().parse() else {
+                continue;
+            };
+            let dir = entry.path();
+            saw_self |= pid == std::process::id();
+            retry(&dir, || {
+                if fs::metadata(&dir)?.uid() != rustix::process::geteuid().as_raw() {
+                    return Ok(None);
+                }
+                let Some((_, start)) = stat(&dir)? else {
+                    return Ok(None);
+                };
+                if let Err(error) = files.descriptors(&dir) {
+                    let p = identity(&dir, pid, start)?;
+                    if p.name.is_empty()
+                        || p.is_claude()
+                        || p.is_codex()
+                        || p.is_desktop_app(Provider::Codex)
+                        || p.matches(|n| matches!(n, "node" | "nodejs" | "bun"))
+                    {
+                        return Err(error);
+                    }
+                }
+                if stat(&dir)?.map(|(_, ticks)| ticks) != Some(start) {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                Ok(Some(()))
+            })?;
+        }
+        saw_self
+            .then_some(files)
+            .ok_or(io::ErrorKind::InvalidData.into())
+    }
+
+    fn descriptors(&mut self, dir: &Path) -> io::Result<()> {
+        let mut result = Ok(());
+        for entry in fs::read_dir(dir.join("fd"))? {
+            let path = entry?.path();
+            // Follow the proc link with stat, never open its target. A descriptor
+            // can close between readdir and stat. Keep all other observations.
+            match fs::metadata(&path) {
+                Ok(m) => {
+                    self.0.insert((m.dev(), m.ino()));
+                }
+                Err(e)
+                    if e.kind() == io::ErrorKind::NotFound
+                        && fs::symlink_metadata(&path)
+                            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound) => {}
+                Err(e) => result = Err(e),
+            }
+        }
+        result
+    }
 }
 
 impl Processes {
@@ -232,10 +289,16 @@ impl Processes {
     }
 
     pub fn set_codex_states(&self, home: Option<&Path>, inventory: &mut Inventory) {
-        self.codex_states(Path::new("/proc"), home, inventory);
+        self.codex_states(Path::new("/proc"), home, inventory, OpenFiles::read);
     }
 
-    fn codex_states(&self, root: &Path, home: Option<&Path>, inventory: &mut Inventory) {
+    fn codex_states(
+        &self,
+        root: &Path,
+        home: Option<&Path>,
+        inventory: &mut Inventory,
+        scan: impl FnOnce() -> io::Result<OpenFiles>,
+    ) {
         let Some(home) = home else {
             for session in &mut inventory.sessions {
                 session.state = RunState::Unknown;
@@ -266,23 +329,26 @@ impl Processes {
                 held.extend(locks);
             }
         }
-        // /proc/locks resumes by position across chunks. Removing an earlier
-        // row can hide a continuously held lock, even across repeated reads.
-        // Use it only to corroborate a writer. An existing lock file without
-        // matching evidence stays unknown, including stale files.
-        let flocks = flock_inodes(root);
+        let mut pending = Vec::new();
         for session in &mut inventory.sessions {
             session.state = RunState::Unknown;
-            let Ok(inodes) = &flocks else { continue };
             let file = home.join(LOCKS).join(format!("{}.lock", session.id));
             match store::file_metadata(home, &file) {
-                Ok(m) if inodes.contains(&m.ino()) && held.contains(&(m.dev(), m.ino())) => {
-                    session.state = RunState::Alive
-                }
+                Ok(m) if held.contains(&(m.dev(), m.ino())) => session.state = RunState::Alive,
+                Ok(m) if trusted => pending.push((session, m)),
                 Err(e) if trusted && e.kind() == io::ErrorKind::NotFound => {
                     session.state = RunState::Dead
                 }
                 _ => {}
+            }
+        }
+        if !pending.is_empty()
+            && let Ok(open) = scan()
+        {
+            for (session, metadata) in pending {
+                if !open.contains(&metadata) {
+                    session.state = RunState::Dead;
+                }
             }
         }
     }
@@ -313,6 +379,10 @@ fn writer_locks(dir: &Path, process: &Process, home: &Path) -> io::Result<HashSe
         let entry = entry?;
         let target = fs::read_link(entry.path())?;
         if !target.parent().is_some_and(|p| p.ends_with(LOCKS)) {
+            continue;
+        }
+        // The directory-wide coordination lock is not a session writer.
+        if target.ends_with(".coordination.lock") {
             continue;
         }
         if target.extension().is_none_or(|e| e != "lock") {
@@ -523,29 +593,79 @@ mod tests {
         file.try_lock().unwrap();
         let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd())).unwrap();
         assert!(writer_info(&info, std::process::id(), inode));
-        // Exercise the real parser, but never rely on a negative read.
-        // Every individual inventory must block, including under churn.
         let mut inventory = Inventory {
             sessions: vec![Session::new("a".into())],
             ..Inventory::default()
         };
-        let mut observed = false;
-        for _ in 0..32 {
-            observed |= flock_inodes(Path::new("/proc")).unwrap().contains(&inode);
-            processes.set_codex_states(Some(home), &mut inventory);
-            assert_eq!(inventory.sessions[0].state, RunState::Unknown);
-            if observed {
-                break;
+        processes.set_codex_states(Some(home), &mut inventory);
+        assert_eq!(inventory.sessions[0].state, RunState::Unknown);
+        file.unlock().unwrap();
+        processes.set_codex_states(Some(home), &mut inventory);
+        assert_eq!(inventory.sessions[0].state, RunState::Unknown);
+        drop(file);
+        assert!(
+            !OpenFiles::read()
+                .unwrap()
+                .contains(&fs::metadata(home.join(LOCKS).join("a.lock")).unwrap())
+        );
+        processes.set_codex_states(Some(home), &mut inventory);
+        assert_eq!(inventory.sessions[0].state, RunState::Dead);
+    }
+
+    #[test]
+    fn unreadable_descriptors_require_a_harmless_identity() {
+        for (name, arg, safe) in [
+            ("systemd", "/usr/lib/systemd/systemd", true),
+            ("codex", "other", false),
+            ("other", "/bin/claude", false),
+            ("other", "/bin/chatgpt", false),
+            ("other", "/bin/node", false),
+            ("bun", "other", false),
+            ("", "other", false),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            fixture(root, name, "/bin/other", arg);
+            assert_eq!(OpenFiles::scan(root).is_ok(), safe);
+            if safe {
+                fs::remove_file(root.join(std::process::id().to_string()).join("cmdline")).unwrap();
+                assert!(OpenFiles::scan(root).is_err());
             }
         }
-        assert!(observed);
+    }
 
-        // Force a missed entry while the real file is still locked.
-        let root = home.join("proc");
-        fs::create_dir(&root).unwrap();
-        fs::write(root.join("locks"), "").unwrap();
-        processes.codex_states(&root, Some(home), &mut inventory);
+    #[test]
+    fn unrecognised_child_keeps_a_descriptor_through_churn() {
+        use std::process::{Command, Stdio};
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        fs::create_dir(home.join(LOCKS)).unwrap();
+        let path = home.join(LOCKS).join("a.lock");
+        let file = fs::File::create(&path).unwrap();
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(file)
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let processes = Processes(Some(vec![]));
+        let mut inventory = Inventory {
+            sessions: vec![Session::new("a".into())],
+            ..Inventory::default()
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..500 {
+                    drop(fs::File::open(home).unwrap());
+                }
+            });
+            processes.set_codex_states(Some(home), &mut inventory);
+        });
         assert_eq!(inventory.sessions[0].state, RunState::Unknown);
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        processes.set_codex_states(Some(home), &mut inventory);
+        assert_eq!(inventory.sessions[0].state, RunState::Dead);
     }
 
     #[test]
@@ -565,7 +685,7 @@ mod tests {
                 sessions: ["a", "b"].map(|s| Session::new(s.into())).into(),
                 ..Inventory::default()
             };
-            p.codex_states(&root, Some(&home), &mut inv);
+            p.codex_states(&root, Some(&home), &mut inv, || OpenFiles::scan(&root));
             inv.sessions.iter().map(|s| s.state).collect::<Vec<_>>()
         };
         assert_eq!(read(&Processes(None)), [Unknown; 2]);
@@ -587,32 +707,8 @@ mod tests {
         fs::write(&info, line.replace("0 EOF", "0 1")).unwrap();
         assert_eq!(read(&p), [Unknown; 2]);
         fs::write(&info, line).unwrap();
-        assert_eq!(read(&p), [Unknown; 2]);
         let empty = Processes(Some(vec![]));
-        assert_eq!(read(&empty), [Unknown; 2]);
-        fs::write(root.join("locks"), "1: FLOCK").unwrap();
-        assert_eq!(read(&empty), [Unknown; 2]);
-        fs::write(
-            root.join("locks"),
-            format!(
-                "1: FLOCK ADVISORY READ 55 ff:ff:{} 0 EOF",
-                fs::metadata(&path).unwrap().ino()
-            ),
-        )
-        .unwrap();
         assert_eq!(read(&empty), [Unknown, Dead]);
-        fs::write(root.join("locks"), "").unwrap();
-        assert_eq!(read(&p), [Unknown, Dead]);
-        assert_eq!(read(&empty), [Unknown, Dead]);
-        fs::write(
-            root.join("locks"),
-            format!(
-                "1: FLOCK ADVISORY WRITE {} ff:ff:{} 0 EOF",
-                std::process::id(),
-                fs::metadata(&path).unwrap().ino()
-            ),
-        )
-        .unwrap();
         assert_eq!(read(&p), [Alive, Dead]);
         let mut unknown = scan(&root).unwrap();
         unknown[0].name = "codex-helper".into();
@@ -629,6 +725,9 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
         assert_eq!(read(&p), [Unknown; 2]);
         assert_eq!(read(&empty), [Unknown, Dead]);
+        fixture(&root, "other", "/bin/other", "other");
+        fs::create_dir(root.join(std::process::id().to_string()).join("fd")).unwrap();
+        assert_eq!(read(&empty), [Dead; 2]);
         fs::remove_file(&path).unwrap();
         assert_eq!(read(&empty), [Dead; 2]);
         fs::create_dir(locks.join("b.lock")).unwrap();

@@ -62,6 +62,18 @@ With Codex 0.180.0, isolated Linux runs of `delete --force` and `archive` on moc
 
 ### Real provider tests
 
-The ordinary suite uses fixtures. The ignored real-program tests in `tests/provider.rs` are Windows-only today. There is no Linux container runner yet. Running ignored tests on a Linux host will skip that coverage.
+The ordinary suite uses fixtures. For the eight ignored Linux cases run `tests/providers-linux.sh` from the repository root. To select a case, append its exact name, for example `linux::codex_busy`. The helper test `common::process::invoke` is internal. Running the real tests directly on the host fails the isolation check.
 
-When porting these tests, use rootless Podman with `--network=none` and a private PID namespace. Run the local model stand-in inside the same container. Mount only the required provider programs read-only. Keep real homes, logins and keys outside. Give each run disposable provider and temporary directories and make the harness reject paths outside them. This keeps host sessions out of process detection and cleanup. Check open, idle, terminated and background sessions, and verify that failures and timeouts leave unrelated data intact. No step requires elevated privileges.
+The script targets x86-64 Linux with glibc libraries under `/lib64` (tested on Fedora 45). It needs rootless Podman with CPU limits, Python 3, Bash, the Cargo dependencies cached locally and both native programs on PATH. It resolves the supported npm Codex launcher to its native binary. It builds offline and assembles a minimal temporary root filesystem from Bash and local libraries. No image pull or login is needed.
+
+Each case runs alone as UID 1000 with private PIDs, no external network, fresh tmpfs mounts for `/home` and `/tmp`, and read-only mounts for the test binary and both providers. The container runs its own loopback mock. The test clears the provider environment and supplies disposable paths and dummy authentication for the mock. KLeaner's Linux runner executes every provider command, including both version checks, via `/proc/self/fd/N`. The application executor stays disabled on Linux.
+
+### Linux observations for the executor
+
+[Recorded output](../tests/common/linux-output.json) holds the exit codes and both streams including final newlines. The tests substitute the session ID, sandbox root, encoded project folder and exact settings key. Review output and file differences before extending the tested versions.
+
+- Claude Code 2.1.358 listed three items and left the sandbox unchanged on dry run. With `--yes` it removed the transcript directory including memory, removed the settings entry and filtered the prompt history. It wrote markers under `state/deleted-transcripts`. Both commands warned on stderr about retained backups.
+- Purging `x/App` preserved the settings, prompts, transcript and memory of `x/app`. A stored `x/App/` in settings and history also matched the argument `x/App`. The plan printed the trailing slash in the settings key.
+- With either `TMPDIR` alone or `CLAUDE_CODE_TMPDIR` alone, the print turns left `cc-socks` and `claude-1000` under the selected folder. An inotify watch saw no new entries directly under `/tmp` during those turns or purges. This covers these commands only.
+- Codex 0.180.0 with `--disable=plugins --no-daemon` moved the rollout unchanged between dated sessions and the flat archive. The threads row followed the path and archive flag. Delete removed the rollout and row. Other SQLite files including WAL and shared memory can change.
+- While a turn waited on the mock, forced delete exited 1 with empty stdout and a generic failure on stderr. The turn completed after release and the rollout remained. The message alone cannot identify a busy session.

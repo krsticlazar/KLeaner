@@ -13,7 +13,7 @@ use std::{
 
 #[cfg(target_os = "linux")]
 #[path = "proc/linux.rs"]
-mod linux;
+pub(crate) mod linux;
 #[cfg(not(target_os = "linux"))]
 #[path = "proc/windows.rs"]
 mod windows;
