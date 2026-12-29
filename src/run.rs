@@ -32,8 +32,6 @@ pub enum Outcome {
     /// Also when the end of the program or of its tree could not be confirmed. Never a success.
     TimedOut,
     /// No code of the program ran.
-    // Only the executor reports launch errors and stderr. Linux builds it only in tests.
-    #[cfg_attr(target_os = "linux", allow(dead_code))]
     NotStarted(io::Error),
 }
 
@@ -41,7 +39,6 @@ pub enum Outcome {
 pub struct Output {
     pub outcome: Outcome,
     pub stdout: Vec<u8>,
-    #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub stderr: Vec<u8>,
     /// `stdout` or `stderr` is incomplete.
     pub truncated: bool,

@@ -78,7 +78,8 @@ pub fn running_texts(provider: Provider, running: &[Running]) -> Vec<String> {
             RunningKind::Server => (
                 format!("a {product} background server is running"),
                 #[cfg(target_os = "linux")]
-                "it has no window, so close the program that started it",
+                "it has no window. Close the program that started it. If the server remains and \
+                 nothing uses it, find its process ID in System Monitor and choose End Process",
                 #[cfg(not(target_os = "linux"))]
                 "it has no window, so close the program that started it, or end it in Task \
                  Manager when nothing uses it",

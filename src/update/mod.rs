@@ -7,6 +7,13 @@ pub mod linux;
 #[cfg(windows)]
 pub mod windows;
 
+#[cfg(target_os = "linux")]
+pub use linux::lock_job;
+#[cfg(windows)]
+pub use windows::Lock;
+#[cfg(target_os = "linux")]
+pub type Lock = File;
+
 #[cfg(windows)]
 const ASSET_SUFFIX: &str = "windows-x86_64.exe";
 #[cfg(target_os = "linux")]
@@ -914,32 +921,6 @@ mod tests {
             }
 
             #[test]
-            fn signed_restart_and_rollback() {
-                let endpoints = server();
-                let release = check_at(&endpoints).unwrap();
-                for fail in [false, true] {
-                    let dir = tempfile::tempdir().unwrap();
-                    let exe = dir.path().join("kleaner");
-                    fs::write(&exe, b"old").unwrap();
-                    let original = exe.metadata().unwrap().ino();
-                    if fail {
-                        fs::write(exe.with_extension("fail"), []).unwrap();
-                    }
-                    let result = linux::install(&exe, &endpoints, &release, &|_| {});
-                    if fail {
-                        assert!(result.unwrap_err().contains("restored"));
-                        assert_eq!(exe.metadata().unwrap().ino(), original);
-                        assert_eq!(fs::read(&exe).unwrap(), b"old");
-                    } else {
-                        result.unwrap();
-                        assert_eq!(fs::read(&exe).unwrap(), PROGRAM);
-                        assert_ne!(exe.metadata().unwrap().mode() & 0o100, 0);
-                    }
-                    assert!(!exe.with_extension("update-old").exists());
-                }
-            }
-
-            #[test]
             fn retry_in_running_copy() {
                 // Replace only a disposable copy of the test harness.
                 let launch = std::env::current_exe().unwrap();
@@ -958,6 +939,7 @@ mod tests {
                         .status()
                         .unwrap();
                     assert!(status.success());
+                    assert_ne!(copy.metadata().unwrap().mode() & 0o100, 0);
                     assert_eq!(fs::read(copy).unwrap(), PROGRAM);
                     return;
                 }
@@ -965,12 +947,25 @@ mod tests {
                 linux::remember_exe();
                 let endpoints = server();
                 let release = check_at(&endpoints).unwrap();
+                let original = launch.metadata().unwrap().ino();
+                if !rustix::process::geteuid().is_root() {
+                    let dir = launch.parent().unwrap();
+                    fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+                    let result = linux::install(&launch, &endpoints, &release, &|_| panic!());
+                    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+                    assert!(result.unwrap_err().contains("cannot write"));
+                    assert_eq!(launch.metadata().unwrap().ino(), original);
+                    assert_eq!(dir.read_dir().unwrap().count(), 1);
+                }
+
                 let fail = launch.with_extension("fail");
                 fs::write(&fail, []).unwrap();
                 let error =
                     linux::install(linux::current_exe().unwrap(), &endpoints, &release, &|_| {})
                         .unwrap_err();
                 assert!(error.contains("restored"));
+                assert_eq!(launch.metadata().unwrap().ino(), original);
+                assert!(!launch.with_extension("update-old").exists());
                 assert_ne!(std::env::current_exe().unwrap(), launch);
                 fs::remove_file(fail).unwrap();
 
@@ -999,6 +994,10 @@ mod tests {
                     },
                 )
                 .unwrap();
+                // This process still has the old executable, even without a backup.
+                let error =
+                    linux::install(&launch, &endpoints, &release, &|_| panic!()).unwrap_err();
+                assert!(error.contains("Restart KLeaner"));
                 assert!(!partial.exists());
                 assert!(!old.exists());
                 assert_eq!(fs::read(unrelated).unwrap(), b"notes");
@@ -1016,25 +1015,6 @@ mod tests {
                 assert!(linux::install(&exe, &endpoints, &release, &|_| panic!()).is_err());
                 assert_eq!(fs::read(old).unwrap(), b"backup");
                 assert_eq!(fs::read(exe).unwrap(), b"unconfirmed");
-            }
-
-            #[test]
-            fn unwritable_folder_leaves_program_alone() {
-                let endpoints = server();
-                let release = check_at(&endpoints).unwrap();
-                let dir = tempfile::tempdir().unwrap();
-                let exe = dir.path().join("kleaner");
-                fs::write(&exe, b"old").unwrap();
-                fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
-                // Root can still write to a read-only directory.
-                if !rustix::process::geteuid().is_root() {
-                    let error =
-                        linux::install(&exe, &endpoints, &release, &|_| panic!()).unwrap_err();
-                    assert!(error.contains("cannot write"));
-                    assert_eq!(fs::read(&exe).unwrap(), b"old");
-                    assert_eq!(dir.path().read_dir().unwrap().count(), 1);
-                }
-                fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
             }
         }
 

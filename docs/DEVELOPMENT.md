@@ -1,6 +1,6 @@
 # Developing KLeaner
 
-Windows is the release platform. Linux can list sessions and preview plans. Linux previews show the provider path and run only `--version`. Execution and updates are still gated to Windows. Keep deletion disabled on Linux until the executor passes its safety review. Treat unreadable or uncertain session state as potentially open and block the operation.
+The Windows and Linux interfaces support deletion, archiving and updates. Linux uses the application ID `kleaner` for `kleaner.desktop` and opens HTTPS links with `xdg-open`. Treat unreadable or uncertain session state as potentially open and block the operation.
 
 ## Build and test
 
@@ -66,7 +66,7 @@ The ordinary suite uses fixtures. For the eight ignored Linux cases run `tests/p
 
 The script targets x86-64 Linux with glibc libraries under `/lib64` (tested on Fedora 45). It needs rootless Podman with CPU limits, Python 3, Bash, the Cargo dependencies cached locally and both native programs on PATH. It resolves the supported npm Codex launcher to its native binary. It builds offline and assembles a minimal temporary root filesystem from Bash and local libraries. No image pull or login is needed.
 
-Each case runs alone as UID 1000 with private PIDs, no external network, fresh tmpfs mounts for `/home` and `/tmp`, and read-only mounts for the test binary and both providers. The container runs its own loopback mock. The test clears the provider environment and supplies disposable paths and dummy authentication for the mock. KLeaner's Linux runner executes every provider command, including both version checks, via `/proc/self/fd/N`. The application executor stays disabled on Linux.
+Each case runs alone as UID 1000 with private PIDs, no external network, fresh tmpfs mounts for `/home` and `/tmp`, and read-only mounts for the test binary and both providers. The container runs its own loopback mock. The test clears the provider environment and supplies disposable paths and dummy authentication for the mock. KLeaner's Linux runner executes every provider command, including both version checks, via `/proc/self/fd/N`.
 
 ### Linux observations for the executor
 

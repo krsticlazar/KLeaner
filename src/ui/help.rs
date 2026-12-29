@@ -394,9 +394,29 @@ mod windows;
 #[cfg(windows)]
 pub use windows::open_in_browser;
 
-#[cfg(not(windows))]
-pub fn open_in_browser(_: &str) -> bool {
-    false
+#[cfg(target_os = "linux")]
+fn browser_command(url: &str) -> Option<std::process::Command> {
+    let uri = url.parse::<ureq::http::Uri>().ok()?;
+    if uri.scheme_str() != Some("https") || uri.host()?.is_empty() {
+        return None;
+    }
+    let mut command = std::process::Command::new("xdg-open");
+    command.arg(url);
+    Some(command)
+}
+
+#[cfg(target_os = "linux")]
+pub fn open_in_browser(url: &str) -> bool {
+    let Some(mut command) = browser_command(url) else {
+        return false;
+    };
+    let Ok(mut child) = command.spawn() else {
+        return false;
+    };
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    true
 }
 
 #[cfg(test)]
@@ -570,7 +590,17 @@ mod tests {
     }
 
     #[test]
-    fn only_https_reaches_windows() {
+    #[cfg(target_os = "linux")]
+    fn linux_passes_one_literal_https_argument() {
+        let url = "https://example.org/page?a=1&b=$(id)";
+        let command = browser_command(url).unwrap();
+        assert_eq!(command.get_program(), "xdg-open");
+        assert_eq!(command.get_args().collect::<Vec<_>>(), [url]);
+        assert!(browser_command("https:///missing").is_none());
+    }
+
+    #[test]
+    fn only_https_reaches_the_browser() {
         for url in ["", "calc.exe", "file:///C:/Windows", "http://example.com"] {
             assert!(!open_in_browser(url), "{url}");
         }

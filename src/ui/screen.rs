@@ -1,13 +1,10 @@
 //! The main screen. It shows inventories and keeps the selection; it changes no data itself.
 
-#[cfg(windows)]
 use std::{
     collections::BTreeSet,
+    ffi::OsString,
     io,
     path::{Path, PathBuf},
-};
-use std::{
-    ffi::OsString,
     sync::{
         Arc,
         mpsc::{Receiver, TryRecvError, channel},
@@ -21,15 +18,12 @@ use eframe::egui::{
     vec2,
 };
 
-#[cfg(windows)]
 use super::{
     action::{Action, Event, Exit, Request},
-    update::Updater,
-};
-use super::{
     fonts,
     help::{self, Help},
     icons, theme,
+    update::Updater,
     view::{
         AGE_CHOICES, BLOCKED, Chosen, Details, Filter, Loaded, Row, SIZE_CHOICES, Sort, Status,
         Tab, UNNAMED, count_text, date_text, details, one_line, open_key, path_text, project_key,
@@ -41,11 +35,8 @@ use crate::{
     inventory::{self, Cache},
     model::{Project, Provider, RootState, RunState},
     proc::{Processes, running_texts},
-};
-#[cfg(windows)]
-use crate::{
     run,
-    update::{self, windows::Lock},
+    update::{self, Lock},
 };
 
 /// Narrower than this, the details replace the list.
@@ -64,7 +55,6 @@ type Scan = (Cache, Loaded);
 const PROVIDERS: [Provider; 2] = [Provider::Codex, Provider::Claude];
 
 type Lookup = dyn Fn(&str) -> Option<OsString> + Send + Sync;
-#[cfg(windows)]
 type Find = dyn Fn(Provider, &Path) -> io::Result<run::Program> + Send + Sync;
 
 /// How the window reaches the outside world, so that tests never reach a real provider.
@@ -73,13 +63,10 @@ pub struct World {
     pub processes: fn() -> Processes,
     /// Opens a link that the user clicked. `false` if that failed.
     pub open: Box<dyn Fn(&str) -> bool + Send + Sync>,
-    #[cfg(windows)]
     pub find: Box<Find>,
     /// See `execute::Access`.
-    #[cfg(windows)]
     pub folder: PathBuf,
     /// Held while something is archived or deleted.
-    #[cfg(windows)]
     pub lock: Box<dyn Fn() -> Result<Lock, String> + Send + Sync>,
 }
 
@@ -89,11 +76,8 @@ impl World {
             env: Box::new(|name| std::env::var_os(name)),
             processes: Processes::read,
             open: Box::new(help::open_in_browser),
-            #[cfg(windows)]
             find: Box::new(run::find),
-            #[cfg(windows)]
             folder: run::neutral_folder(),
-            #[cfg(windows)]
             lock: Box::new(update::lock_job),
         }
     }
@@ -103,7 +87,6 @@ pub struct App {
     glass: bool,
     world: Arc<World>,
     /// Shown instead of the main screen from the request until its results are closed.
-    #[cfg(windows)]
     action: Option<Action>,
     /// Codex and Claude Code, like all pairs here. `None` before the first scan of a provider ends,
     /// and if its last scan failed.
@@ -119,7 +102,6 @@ pub struct App {
     /// The row with the filters and the order is shown.
     filters: bool,
     help: Help,
-    #[cfg(windows)]
     updater: Updater,
 }
 
@@ -134,12 +116,9 @@ impl App {
     /// `updated`: this is the restart after an update, so there is nothing to look for.
     pub fn start(glass: bool, ctx: &egui::Context, updated: bool) -> Self {
         let mut app = Self::new(glass, World::real());
-        #[cfg(windows)]
         if !updated {
             app.updater.check(ctx);
         }
-        #[cfg(not(windows))]
-        let _ = updated;
         app.refresh(ctx);
         app
     }
@@ -148,7 +127,6 @@ impl App {
         Self {
             glass,
             world: Arc::new(world),
-            #[cfg(windows)]
             action: None,
             loaded: Default::default(),
             tabs: Default::default(),
@@ -160,7 +138,6 @@ impl App {
             details: None,
             filters: false,
             help: Help::new(),
-            #[cfg(windows)]
             updater: Updater::default(),
         }
     }
@@ -172,7 +149,6 @@ impl App {
     }
 
     /// Makes a plan. Nothing changes before the user confirms it.
-    #[cfg(windows)]
     fn request(&mut self, request: Request, ctx: &egui::Context) {
         if self.scanning() || self.action.is_some() {
             return;
@@ -185,9 +161,7 @@ impl App {
     /// Takes what the threads have finished. It also runs while the window is hidden.
     fn tick(&mut self, ctx: &egui::Context) {
         self.receive();
-        #[cfg(windows)]
         self.updater.tick(ctx);
-        #[cfg(windows)]
         match self.action.as_mut().and_then(|action| action.tick(ctx)) {
             Some(Event::Planned(cache)) => self.caches[self.current] = cache,
             Some(Event::Finished) => self.refresh(ctx),
@@ -386,7 +360,6 @@ impl App {
                         clear = widgets::ghost_button(ui, icon, "Clear filters").clicked();
                     }
                 }
-                #[cfg(windows)]
                 self.updater.indicator(ui);
             },
         );
@@ -423,9 +396,7 @@ impl App {
         let Some(loaded) = &self.loaded[self.current] else {
             return;
         };
-        #[cfg(windows)]
         let purge = (self.current == 1).then(|| self.purge_target());
-        #[cfg(windows)]
         let scanning = self.scanning();
         let tab = &self.tabs[self.current];
         let (more, size) = tab.selected_size(loaded);
@@ -447,7 +418,6 @@ impl App {
             let text = format!("{} selected hidden by the filter", tab.hidden);
             limits.push((theme::WAITING, text));
         }
-        #[cfg(windows)]
         if let Some(Err(reason)) = purge {
             limits.push((theme::TEXT_SECONDARY, reason.into()));
         }
@@ -470,7 +440,6 @@ impl App {
             "Select all"
         };
         let (mut select, mut deselect) = (false, false);
-        #[cfg(windows)]
         let mut request: Option<Request> = None;
         let selection = |ui: &mut Ui| {
             ui.vertical(|ui| {
@@ -494,7 +463,6 @@ impl App {
         };
         // From right to left.
         let actions = |ui: &mut Ui| {
-            #[cfg(windows)]
             {
                 let ids = || self.selection();
                 let ready = !scanning && count > 0;
@@ -566,7 +534,6 @@ impl App {
             }
             tab.arrange(loaded);
         }
-        #[cfg(windows)]
         if let Some(request) = request {
             self.request(request, ui.ctx());
         }
@@ -574,7 +541,6 @@ impl App {
 
     /// The project that the bottom bar can purge: all of its sessions are ticked and nothing
     /// else is. Or why there is none.
-    #[cfg(windows)]
     fn purge_target(&self) -> Result<PathBuf, &'static str> {
         const SELECT: &str = "To purge, select all sessions of one project.";
         let loaded = self.loaded[self.current].as_ref().ok_or(SELECT)?;
@@ -599,7 +565,6 @@ impl App {
     }
 
     /// For the project in the details.
-    #[cfg(windows)]
     fn project_actions(&mut self, ui: &mut Ui) {
         let (Some(Chosen::Project(key)), Some(loaded)) = (&self.chosen, &self.loaded[self.current])
         else {
@@ -895,7 +860,6 @@ impl App {
                 });
             },
         );
-        #[cfg(windows)]
         self.project_actions(ui);
         let Some(details) = &self.details else { return };
         egui::ScrollArea::vertical()
@@ -941,9 +905,7 @@ impl App {
             ui.ctx().content_rect(),
         );
         let frame = egui::Frame::new().inner_margin(egui::Margin::symmetric(theme::M4, theme::M2));
-        #[cfg(windows)]
         let selected = (!self.scanning()).then(|| self.tabs[self.current].selected.len());
-        #[cfg(windows)]
         if let Some(action) = &mut self.action {
             if let Some(exit) = action.show(ui, selected) {
                 self.action = None;
@@ -984,7 +946,6 @@ impl App {
                 self.list(ui);
             }
         });
-        #[cfg(windows)]
         self.updater.dialog(ui.ctx(), &*self.world.open);
     }
 }
@@ -1007,10 +968,8 @@ impl eframe::App for App {
     }
 }
 
-#[cfg(windows)]
 const NO_PURGE: &str = "Codex has no command to purge a project, so there is no purge button.";
 
-#[cfg(windows)]
 fn purge_button(ui: &mut Ui) -> bool {
     widgets::danger_button(ui, Some(icons::ALERT), "Purge project data and memory").clicked()
 }
@@ -1557,7 +1516,7 @@ fn empty(ui: &mut Ui, loaded: &Loaded, filter: &Filter) {
     widgets::empty_state(ui, icons::INBOX, &title, detail.as_deref());
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 #[path = "action_tests.rs"]
 pub mod action_tests;
 #[cfg(test)]

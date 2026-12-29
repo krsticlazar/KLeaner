@@ -760,6 +760,11 @@ fn project_details(loaded: &Loaded, project: &Project) -> Details {
     let folder = match project.folder_missing {
         Some(true) => Some("missing from disk"),
         Some(false) => None,
+        #[cfg(target_os = "linux")]
+        None => Some(
+            "not checked. The path may contain a link or use an unrecognized or remote file system",
+        ),
+        #[cfg(not(target_os = "linux"))]
         None => Some("not checked, because its drive is not ready or not on this computer"),
     };
     if let Some(folder) = folder {

@@ -7,7 +7,6 @@ mod claude;
 mod codex;
 mod dump;
 // Only the interface uses the executor. No command line flag may ever reach it.
-#[cfg(any(windows, test))]
 mod execute;
 mod inventory;
 mod model;
@@ -18,8 +17,6 @@ mod run;
 mod store;
 mod ui;
 #[cfg(any(windows, target_os = "linux"))]
-// The Linux UI will call check and install in step 3.7.
-#[cfg_attr(target_os = "linux", allow(dead_code))]
 mod update;
 
 use eframe::egui;
@@ -65,10 +62,14 @@ fn main() -> eframe::Result {
 }
 
 fn run(transparent: bool, updated: bool) -> eframe::Result {
+    let viewport = egui::ViewportBuilder::default();
+    // Match kleaner.desktop and request client-side decorations on GNOME Wayland.
+    #[cfg(target_os = "linux")]
+    let viewport = viewport.with_app_id("kleaner").with_decorations(true);
     eframe::run_native(
         "KLeaner",
         eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default()
+            viewport: viewport
                 .with_inner_size([960.0, 680.0])
                 .with_min_inner_size([680.0, 400.0])
                 .with_transparent(transparent)

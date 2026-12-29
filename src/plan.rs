@@ -1456,6 +1456,10 @@ fn purge(
         }
         if project.folder_missing.is_none() {
             reasons.push(
+                #[cfg(target_os = "linux")]
+                "KLeaner could not check the project path for Git worktrees that use this memory. \
+                 The path may contain a link or use an unrecognized or remote file system".into(),
+                #[cfg(not(target_os = "linux"))]
                 "its drive is not ready or not on this computer, so nobody can check whether a Git \
                  worktree uses the memory that would go"
                     .into(),
@@ -3009,7 +3013,15 @@ pub mod tests {
         assert_eq!(plan.acknowledgements, both);
         assert!(plan.warnings[1].ends_with("MEMORY.md"));
         data.without_sessions[0].folder_missing = None;
-        blocked_by(&purge(&data, Some(ALL), ""), item, "its drive is not ready");
+        blocked_by(
+            &purge(&data, Some(ALL), ""),
+            item,
+            if cfg!(windows) {
+                "its drive is not ready"
+            } else {
+                "could not check the project path"
+            },
+        );
         assert_eq!(purge(&data, None, "").operations.len(), 1);
         fs::create_dir(project).unwrap();
 

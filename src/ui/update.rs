@@ -11,6 +11,12 @@ use eframe::egui::{self, ProgressBar, RichText, Spinner, Ui, ViewportCommand};
 use super::{fonts, icons, theme, view::size_text, widgets};
 use crate::update::{self, Progress, Release};
 
+#[cfg(target_os = "linux")]
+const NOTICE: &str = "KLeaner downloads the new version from GitHub, checks its signature and \
+restarts this window. Other windows keep running the old version. Updates cannot run during an \
+archive, deletion or purge in the same installation folder.";
+
+#[cfg(windows)]
 const NOTICE: &str = "KLeaner downloads the new version from GitHub and checks its signature. Then it \
 closes its open windows and starts again. It does not start an update while a window archives or \
 deletes.";
@@ -205,6 +211,9 @@ fn show_progress(ui: &mut Ui, progress: Progress) {
             return;
         }
         Progress::Verifying => "Checking the download",
+        #[cfg(target_os = "linux")]
+        Progress::PreparingRestart => "Preparing the new version",
+        #[cfg(windows)]
         Progress::PreparingRestart => "Closing the other KLeaner windows",
         Progress::Updating => "Starting the new version",
     };
@@ -286,6 +295,10 @@ mod tests {
             (Progress::Updating, true),
         ] {
             let mut harness = dialog(Stage::Installing(progress));
+            #[cfg(target_os = "linux")]
+            if progress == Progress::PreparingRestart {
+                harness.get_by_label("Preparing the new version");
+            }
             let (_sender, receiver) = channel();
             harness.state_mut().install = Some(receiver);
             harness.key_press(Key::Escape);

@@ -34,7 +34,6 @@ mod windows;
 use windows::how_to_finish;
 
 /// Long, because a program that is stopped in the middle leaves an unknown state.
-#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub const TIMEOUT: Duration = Duration::from_secs(300);
 const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 
@@ -128,7 +127,7 @@ pub fn execute(plan: ConfirmedPlan, access: &Access, cache: Cache) -> Vec<ItemRe
         _ => operation.sessions[0].id.clone(),
     };
     #[cfg(target_os = "linux")]
-    let _lock = match crate::update::linux::lock_job() {
+    let _lock = match crate::update::lock_job() {
         Ok(lock) => lock,
         Err(reason) => {
             results.extend(plan.operations.iter().map(|operation| ItemResult {
@@ -1413,17 +1412,17 @@ fn main() {
         fn new() -> Self {
             let fixture = Fixture::new();
             fs::create_dir(fixture.path("bin")).unwrap();
-            // Compile once, but give each fixture its own disposable executable.
-            static PROGRAM: OnceLock<Vec<u8>> = OnceLock::new();
-            let path = fixture.path("bin/claude.exe");
-            let bytes = PROGRAM.get_or_init(|| {
-                let dir = tempfile::tempdir().unwrap();
-                fs::read(build(dir.path(), FAKE)).unwrap()
-            });
-            fs::write(&path, bytes).unwrap();
             #[cfg(target_os = "linux")]
             {
                 use std::os::unix::fs::PermissionsExt;
+                // Compile once, but give each fixture its own disposable executable.
+                static PROGRAM: OnceLock<Vec<u8>> = OnceLock::new();
+                let path = fixture.path("bin/claude.exe");
+                let bytes = PROGRAM.get_or_init(|| {
+                    let dir = tempfile::tempdir().unwrap();
+                    fs::read(build(dir.path(), FAKE)).unwrap()
+                });
+                fs::write(&path, bytes).unwrap();
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
             }
             Self {
@@ -1493,7 +1492,20 @@ fn main() {
 
         pub fn program(&self) -> Program {
             Program {
+                #[cfg(target_os = "linux")]
                 path: self.fixture.path("bin/claude.exe"),
+                #[cfg(windows)]
+                path: {
+                    // Windows scans every new executable. Share one across all labs.
+                    static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
+                    PROGRAM
+                        .get_or_init(|| {
+                            let folder = std::env::current_exe().unwrap().with_file_name("fake");
+                            fs::create_dir_all(&folder).unwrap();
+                            build(&folder, FAKE)
+                        })
+                        .clone()
+                },
                 version: Some(self.version.get()),
             }
         }

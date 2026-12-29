@@ -60,7 +60,7 @@ fn clean_staging(dir: &Path, prefix: &std::ffi::OsStr) -> std::io::Result<()> {
 
 // The directory inode survives replacement and rollback. The descriptor closes
 // on exec and the kernel releases the lock on exit.
-fn lock_folder(dir: &Path, exclusive: bool) -> Result<File, String> {
+pub(crate) fn lock_folder(dir: &Path, exclusive: bool) -> Result<File, String> {
     use rustix::fs::{Mode, OFlags, open};
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let folder = open(dir, flags, Mode::empty())
@@ -101,20 +101,17 @@ pub(super) fn install(
     if !installed.is_file() {
         return Err("KLeaner cannot replace a non-regular file.".to_owned());
     }
+    // Another window may have completed an update and removed the backup.
+    // Never replace a newer installation using this window's cached release.
+    let running = fs::metadata("/proc/self/exe")
+        .map_err(|e| format!("KLeaner cannot identify its running file: {e}"))?;
+    if (running.dev(), running.ino()) != (installed.dev(), installed.ino()) {
+        return Err("Restart KLeaner before updating. The installed program has changed.".into());
+    }
     let mut old = exe.as_os_str().to_owned();
     old.push(".update-old");
     let old = Path::new(&old);
     if old.try_exists().map_err(cannot_write)? {
-        // An update can only be requested after window startup. A stale window
-        // cannot vouch for a different executable now occupying its launch path.
-        let running = fs::metadata("/proc/self/exe")
-            .map_err(|e| format!("KLeaner cannot identify its running file: {e}"))?;
-        if (running.dev(), running.ino()) != (installed.dev(), installed.ino()) {
-            return Err(
-                "Restart KLeaner before updating so it can verify the installed version starts."
-                    .to_owned(),
-            );
-        }
         sync_folder()?;
         fs::remove_file(old).map_err(cannot_write)?;
     }
@@ -156,11 +153,26 @@ pub(super) fn install(
                 old.display()
             )
         })?;
-        sync_folder()?;
-        return Err(format!("{reason}. KLeaner restored the previous version."));
+        return Err(rollback_message(&reason, folder.sync_all()));
     }
     let _ = fs::remove_file(old);
     Ok(())
+}
+
+fn rollback_message(reason: &str, sync: std::io::Result<()>) -> String {
+    let restored = format!("{reason}. KLeaner restored the previous version.");
+    match sync {
+        Ok(()) => restored,
+        Err(error) => format!("{restored} The folder could not be synced to disk ({error})."),
+    }
+}
+
+#[test]
+fn rollback_reports_both_failures() {
+    let message = rollback_message("Startup failed", Err(std::io::Error::other("sync failed")));
+    assert!(message.contains("Startup failed"));
+    assert!(message.contains("restored the previous version"));
+    assert!(message.contains("sync failed"));
 }
 
 fn restart(exe: &Path) -> Result<(), String> {

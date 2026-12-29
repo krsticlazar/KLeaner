@@ -1,6 +1,6 @@
 # KLeaner
 
-KLeaner is a Windows desktop app that lists the session data that Codex and Claude Code keep on your computer. It archives Codex sessions and permanently deletes the sessions of both that you select and confirm.
+KLeaner is a desktop app for Windows and Linux that lists the session data that Codex and Claude Code keep on your computer. It archives Codex sessions and permanently deletes the sessions of both that you select and confirm.
 
 Download KLeaner only from the [Releases page of this repository](https://github.com/krsticlazar/KLeaner/releases). This guide was checked on 2026-12-25.
 
@@ -23,7 +23,7 @@ Some traces stay after every deletion. The sections "Codex" and "Claude Code" li
 
 Every action first shows a plan with the sessions, files, commands and known leftovers. The number of projects and sessions, and for a deletion the size, is shown at once. "What will happen?" opens the rest, with one line for each project, its number of sessions, size and newest activity near the top, so that a wrong selection stands out. Nothing is archived or deleted before you confirm it. Afterwards KLeaner reads the storage again and reports each item, so a partial result is not shown as success.
 
-To find sessions, filter the list by text, project, status, size and age. "Folder is missing" in the status filter finds the sessions of project folders that are gone, and a moved or renamed folder counts too. The age counts from the newest activity of a session and everything that is deleted with it. A folder on a drive that was not checked and an unknown date never match.
+To find sessions, filter the list by text, project, status, size and age. "Folder is missing" in the status filter finds the sessions of project folders that are gone, and a moved or renamed folder counts too. The age counts from the newest activity of a session and everything that is deleted with it. An unchecked folder and an unknown date never match.
 
 "No sessions left" in the status filter lists the Claude Code projects that still have a settings entry in `.claude.json` but no session on this computer, with the size of their memory. Open the details of one to purge what is left of it. KLeaner found no sessions that ran in these folders. Worktrees are listed separately.
 
@@ -75,7 +75,7 @@ Codex may keep memories that it made from a session. Whether it removes them was
 
 ### What is blocked
 
-- A session that is open, and every session while the ChatGPT or Codex desktop app or a Codex background server runs. A server has no window: close the program that started it, such as an editor, or end it in Task Manager when nothing uses it.
+- A session that is open, and every session while the ChatGPT or Codex desktop app or a Codex background server runs. Close the program that started the server, such as an editor. On Linux, interactive Codex can leave a server running after you exit. If the server is idle and no other program needs it, open System Monitor, match the server name and process ID shown by KLeaner, and choose End Process.
 - A session whose history another session, a fork, still uses. Delete the fork first.
 - A session for which the files and the databases disagree.
 
@@ -158,7 +158,7 @@ Deleting sessions keeps project memory. If a deletion takes all sessions of a pr
 - A purge of a Git worktree or of a subfolder of a repository, if it would also remove the main repository's settings entry.
 - A purge of a folder if a project below it has sessions or its own memory. Delete or purge that one first.
 - A purge that would remove memory which another known project shares. Claude Code uses one folder for names that differ only in special characters, such as `my-app` and `my_app`.
-- Without sessions, also a purge that would remove the memory while a worktree of the repository has sessions, or while the project's drive is not ready.
+- Without sessions, also a purge that would remove the memory while a worktree of the repository has sessions, or when KLeaner cannot check the project path. On Linux this can happen with symbolic links and file systems KLeaner cannot verify as local.
 - A purge if its preview lists anything that KLeaner did not expect.
 - A purge of a project that `.claude.json` lists under two spellings of its path, such as `d:/` and `D:/`.
 
@@ -255,7 +255,7 @@ Windows 11
 
 The tests ran on Windows 11 with the real programs, disposable sessions and a local stand-in for the model. The last full run was on 2026-12-24, with Codex 0.180.0 and Claude Code 2.1.358. Codex 0.179.0 passed the full run of 2026-12-23. Claude Code 2.1.355 passed the earlier tests of deletion and purge, not the last full run.
 
-Linux provider tests on 2026-12-29 used disposable sessions in rootless Podman with a local model stand-in. KLeaner still disables deletion and archiving on Linux.
+Linux provider tests on 2026-12-29 used disposable sessions in rootless Podman with a local model stand-in.
 
 | Program | Oldest tested | Newest tested |
 | --- | --- | --- |
@@ -270,8 +270,9 @@ Linux provider tests on 2026-12-29 used disposable sessions in rootless Podman w
 
 - The desktop apps may still list a session that was deleted. KLeaner does not edit their private lists. No test ran with the desktop apps.
 - Chinese, Japanese and Korean text shows as boxes. KLeaner's fonts do not have these characters.
-- KLeaner needs `claude.exe` or `codex.exe` on PATH. It also finds both when installed with npm on x64. The npm install of Claude Code was checked only with test files, not with a real install. Other layouts behind `claude.cmd` or `codex.cmd` are blocked, also when another install is later on PATH.
+- On Windows, KLeaner needs `claude.exe` or `codex.exe` on PATH. It also finds both when installed with npm on x64. The npm install of Claude Code was checked only with test files, not with a real install. Other layouts behind `claude.cmd` or `codex.cmd` are blocked, also when another install is later on PATH.
 - Any running Claude program blocks all Claude Code sessions. Close every window, and quit the desktop app fully.
+- On Linux, process names can miss Electron apps started as `electron app.asar` and versioned Node.js executables such as `node22`. Close these programs before changing sessions.
 - A Node.js or Bun program blocks them too if it may be Claude Code: it has "claude" in its arguments, or they cannot be read. Close that program.
 - After you delete single sessions, `history.jsonl` still has their prompts, for both programs.
 - A folder that has only memory or only prompts, without an entry in `.claude.json`, is not listed. If that file cannot be read, or if `.config.json` is in the Claude folder, KLeaner lists no project without sessions and says why. Projects on network paths are not listed there either.
@@ -303,8 +304,9 @@ KLeaner asks GitHub once at each start whether there is a newer release. There i
 - If there is a newer release, "Update available" appears at the top. Nothing is downloaded until you press "Update & restart".
 - An update downloads three files from the release on `github.com`, which sends the download on to GitHub's file servers: the program, a list of checksums and its signature.
 - KLeaner installs the program only if the signature is from the key of KLeaner's maker and the checksum is right. The public key is part of KLeaner.
-- Then KLeaner closes its other windows of the same file, puts the new version in its place and starts it. If the new version does not start, the old one comes back.
-- An update does not start while any window of the same file archives, deletes or purges. While an update runs, no window starts such an action.
+- On Windows, KLeaner closes other windows of the same executable before replacing it. An update and an archive, deletion or purge cannot run at the same time for that executable.
+- On Linux, only the window that starts the update restarts. Other windows keep running the old version. Reopen them to use the new version. An update needs exclusive access to the installation folder. It cannot run while any KLeaner window launched from that folder archives, deletes or purges. Those actions can share the lock with each other.
+- If the new version does not start, KLeaner tries to restore the previous version.
 - KLeaner must be in a folder that you can write to. Otherwise download the new version by hand.
 - If the computer stops at the wrong moment of an update, the program can be missing or not start. The previous version is then next to it, with `.update-old` at the end of its name. Remove that ending.
 

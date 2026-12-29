@@ -18,6 +18,8 @@ use super::{
     tests::{ask, close_help, harness},
     *,
 };
+#[cfg(windows)]
+use crate::update::windows::{lock_job, lock_update};
 use crate::{
     execute::tests::{Lab, bare_lab, claude, purge_lab},
     plan::{
@@ -25,8 +27,15 @@ use crate::{
         tests::{A, B, C, ids, write},
     },
     proc::tests::{none, with_a_secret},
-    update::windows::{lock_job, lock_update},
 };
+#[cfg(target_os = "linux")]
+fn lock_job(exe: &Path) -> Result<Lock, String> {
+    update::linux::lock_folder(exe.parent().unwrap(), false)
+}
+#[cfg(target_os = "linux")]
+fn lock_update(exe: &Path) -> Result<Lock, String> {
+    update::linux::lock_folder(exe.parent().unwrap(), true)
+}
 
 /// The window on the lab's fake programs and data. After the plan, each lookup of the program waits
 /// for two messages, so that a test decides when the next item goes on: the first send returns once
@@ -775,7 +784,10 @@ fn a_deletion_and_an_update_block_each_other() {
     harness.run_steps(3);
     assert!(shows(
         &harness,
-        "KLeaner is being updated, so nothing was started."
+        #[cfg(windows)]
+        "KLeaner is being updated, so nothing was started.",
+        #[cfg(target_os = "linux")]
+        "KLeaner cannot lock its folder"
     ));
     assert!(shows(&harness, "Cancel"));
     drop(update);
@@ -1133,7 +1145,6 @@ fn a_long_plan_is_drawn_in_part_and_can_be_scrolled_to_its_end() {
     assert!(
         fs::read_dir(lab.fixture.path("bin"))
             .unwrap()
-            .next()
-            .is_none()
+            .all(|entry| entry.unwrap().path() == lab.program().path)
     );
 }

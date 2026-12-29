@@ -17,11 +17,8 @@ fn nowhere() -> World {
         env: Box::new(|_| None),
         processes: crate::proc::tests::none,
         open: Box::new(|url| panic!("{url} was opened")),
-        #[cfg(windows)]
         find: Box::new(|_, _| Err(std::io::ErrorKind::NotFound.into())),
-        #[cfg(windows)]
         folder: PathBuf::new(),
-        #[cfg(windows)]
         lock: Box::new(|| unreachable!()),
     }
 }
@@ -297,21 +294,8 @@ fn the_filter_of_a_project_that_is_gone_stays_and_can_be_cleared() {
     // The footer counts the projects of what is selected.
     harness.get_by_label("Select all").click();
     harness.run();
-    #[cfg(windows)]
-    {
-        ask(&mut harness, "About these actions");
-        harness.get_by_label("Selected: 2 sessions in 1 project.");
-    }
-    #[cfg(not(windows))]
-    {
-        harness.get_by_label_contains("2 selected ·");
-        let app = harness.state();
-        assert_eq!(
-            app.tabs[0].selected_projects(app.loaded[0].as_ref().unwrap()),
-            1
-        );
-        assert!(harness.query_by_label("About these actions").is_none());
-    }
+    ask(&mut harness, "About these actions");
+    harness.get_by_label("Selected: 2 sessions in 1 project.");
 }
 
 #[test]
@@ -504,13 +488,7 @@ fn projects_without_sessions_are_listed_apart_and_cannot_be_selected() {
         .get_by_label_contains("Details of tiny")
         .rect()
         .bottom();
-    #[cfg(windows)]
     let bar = harness.get_by_label("Delete selected").rect().top();
-    #[cfg(not(windows))]
-    let bar = harness
-        .get_by_label("1 selected hidden by the filter")
-        .rect()
-        .top();
     assert!(bottom <= bar, "{bottom} {bar}");
     harness.set_size(egui::vec2(680.0, 680.0));
     harness.run();
@@ -521,14 +499,6 @@ fn projects_without_sessions_are_listed_apart_and_cannot_be_selected() {
     harness.run();
     assert!(harness.query_by_label("Delete all sessions").is_none());
     let purge = "Purge project data and memory";
-    #[cfg(not(windows))]
-    {
-        assert!(harness.query_by_label(purge).is_none());
-        assert!(harness.query_by_label("Delete selected").is_none());
-        let copy = harness.get_by_label("Copy project path");
-        assert!(copy.rect().right() <= 680.0);
-    }
-    #[cfg(windows)]
     {
         let right = harness
             .get_all_by_label(purge)
@@ -705,13 +675,7 @@ fn the_smallest_window_shows_three_rows() {
     assert!(again.right() <= 680.0, "{again}");
     let blocked = harness.get_by_label_contains("Sessions that are or may be open");
     assert!(blocked.rect().right() <= again.left());
-    #[cfg(windows)]
     let footer = harness.get_by_label("Delete selected").rect().top();
-    #[cfg(not(windows))]
-    let footer = {
-        assert!(harness.query_by_label("Delete selected").is_none());
-        harness.get_by_label("0 selected").rect().top()
-    };
     let rows = harness.get_all_by_label_contains("Details of");
     let whole = rows.filter(|row| row.rect().bottom() < footer).count();
     assert!(whole >= 3, "{whole} rows");

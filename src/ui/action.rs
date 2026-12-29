@@ -361,7 +361,7 @@ impl Action {
         let Some(plan) = preview.plan.confirm(&accepted) else {
             return;
         };
-        // An update closes the windows of this exe, so it must not run at the same time.
+        // Refuse to start while an update holds the exclusive lock.
         let lock = match (self.world.lock)() {
             Ok(lock) => lock,
             Err(reason) => {

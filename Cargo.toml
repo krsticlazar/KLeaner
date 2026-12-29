@@ -33,6 +33,8 @@ sha2 = "0.11"
 ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 tempfile = "3.27"
 eframe = { version = "0.38", default-features = false, features = ["wayland", "x11"] }
+# Draw the title and window buttons when the Wayland compositor supplies no frame.
+winit = { version = "0.30", default-features = false, features = ["wayland-csd-adwaita"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 libc = "0.2"
