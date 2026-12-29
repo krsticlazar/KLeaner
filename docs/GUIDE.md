@@ -262,7 +262,7 @@ Windows 11
 
 The tests ran on Windows 11 with the real programs, disposable sessions and a local stand-in for the model. The last full run was on 2026-12-24, with Codex 0.180.0 and Claude Code 2.1.358. Codex 0.179.0 passed the full run of 2026-12-23. Claude Code 2.1.355 passed the earlier tests of deletion and purge, not the last full run.
 
-On Fedora 45 (x86-64), the window was checked on GNOME with Wayland and XWayland. Linux provider tests on 2026-12-29 used disposable sessions in rootless Podman with a local model stand-in.
+On Fedora 45 (x86-64) with GNOME on Wayland and XWayland, reviewers saw only captured frames of the Codex session list. They did not check the title bar, clipboard or other screens. Linux provider tests on 2026-12-29 used disposable sessions in rootless Podman with a local model stand-in.
 
 | Program | Oldest tested | Newest tested |
 | --- | --- | --- |
@@ -322,7 +322,7 @@ KLeaner asks GitHub once at each start whether there is a newer release. There i
 
 ## Command line
 
-These print text. No command line option can delete. `--dump` changes nothing. `--plan` also runs `codex --version` or `claude --version`, and these programs may write files of their own: on Windows, Codex can write small helper files to `tmp\arg0-windows` in its folder.
+These print text. No command line option can delete. `--dump` changes nothing. `--plan` also runs `codex --version` or `claude --version`, and these programs may write files of their own. Codex can write helper files in its folder under `tmp\arg0-windows` on Windows and `tmp/arg0-linux` on Linux.
 
 - `kleaner --dump` lists the sessions without their names.
 - `kleaner --plan claude delete SESSION-ID` shows what a deletion would do. Run `kleaner --plan` to see the other forms.

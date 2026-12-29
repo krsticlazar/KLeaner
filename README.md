@@ -26,7 +26,7 @@ Windows SmartScreen can show a warning, because KLeaner has no code signing cert
 
 ## Linux
 
-There is no Linux release yet. [Build from source](docs/DEVELOPMENT.md#build-and-test) on x86-64 Linux. The window was checked on Fedora 45 with GNOME on Wayland and XWayland. A local build may need the same glibc version as the build machine.
+There is no Linux release yet. [Build from source](docs/DEVELOPMENT.md#build-and-test) on x86-64 Linux. On Fedora 45 (x86-64) with GNOME on Wayland and XWayland, reviewers saw only captured frames of the Codex session list. They did not check the title bar, clipboard or other screens. A local build may need the same glibc version as the build machine.
 
 - Codex stores sessions in `~/.codex/sessions` and `~/.codex/archived_sessions`. Claude Code uses `~/.claude/projects`, `~/.claude.json` and `/tmp/claude-UID`, where UID is your numeric user ID. Use the same environment overrides as your provider.
 - Use native executables on an absolute PATH. KLeaner also checks `~/.local/bin`, `~/bin`, `/usr/local/bin` and `/usr/bin`. It recognizes the standard x64 npm launcher for Codex.
