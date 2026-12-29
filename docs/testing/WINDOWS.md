@@ -14,6 +14,10 @@ Use the [Windows build prerequisites](../DEVELOPMENT.md#build-and-test), Git for
 
 ```powershell
 $ErrorActionPreference = 'Stop'
+python.exe -c "import sys; assert sys.version_info >= (3,12)"
+if ($LASTEXITCODE -ne 0) { throw 'Python 3.12 or later is required' }
+minisign -v
+if ($LASTEXITCODE -ne 0) { throw 'Cannot run minisign' }
 $base = 'C:\kl-test'
 if ((Test-Path Env:RUSTFLAGS) -or (Test-Path Env:CARGO_ENCODED_RUSTFLAGS)) {
     throw 'Rust flag overrides can disable static CRT and DLL protection. Stop.'
@@ -91,7 +95,7 @@ Skip the ignored tests in `tests/provider.rs` on this desktop. They run real pro
 
 ### Isolated updater checks for the agent
 
-The owner must provide Python 3.12+ (`python.exe`) and minisign (`minisign.exe` with Ed25519 support) on PATH before testing. Portable copies are fine. The agent installs nothing. Use the same interactive desktop with OpenGL and the Cargo cache from the successful ordinary build. No external server or Python packages are needed.
+The owner must provide Python 3.12+ (`python.exe`) and minisign (`minisign.exe` with Ed25519 support) on PATH before testing. Portable copies are fine. The agent installs nothing. Run the updater block **outside the Codex sandbox on the visible Windows desktop** with OpenGL and the Cargo cache from the successful ordinary build. Set a long command timeout (for example, 60 minutes) for the two builds. For each repeat use a new folder name in the Python command, such as `$base\update2`. No external server or Python packages are needed.
 
 Close the console-test shell. From the same repository root in **fresh** Windows PowerShell 5.1 (`powershell.exe -NoProfile`), set the actual test base. Keep other KLeaner windows unchanged. Do not close them, even on failure. Compare their process IDs, start times, paths and window handles before and after, including any renamed copies known to the owner. Keep these details private. If a renamed copy is running, add its process name without `.exe` to the list below. Stop if you cannot identify or inspect them.
 
@@ -120,7 +124,7 @@ try {
 }
 ```
 
-Require **PASS checksum**, **PASS rollback**, **PASS good**, exit 0 and an unchanged snapshot. Report all four outcomes. These Windows runs are pending. A Linux run checks the shared download logic and Linux replacement with a headless confirmation. It cannot verify the Windows GUI, process handling or rollback.
+Require **PASS checksum**, **PASS rollback**, **PASS good**, exit 0 and an unchanged snapshot. Report all four outcomes. The script waits up to 40 seconds for the new executable to unlock. If the window is still running 20 seconds after the close request, it writes `close-failed` and exits, which fails the test. A leftover temporary directory reported after cleanup can wait until the next Windows start. These Windows runs are pending. A Linux run checks the shared download logic and Linux replacement with a headless confirmation. It cannot verify the Windows GUI, process handling or rollback.
 
 [The script](update_smoke.py) extracts HEAD into a fresh temporary directory, uses private provider homes and a separate build target, and serves mock GitHub metadata and assets on loopback. Only debug builds honor [KLEANER_UPDATE_SERVER and KLEANER_UPDATE_KEY](../../src/update/mod.rs). A disposable Ed25519 key signs each test list. The server never serves that key. No real signing key, release binary, checkout file or commit is changed.
 
@@ -195,11 +199,13 @@ For the synthetic checks, open `powershell.exe -NoProfile`, set `$base` below to
 
 ### Hand over the tested executable
 
-After all current checks pass, close the app and follow [Build once on Windows](../DEVELOPMENT.md#build-once-on-windows) to copy the same executable to Data and compare hashes. Report the commit, hash, versions, results for each check, skips and redacted errors. Keep dumps, backups, paths and conversations private.
+After all current checks pass, close the app and follow [Build once on Windows](../DEVELOPMENT.md#build-once-on-windows) to copy the same executable to Data and compare hashes. Save a redacted `WINDOWS_RESULTS.txt` beside the executable on Data with the full commit, filename, SHA-256, tool and provider versions, counts, results for each check, skips with reasons, warnings and errors. Keep dumps, backups, paths and conversations private.
 
 ### Cleanup and later update
 
-After results are accepted and recovery is complete, the owner removes the private backup (contains credentials), the four disposable KL- folders and the test base, including any leftover test keys. Check each exact path and contents first. Keep the hand-over copy on Data. Save work and fully shut down Windows with `shutdown /s /t 0` before Linux mounts Data. Fast Startup can leave NTFS hibernated.
+1. After saving the report and all open work, run `shutdown /s /t 0`. Fast Startup can leave NTFS hibernated.
+2. Continue on Linux. The agents review the report and check the transferred executable against the recorded hash before accepting the results. Keep the backup and test folders until acceptance and any recovery are complete.
+3. At the next Windows start after acceptance and recovery, the owner checks each exact path and removes the private backup (contains credentials), the four disposable KL- folders and the test base, including leftover updater folders and test keys. Keep the hand-over files on Data.
 
 - [ ] Install 1.0.0 by hand because 0.x copies use the old signing key. **Only after a later stable release is available**, use **Update & restart** from 1.0.0 and verify the new version. [Pre-releases are never offered](../../src/update/mod.rs). Do not create a tag or release for this check.
 

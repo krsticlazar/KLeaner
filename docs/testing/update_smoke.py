@@ -8,7 +8,7 @@ import subprocess
 import sys
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from tempfile import TemporaryDirectory
 
 WINDOWS = os.name == "nt"
@@ -48,6 +48,9 @@ CLOSE = '''
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_secs(5));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    std::thread::sleep(std::time::Duration::from_secs(20));
+                    let _ = std::fs::write("close-failed", "window did not close");
+                    std::process::exit(43);
                 });
 '''
 
@@ -107,6 +110,18 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def wait_for_close(exe):
+    deadline = time.monotonic() + 40
+    while True:
+        try:
+            # Windows denies write access while the image is running. Never truncate it.
+            with exe.open("r+b"):
+                return
+        except PermissionError:
+            require(time.monotonic() < deadline, "Timed out waiting for the test exe to unlock")
+            time.sleep(0.25)
+
+
 def exercise(root, env, server, case):
     folder = root / case
     folder.mkdir()
@@ -132,11 +147,19 @@ def exercise(root, env, server, case):
            "CODEX_HOME", "CODEX_SQLITE_HOME", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_TMPDIR",
            "APPDATA", "LOCALAPPDATA", "KLEANER_UPDATE_KEY", "KLEANER_UPDATE_SERVER")}
     if WINDOWS:
-        app["SystemRoot"] = app["WINDIR"] = os.environ["SystemRoot"]
+        # os.environ performs case-insensitive lookups on Windows.
+        for key in ("SystemRoot", "WINDIR", "SystemDrive", "ProgramData", "ALLUSERSPROFILE",
+                    "PUBLIC", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432",
+                    "CommonProgramFiles", "ComSpec", "USERNAME", "NUMBER_OF_PROCESSORS",
+                    "PROCESSOR_ARCHITECTURE"):
+            if key in os.environ:
+                app[key] = os.environ[key]
     app.update(PATH=str(root / "bin"), SMOKE_CASE=case)
-    result = subprocess.run([exe], cwd=folder, env=app, stdout=subprocess.PIPE,
-                            text=True, timeout=100, check=True)
-    output = result.stdout
+    # A replacement process can inherit the output handle. Never wait for pipe EOF.
+    log = folder / "stdout.txt"
+    with log.open("wb") as stdout:
+        subprocess.run([exe], cwd=folder, env=app, stdout=stdout, timeout=100, check=True)
+    output = log.read_text(encoding="utf-8")
     require(server.seen == set(server.files), "Incomplete local download")
     if case == "checksum":
         require("RESULT The download does not match its signed checksum." in output
@@ -150,7 +173,8 @@ def exercise(root, env, server, case):
         else:
             require("RESULT confirmed" in output, output)
             if WINDOWS:
-                time.sleep(8)  # allow child cleanup and the scheduled window close
+                wait_for_close(exe)
+    require(not (folder / "close-failed").exists(), "Test window needed a forced exit")
     require(digest(exe) == digest(new if case == "good" else root / "1.0.0"), "Wrong installed bytes")
     require(not list(folder.glob("*.update-*")), "Updater left staging or backup files")
     print("PASS", case, flush=True)
@@ -165,35 +189,43 @@ def main():
         require(key not in env, f"Unexpected {key}")
     for key, sub in [("CARGO_HOME", ".cargo"), ("RUSTUP_HOME", ".rustup")]:
         env.setdefault(key, str(Path.home() / sub))
-    with TemporaryDirectory(dir=base) as tmp:
-        root = Path(tmp)
-        for name in ("home", "tmp", "tmp/claude", "codex", "claude", "bin", "local", "roaming"):
-            (root / name).mkdir()
-        for key, sub in dict(HOME="home", USERPROFILE="home", TEMP="tmp", TMP="tmp",
-                             TMPDIR="tmp", CODEX_HOME="codex", CODEX_SQLITE_HOME="codex",
-                             CLAUDE_CONFIG_DIR="claude", CLAUDE_CODE_TMPDIR="tmp",
-                             LOCALAPPDATA="local", APPDATA="roaming").items():
-            env[key] = str(root / sub)
-        env.update(CARGO_PROFILE_DEV_DEBUG="0", CARGO_PROFILE_DEV_DEBUG_ASSERTIONS="true")
-        build(root, env)
-        # Older minisign only supports Ed25519. New releases require -E for it.
-        help_text = subprocess.run(["minisign", "-h"], capture_output=True)
-        ed = ["-E"] if b"-E " in help_text.stdout + help_text.stderr else []
-        subprocess.run(["minisign", "-G", *ed, "-W", "-s", "test.key", "-p", "test.pub"],
-                       cwd=root, env=env, check=True, stdout=subprocess.DEVNULL)
-        env["KLEANER_UPDATE_KEY"] = (root / "test.pub").read_text().splitlines()[1]
-        with HTTPServer(("127.0.0.1", 0), Handler) as server:
-            env["KLEANER_UPDATE_SERVER"] = f"http://127.0.0.1:{server.server_port}"
-            # Serve only the release metadata and three public assets.
-            server.files = {}
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            try:
-                for case in ("checksum", "rollback", "good"):
-                    exercise(root, env, server, case)
-            finally:
-                server.shutdown()
-                thread.join()
+    try:
+        with TemporaryDirectory(dir=base, ignore_cleanup_errors=True) as tmp:
+            run_cases(Path(tmp), env)
+    finally:
+        # Antivirus and build tools may still hold handles after a successful run.
+        for path in base.iterdir():
+            print(f"Left for later cleanup: {path}", flush=True)
+
+
+def run_cases(root, env):
+    for name in ("home", "tmp", "tmp/claude", "codex", "claude", "bin", "local", "roaming"):
+        (root / name).mkdir()
+    for key, sub in dict(HOME="home", USERPROFILE="home", TEMP="tmp", TMP="tmp",
+                         TMPDIR="tmp", CODEX_HOME="codex", CODEX_SQLITE_HOME="codex",
+                         CLAUDE_CONFIG_DIR="claude", CLAUDE_CODE_TMPDIR="tmp",
+                         LOCALAPPDATA="local", APPDATA="roaming").items():
+        env[key] = str(root / sub)
+    env.update(CARGO_PROFILE_DEV_DEBUG="0", CARGO_PROFILE_DEV_DEBUG_ASSERTIONS="true")
+    build(root, env)
+    # Older minisign only supports Ed25519. New releases require -E for it.
+    help_text = subprocess.run(["minisign", "-h"], capture_output=True)
+    ed = ["-E"] if b"-E " in help_text.stdout + help_text.stderr else []
+    subprocess.run(["minisign", "-G", *ed, "-W", "-s", "test.key", "-p", "test.pub"],
+                   cwd=root, env=env, check=True, stdout=subprocess.DEVNULL)
+    env["KLEANER_UPDATE_KEY"] = (root / "test.pub").read_text().splitlines()[1]
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        env["KLEANER_UPDATE_SERVER"] = f"http://127.0.0.1:{server.server_port}"
+        # Serve only the release metadata and three public assets.
+        server.files = {}
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            for case in ("checksum", "rollback", "good"):
+                exercise(root, env, server, case)
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 if __name__ == "__main__":
