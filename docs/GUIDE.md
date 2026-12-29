@@ -305,12 +305,12 @@ On Fedora 45 (x86-64) with GNOME on Wayland and XWayland, reviewers saw only cap
 
 ## Updates
 
-KLeaner was called MASKL through version 0.3.0. Replace 0.x copies by hand when 1.0.0 is available. They cannot verify releases signed with the new Ed25519 key (minisign key ID `7BE88E1C79526D3F`). There is no Linux release yet. Download the Windows release from the [Releases page](https://github.com/krsticlazar/KLeaner/releases).
+KLeaner was called MASKL through version 0.3.0. Replace 0.x copies by hand when 1.0.0 is available. They cannot verify releases signed with the new Ed25519 key (minisign key ID `7BE88E1C79526D3F`). See the [Releases page](https://github.com/krsticlazar/KLeaner/releases) for Windows downloads and Linux pre-release instructions.
 
-KLeaner asks GitHub once at each start whether there is a newer release. There is no setting to turn this off. Without a connection, or if anything goes wrong, KLeaner says nothing and works as usual. It does not ask again until the next start.
+KLeaner asks GitHub once at each start whether there is a newer stable release. It skips pre-releases. There is no setting to turn this off. Without a connection, or if anything goes wrong, KLeaner says nothing and works as usual. It does not ask again until the next start.
 
 - On Linux, update checks and downloads use bundled TLS root certificates. Certificates added to the system, such as a company proxy's certificate, are ignored. This can prevent updates through that proxy.
-- The check is one request to `api.github.com`. It sends the name and version of KLeaner, such as `kleaner/0.3.0`. As with every connection, GitHub sees your IP address. Nothing about you, your sessions or your projects is sent.
+- The check is one request to `api.github.com`. It sends the name and version of KLeaner, such as `kleaner/1.0.0-rc.1`. As with every connection, GitHub sees your IP address. Nothing about you, your sessions or your projects is sent.
 - If there is a newer release, "Update available" appears at the top. Nothing is downloaded until you press "Update & restart".
 - An update downloads three files from the release on `github.com`, which sends the download on to GitHub's file servers: the program, a list of checksums and its signature.
 - KLeaner installs the program only if the signature is from the key of KLeaner's maker and the checksum is right. The public key is part of KLeaner.

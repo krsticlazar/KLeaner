@@ -26,16 +26,16 @@ Windows SmartScreen can show a warning, because KLeaner has no code signing cert
 
 ## Linux
 
-There is no Linux release yet. [Build from source](docs/DEVELOPMENT.md#build-and-test) on x86-64 Linux. On Fedora 45 (x86-64) with GNOME on Wayland and XWayland, reviewers saw only captured frames of the Codex session list. They did not check the title bar, clipboard or other screens. A local build may need the same glibc version as the build machine.
+For Linux pre-releases, use the tagged installer in the release notes on the [Releases page](https://github.com/krsticlazar/KLeaner/releases). You can also [build from source](docs/DEVELOPMENT.md#build-and-test) on x86-64 Linux. On Fedora 45 (x86-64) with GNOME on Wayland and XWayland, reviewers saw only captured frames of the Codex session list. They did not check the title bar, clipboard or other screens. A local build may need the same glibc version as the build machine.
 
 - Codex stores sessions in `~/.codex/sessions` and `~/.codex/archived_sessions`. Claude Code uses `~/.claude/projects`, `~/.claude.json` and `/tmp/claude-UID`, where UID is your numeric user ID. Use the same environment overrides as your provider.
 - Use native executables on an absolute PATH. KLeaner also checks `~/.local/bin`, `~/bin`, `/usr/local/bin` and `/usr/bin`. It recognizes the standard x64 npm launcher for Codex.
 - Session changes require access to process information in `/proc`. A restricted mount with `hidepid` can block all changes. Close providers that might be using the same files outside the visible process list.
 - Linux provider tests used Codex 0.180.0 and Claude Code 2.1.358 in rootless Podman. On Windows 11, tested versions range from Codex 0.179.0 to 0.180.0 and Claude Code 2.1.355 to 2.1.358. See the [test history and limits](docs/GUIDE.md#tested-versions).
 
-### Installing a future Linux release
+### Installing on Linux
 
-The one-command install will work **only after a normal release includes Linux files**. It requires x86-64 Linux with glibc 2.28 or newer, GNU coreutils, `getconf`, `curl`, `awk`, `grep` and `sed`. For a pre-release, use the tagged installer URL in its release notes.
+The command below will work **only after a normal release includes Linux files**. It requires x86-64 Linux with glibc 2.28 or newer, GNU coreutils, `getconf`, `curl`, `awk`, `grep` and `sed`.
 
 ```sh
 curl -fsSL https://github.com/krsticlazar/KLeaner/releases/latest/download/install.sh | sh
