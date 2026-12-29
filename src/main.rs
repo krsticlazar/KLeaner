@@ -26,7 +26,10 @@ use eframe::egui;
 
 fn main() -> eframe::Result {
     #[cfg(target_os = "linux")]
-    run::supervisor_entry();
+    {
+        run::supervisor_entry();
+        update::linux::remember_exe();
+    }
     if std::env::args_os().skip(1).any(|arg| arg == "--dump") {
         std::process::exit(dump::run().is_err().into());
     }

@@ -371,9 +371,7 @@ fn check_at(endpoints: &Endpoints) -> Option<Release> {
 pub fn install(release: &Release, progress: &dyn Fn(Progress)) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
-        let exe = std::env::current_exe()
-            .map_err(|e| format!("KLeaner cannot find its own file: {e}"))?;
-        linux::install(&exe, &endpoints(), release, progress)
+        linux::install(linux::current_exe()?, &endpoints(), release, progress)
     }
     #[cfg(windows)]
     {
@@ -939,6 +937,85 @@ mod tests {
                     }
                     assert!(!exe.with_extension("update-old").exists());
                 }
+            }
+
+            #[test]
+            fn retry_in_running_copy() {
+                // Replace only a disposable copy of the test harness.
+                let launch = std::env::current_exe().unwrap();
+                if std::env::var_os("KLEANER_TEST_UPDATE_COPY").as_deref()
+                    != Some(launch.as_os_str())
+                {
+                    let dir = tempfile::tempdir().unwrap();
+                    let copy = dir.path().join("kleaner-retry-test");
+                    fs::copy(&launch, &copy).unwrap();
+                    let status = std::process::Command::new(&copy)
+                        .env("KLEANER_TEST_UPDATE_COPY", &copy)
+                        .args([
+                            "--exact",
+                            "update::tests::http::linux_install::retry_in_running_copy",
+                        ])
+                        .status()
+                        .unwrap();
+                    assert!(status.success());
+                    assert_eq!(fs::read(copy).unwrap(), PROGRAM);
+                    return;
+                }
+                assert_eq!(launch.file_name().unwrap(), "kleaner-retry-test");
+                linux::remember_exe();
+                let endpoints = server();
+                let release = check_at(&endpoints).unwrap();
+                let fail = launch.with_extension("fail");
+                fs::write(&fail, []).unwrap();
+                let error =
+                    linux::install(linux::current_exe().unwrap(), &endpoints, &release, &|_| {})
+                        .unwrap_err();
+                assert!(error.contains("restored"));
+                assert_ne!(std::env::current_exe().unwrap(), launch);
+                fs::remove_file(fail).unwrap();
+
+                // Simulate an interrupted update, then retry from this same process.
+                let old = launch.with_extension("update-old");
+                let partial = launch.with_extension("update-new-abc123ABC456");
+                let unrelated = launch.with_extension("update-new-notes");
+                fs::write(&old, b"backup").unwrap();
+                fs::write(&partial, b"incomplete").unwrap();
+                fs::write(&unrelated, b"notes").unwrap();
+                linux::install(
+                    linux::current_exe().unwrap(),
+                    &endpoints,
+                    &release,
+                    &|step| {
+                        if step == Progress::Updating {
+                            // A second attempt must leave both the backup and active staging file alone.
+                            let err = linux::install(&launch, &endpoints, &release, &|_| panic!())
+                                .unwrap_err();
+                            assert!(err.contains("lock"));
+                            assert_eq!(
+                                old.metadata().unwrap().ino(),
+                                launch.metadata().unwrap().ino()
+                            );
+                        }
+                    },
+                )
+                .unwrap();
+                assert!(!partial.exists());
+                assert!(!old.exists());
+                assert_eq!(fs::read(unrelated).unwrap(), b"notes");
+            }
+
+            #[test]
+            fn stale_window_preserves_unconfirmed_backup() {
+                let dir = tempfile::tempdir().unwrap();
+                let exe = dir.path().join("kleaner");
+                let old = exe.with_extension("update-old");
+                fs::write(&exe, b"unconfirmed").unwrap();
+                fs::write(&old, b"backup").unwrap();
+                let endpoints = server();
+                let release = check_at(&endpoints).unwrap();
+                assert!(linux::install(&exe, &endpoints, &release, &|_| panic!()).is_err());
+                assert_eq!(fs::read(old).unwrap(), b"backup");
+                assert_eq!(fs::read(exe).unwrap(), b"unconfirmed");
             }
 
             #[test]
