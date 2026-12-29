@@ -14,7 +14,6 @@ mod model;
 mod plan;
 mod preview;
 mod proc;
-#[cfg(windows)]
 mod run;
 mod store;
 mod ui;
@@ -24,6 +23,8 @@ mod update;
 use eframe::egui;
 
 fn main() -> eframe::Result {
+    #[cfg(target_os = "linux")]
+    run::supervisor_entry();
     if std::env::args_os().skip(1).any(|arg| arg == "--dump") {
         std::process::exit(dump::run().is_err().into());
     }

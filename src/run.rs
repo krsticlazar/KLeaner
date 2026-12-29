@@ -10,10 +10,16 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(target_os = "linux")]
+#[path = "run/linux.rs"]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::{find, neutral_folder, run, supervisor_entry};
+
+#[cfg(windows)]
 #[path = "run/windows.rs"]
 mod windows;
-#[cfg(test)]
-pub use windows::tests;
+#[cfg(windows)]
 pub use windows::{find, neutral_folder, run};
 
 /// How long a killed tree and its output may take to end.
@@ -26,6 +32,8 @@ pub enum Outcome {
     /// Also when the end of the program or of its tree could not be confirmed. Never a success.
     TimedOut,
     /// No code of the program ran.
+    // Only the executor reports launch errors and stderr. It is still Windows-only.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     NotStarted(io::Error),
 }
 
@@ -33,6 +41,7 @@ pub enum Outcome {
 pub struct Output {
     pub outcome: Outcome,
     pub stdout: Vec<u8>,
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub stderr: Vec<u8>,
     /// `stdout` or `stderr` is incomplete.
     pub truncated: bool,
@@ -95,3 +104,7 @@ fn finish((captured, reader): (Captured, JoinHandle<()>), deadline: Instant) -> 
     let mut captured = captured.lock().unwrap();
     (std::mem::take(&mut captured.0), captured.1 || open)
 }
+
+#[cfg(test)]
+#[path = "run/tests.rs"]
+pub mod tests;

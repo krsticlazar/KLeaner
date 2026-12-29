@@ -1,6 +1,6 @@
 # Developing KLeaner
 
-Windows is the release platform. Linux can list sessions and preview plans. Execution, provider commands and updates are still gated to Windows. Keep deletion disabled on Linux until the executor passes its safety review. Treat unreadable or uncertain session state as potentially open and block the operation.
+Windows is the release platform. Linux can list sessions and preview plans. Linux previews show the provider path and run only `--version`. Execution and updates are still gated to Windows. Keep deletion disabled on Linux until the executor passes its safety review. Treat unreadable or uncertain session state as potentially open and block the operation.
 
 ## Build and test
 
@@ -18,7 +18,7 @@ cargo test --locked --no-fail-fast
 
 The debug executable is `target/debug/kleaner.exe` on Windows and `target/debug/kleaner` on Linux. For an optimized build run `cargo build --release --locked` and look in `target/release`. A local Linux build may require the build host's glibc version.
 
-Expect all ordinary tests to pass on both platforms. The Linux baseline is 105 passed and 0 failed.
+All tests are expected to pass on both platforms.
 
 ## Check Windows from Linux
 
@@ -51,6 +51,12 @@ Use disposable homes and temporary directories for all tests. Never use real Cla
 ```
 
 Check the title bar, text, search field, clipboard and scaling. Leave delete and archive actions unconfirmed.
+
+### Linux provider runner
+
+The runner needs procfs with per-thread child lists and kernel support for pidfds with `waitid`. Each command gets a separate KLeaner subreaper. It stops adopted children even after a normal exit and reports an unknown result if it cannot confirm the whole tree has ended.
+
+With Codex 0.180.0, isolated Linux runs of `delete --force` and `archive` on mock sessions left no background server running, with or without `--no-daemon`. Keep `--no-daemon` and repeat this check when testing newer versions.
 
 ### Real provider tests
 

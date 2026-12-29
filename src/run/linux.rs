@@ -1,0 +1,491 @@
+use super::{Outcome, Output, Program, Provider, STOP_GRACE, capture, finish, version};
+use rustix::process::{
+    self, Pid, PidfdFlags, Signal, WaitId, WaitIdOptions, WaitOptions, pidfd_open,
+    pidfd_send_signal, waitid,
+};
+use std::{
+    env,
+    ffi::{CString, OsStr, OsString, c_char},
+    fs,
+    io::{self, Read, Write},
+    net::Shutdown,
+    os::{
+        fd::{AsFd, AsRawFd, OwnedFd},
+        unix::{
+            ffi::{OsStrExt, OsStringExt},
+            fs::{MetadataExt, PermissionsExt},
+            net::UnixStream,
+            process::CommandExt,
+        },
+    },
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+pub fn neutral_folder() -> PathBuf {
+    PathBuf::from("/")
+}
+
+pub fn find(provider: Provider, folder: &Path) -> io::Result<Program> {
+    let search = env::var_os("PATH").unwrap_or_default();
+    let home = env::var_os("HOME").map(PathBuf::from);
+    let path = resolve(
+        provider,
+        search_dirs(&search, home.as_deref()),
+        &[&env::current_dir()?, folder],
+    )?;
+    let version = version(provider, &path, folder);
+    Ok(Program { path, version })
+}
+
+fn search_dirs(search: &OsStr, home: Option<&Path>) -> impl Iterator<Item = PathBuf> {
+    let extra = home
+        .into_iter()
+        .flat_map(|home| [home.join(".local/bin"), home.join("bin")])
+        .chain([PathBuf::from("/usr/local/bin"), PathBuf::from("/usr/bin")]);
+    env::split_paths(search).chain(extra)
+}
+
+fn resolve(
+    provider: Provider,
+    dirs: impl Iterator<Item = PathBuf>,
+    excluded: &[&Path],
+) -> io::Result<PathBuf> {
+    let excluded = excluded
+        .iter()
+        .map(fs::canonicalize)
+        .collect::<io::Result<Vec<_>>>()?;
+    let name = match provider {
+        Provider::Claude => "claude",
+        Provider::Codex => "codex",
+    };
+    for dir in dirs.filter(|dir| dir.is_absolute()) {
+        let dir = match fs::canonicalize(dir) {
+            Ok(dir) if excluded.contains(&dir) => continue,
+            Ok(dir) => dir,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        let program = dir.join(name);
+        match program.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+            Ok(_) => {}
+        }
+        // A broken shim or an unsupported first install must not select another install.
+        let target = program.canonicalize()?;
+        let path = if provider == Provider::Codex && target.ends_with("@openai/codex/bin/codex.js")
+        {
+            if !target.is_file() || target.metadata()?.permissions().mode() & 0o111 == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("invalid shim at {}", program.display()),
+                ));
+            }
+            let package = target.parent().unwrap().parent().unwrap();
+            let native = package.join(
+                "node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex",
+            );
+            native.canonicalize().map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("no native codex behind {}: {e}", program.display()),
+                )
+            })?
+        } else {
+            target
+        };
+        if excluded.iter().any(|dir| path.parent() == Some(dir)) {
+            return Err(io::Error::other("program points into an excluded folder"));
+        }
+        native_program(&path)?;
+        return Ok(path);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "program not found on PATH or in standard folders",
+    ))
+}
+
+fn native_program(path: &Path) -> io::Result<fs::File> {
+    if !path.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no executable at {}", path.display()),
+        ));
+    }
+    let mut file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    let mut magic = [0; 4];
+    if !metadata.is_file()
+        || metadata.permissions().mode() & 0o111 == 0
+        || file.read(&mut magic)? != 4
+        || magic != *b"\x7fELF"
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("expected a native executable at {}", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
+// Subreaping is process-wide. Give each run a private copy of KLeaner so its only
+// children are the provider and orphans from that tree, even during concurrent runs.
+// A socket on stdin keeps the request separate from the app's command line.
+const SUPERVISOR: &str = "kleaner-provider-supervisor";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Request {
+    program: Vec<u8>,
+    args: Vec<Vec<u8>>,
+    timeout: Duration,
+    limit: usize,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Report {
+    code: Option<i32>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    truncated: bool,
+}
+
+type Reply = Result<Report, String>;
+
+pub fn run(
+    program: &Path,
+    args: &[impl AsRef<OsStr>],
+    folder: &Path,
+    timeout: Duration,
+    limit: usize,
+) -> Output {
+    let start = || -> io::Result<_> {
+        if !program.is_absolute() || !folder.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected absolute paths",
+            ));
+        }
+        let (socket, peer) = UnixStream::pair()?;
+        let mut command = Command::new("/proc/self/exe");
+        command
+            .arg0(SUPERVISOR)
+            .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+            .env("DISABLE_AUTOUPDATER", "1")
+            .current_dir(folder)
+            .stdin(OwnedFd::from(peer))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(test)]
+        command.args(["--exact", "run::linux::supervisor_test_entry"]);
+        Ok((socket, command.spawn()?))
+    };
+    let empty = |outcome| Output {
+        outcome,
+        stdout: vec![],
+        stderr: vec![],
+        truncated: false,
+    };
+    let (mut socket, mut supervisor) = match start() {
+        Ok(pair) => pair,
+        Err(e) => return empty(Outcome::NotStarted(e)),
+    };
+    let request = Request {
+        program: program.as_os_str().as_bytes().to_vec(),
+        args: args
+            .iter()
+            .map(|arg| arg.as_ref().as_bytes().to_vec())
+            .collect(),
+        timeout,
+        limit,
+    };
+    let mut exchange = || -> io::Result<Reply> {
+        socket.write_all(&serde_json::to_vec(&request)?)?;
+        socket.shutdown(Shutdown::Write)?;
+        let mut bytes = Vec::new();
+        socket.read_to_end(&mut bytes)?;
+        Ok(serde_json::from_slice(&bytes)?)
+    };
+    let reply = exchange();
+    drop(socket);
+    if !supervisor.wait().is_ok_and(|status| status.success()) {
+        return empty(Outcome::TimedOut);
+    }
+    match reply {
+        Ok(Ok(report)) => Output {
+            outcome: report.code.map_or(Outcome::TimedOut, Outcome::Exited),
+            stdout: report.stdout,
+            stderr: report.stderr,
+            truncated: report.truncated,
+        },
+        Ok(Err(error)) => empty(Outcome::NotStarted(io::Error::other(error))),
+        Err(_) => empty(Outcome::TimedOut),
+    }
+}
+
+pub fn supervisor_entry() {
+    if env::args_os().next().as_deref() != Some(OsStr::new(SUPERVISOR)) {
+        return;
+    }
+    std::process::exit(i32::from(serve().is_err()));
+}
+
+#[cfg(test)]
+#[test]
+fn supervisor_test_entry() {
+    supervisor_entry();
+}
+
+fn serve() -> io::Result<()> {
+    // Only accept requests from another copy of this executable.
+    let parent = process::getppid().ok_or(io::ErrorKind::PermissionDenied)?;
+    let caller = fs::metadata(format!("/proc/{}/exe", parent.as_raw_nonzero()))?;
+    let this = fs::metadata("/proc/self/exe")?;
+    if (caller.dev(), caller.ino()) != (this.dev(), this.ino()) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let mut socket = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
+    socket.peer_addr()?;
+    let mut bytes = Vec::new();
+    socket.read_to_end(&mut bytes)?;
+    let request = serde_json::from_slice(&bytes)?;
+    let reply = supervise(request).map_err(|error| error.to_string());
+    socket.write_all(&serde_json::to_vec(&reply)?)
+}
+
+// Linux __WALL also waits for clone children with nonstandard exit signals.
+const ALL_CHILDREN: u32 = 0x4000_0000;
+const POLL: Duration = Duration::from_millis(10);
+
+fn supervise(request: Request) -> io::Result<Report> {
+    let program = PathBuf::from(OsString::from_vec(request.program));
+    if !program.is_absolute() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let executable = native_program(&program)?;
+    process::set_child_subreaper(Some(Pid::INIT))?;
+    // Fail before starting on kernels without pidfds, P_PIDFD or the children list.
+    let me = pidfd_open(process::getpid(), PidfdFlags::empty())?;
+    if !matches!(
+        waitid(
+            WaitId::PidFd(me.as_fd()),
+            WaitIdOptions::EXITED | WaitIdOptions::NOHANG
+        ),
+        Err(rustix::io::Errno::CHILD)
+    ) {
+        return Err(io::Error::other("cannot verify child process handles"));
+    }
+    fs::read_to_string("/proc/thread-self/children")?;
+    let mut child = start(program, executable, request.args)?;
+    let stdout = capture(child.stdout.take(), request.limit);
+    let stderr = capture(child.stderr.take(), request.limit);
+    let start = Instant::now();
+    let code = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.code(),
+            Ok(None) if start.elapsed() < request.timeout => thread::sleep(POLL),
+            _ => break None,
+        }
+    };
+    let stopped = stop();
+    let deadline = Instant::now() + STOP_GRACE;
+    let (stdout, cut_out) = finish(stdout, deadline);
+    let (stderr, cut_err) = finish(stderr, deadline);
+    Ok(Report {
+        code: code.filter(|_| stopped),
+        stdout,
+        stderr,
+        truncated: cut_out || cut_err,
+    })
+}
+
+// Pin the checked file and use execv directly. Command's execvp can retry a
+// malformed executable through /bin/sh on ENOEXEC.
+fn start(program: PathBuf, file: fs::File, args: Vec<Vec<u8>>) -> io::Result<std::process::Child> {
+    unsafe extern "C" {
+        fn execv(path: *const c_char, argv: *const *const c_char) -> i32;
+    }
+    let path = CString::new(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+    let strings = std::iter::once(program.as_os_str().as_bytes().to_vec())
+        .chain(args)
+        .map(CString::new)
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut argv = vec![0usize; strings.len() + 1];
+    let mut command = Command::new(program);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // SAFETY: only async-signal-safe calls after fork. The file stays open through
+    // spawn. The closure owns the strings and preallocated, null-terminated argv.
+    unsafe {
+        command.pre_exec(move || {
+            process::setsid()?;
+            for (slot, arg) in argv.iter_mut().zip(&strings) {
+                *slot = arg.as_ptr() as usize;
+            }
+            execv(path.as_ptr(), argv.as_ptr().cast());
+            Err(io::Error::last_os_error())
+        });
+    }
+    command.spawn()
+}
+
+// Kill direct children, reap them, then repeat for newly adopted descendants.
+// Only ECHILD proves completion. An empty /proc snapshot can miss a concurrent exit.
+fn stop() -> bool {
+    let deadline = Instant::now() + STOP_GRACE;
+    while Instant::now() < deadline {
+        match process::wait(WaitOptions::NOHANG | WaitOptions::from_bits_retain(ALL_CHILDREN)) {
+            Err(rustix::io::Errno::CHILD) => return true,
+            Ok(Some(_)) | Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => return false,
+            Ok(None) => {}
+        }
+        // A subreaper can adopt orphans on a different thread from the spawning one.
+        let Ok(tasks) = fs::read_dir("/proc/self/task") else {
+            return false;
+        };
+        for task in tasks.flatten() {
+            let Ok(children) = fs::read_to_string(task.path().join("children")) else {
+                continue;
+            };
+            for pid in children
+                .split_whitespace()
+                .filter_map(|s| Pid::from_raw(s.parse().ok()?))
+            {
+                let Ok(fd) = pidfd_open(pid, PidfdFlags::empty()) else {
+                    continue;
+                };
+                // Recheck parentage on the handle itself before signalling.
+                let flags = WaitIdOptions::EXITED
+                    | WaitIdOptions::NOHANG
+                    | WaitIdOptions::NOWAIT
+                    | WaitIdOptions::from_bits_retain(ALL_CHILDREN);
+                if matches!(waitid(WaitId::PidFd(fd.as_fd()), flags), Ok(None)) {
+                    let _ = pidfd_send_signal(fd, Signal::KILL);
+                }
+            }
+        }
+        thread::sleep(POLL);
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn programs_come_only_from_other_folders_on_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let [work, npm, bin] = ["work", "npm", "bin"].map(|name| {
+            let folder = temp.path().join(name);
+            fs::create_dir(&folder).unwrap();
+            folder
+        });
+        let alias = temp.path().join("alias");
+        symlink(&work, &alias).unwrap();
+        for folder in [&work, &bin] {
+            for name in ["claude", "codex"] {
+                fs::copy("/bin/true", folder.join(name)).unwrap();
+            }
+        }
+        let find =
+            |provider, dirs: &[&Path]| resolve(provider, dirs.iter().map(PathBuf::from), &[&work]);
+        for provider in [Provider::Claude, Provider::Codex] {
+            let unsafe_dirs = [
+                Path::new("."),
+                Path::new(""),
+                Path::new("src"),
+                &work,
+                &alias,
+            ];
+            assert_eq!(
+                find(provider, &unsafe_dirs).unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+        }
+        assert_eq!(
+            find(Provider::Claude, &[&work, &npm, &bin]).unwrap(),
+            bin.join("claude")
+        );
+        let local = temp.path().join(".local/bin");
+        fs::create_dir_all(&local).unwrap();
+        fs::copy("/bin/true", local.join("claude")).unwrap();
+        let desktop = |path: &OsStr| {
+            resolve(
+                Provider::Claude,
+                search_dirs(path, Some(temp.path())),
+                &[&work],
+            )
+            .unwrap()
+        };
+        assert_eq!(desktop(OsStr::new("")), local.join("claude"));
+        assert_eq!(desktop(bin.as_os_str()), bin.join("claude"));
+
+        let package = npm.join("lib/node_modules/@openai/codex");
+        fs::create_dir_all(package.join("bin")).unwrap();
+        let shim = package.join("bin/codex.js");
+        symlink(&shim, npm.join("codex")).unwrap();
+        let codex = || find(Provider::Codex, &[&npm, &bin]);
+        assert!(codex().is_err());
+        fs::write(&shim, "#!/usr/bin/env node\n").unwrap();
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(codex().is_err());
+        let native = package.join(
+            "node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex",
+        );
+        fs::create_dir_all(native.parent().unwrap()).unwrap();
+        fs::copy("/bin/true", &native).unwrap();
+        assert_eq!(codex().unwrap(), native);
+
+        // Claude's versioned executable is usually reached through a symlink.
+        let claude = || find(Provider::Claude, &[&npm, &bin]);
+        let target = npm.join("2.1.355");
+        symlink(&target, npm.join("claude")).unwrap();
+        fs::write(&target, "#!/bin/sh\ntouch planted-ran\n").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(claude().is_err());
+        assert_eq!(version(Provider::Claude, &target, &work), None);
+        assert!(!work.join("planted-ran").exists());
+        fs::write(&target, b"\x7fELF\ntouch planted-ran\n").unwrap();
+        let output = run(&target, &["--version"], &work, Duration::from_secs(5), 100);
+        assert!(
+            matches!(output.outcome, Outcome::NotStarted(_)),
+            "{output:?}"
+        );
+        assert!(!work.join("planted-ran").exists());
+        fs::copy("/bin/true", &target).unwrap();
+        assert_eq!(claude().unwrap(), target);
+        fs::remove_file(&target).unwrap();
+        symlink(work.join("claude"), &target).unwrap();
+        assert!(claude().is_err());
+    }
+
+    #[test]
+    fn leaves_unrelated_children_alone() {
+        let mut unrelated = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let folder = neutral_folder();
+        assert_eq!(folder, Path::new("/"));
+        let output = run(
+            Path::new("/bin/pwd"),
+            &[""; 0],
+            &folder,
+            Duration::from_secs(5),
+            10,
+        );
+        assert!(unrelated.try_wait().unwrap().is_none());
+        // wait closes stdin, letting this unrelated child exit normally.
+        assert!(unrelated.wait().unwrap().success());
+        assert!(matches!(output.outcome, Outcome::Exited(0)), "{output:?}");
+        assert_eq!(output.stdout, b"/\n");
+    }
+}

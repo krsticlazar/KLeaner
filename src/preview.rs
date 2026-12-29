@@ -5,8 +5,9 @@ use crate::{
     dump::connect_output,
     inventory::{self, Cache},
     model::Provider,
-    plan::{self, Acknowledgement, Method, Plan, Request, Role, Version, check_paths},
+    plan::{self, Acknowledgement, Method, Plan, Request, Role, check_paths},
     proc::Processes,
+    run::{Program, find, neutral_folder},
 };
 use std::{
     env,
@@ -28,7 +29,7 @@ pub fn run(arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
     connect_output()?;
     let arguments: Option<Vec<String>> = arguments.map(|a| a.into_string().ok()).collect();
     let plan = arguments.as_deref().and_then(make);
-    let text = plan.as_ref().map_or(USAGE.into(), describe);
+    let text = plan.as_deref().unwrap_or(USAGE);
     let mut stdout = io::stdout().lock();
     stdout.write_all(text.as_bytes())?;
     stdout.flush()?;
@@ -37,7 +38,7 @@ pub fn run(arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
 }
 
 /// `None` if the arguments are not understood.
-fn make(arguments: &[String]) -> Option<Plan> {
+fn make(arguments: &[String]) -> Option<String> {
     let [flag, provider, action, items @ ..] = arguments else {
         return None;
     };
@@ -62,23 +63,14 @@ fn make(arguments: &[String]) -> Option<Plan> {
         &mut Cache::default(),
         Processes::read,
     );
-    Some(plan::plan(&data, version(provider), &request, &check_paths))
+    // A preview only asks for the version.
+    let program = find(provider, &neutral_folder()).ok();
+    let version = program.as_ref().and_then(|program| program.version);
+    let plan = plan::plan(&data, version, &request, &check_paths);
+    Some(describe(&plan, program))
 }
 
-/// Runs the provider's program with `--version`, and never with anything else.
-#[cfg(windows)]
-fn version(provider: Provider) -> Option<Version> {
-    crate::run::find(provider, &crate::run::neutral_folder())
-        .ok()?
-        .version
-}
-
-#[cfg(not(windows))]
-fn version(_: Provider) -> Option<Version> {
-    None
-}
-
-fn describe(plan: &Plan) -> String {
+fn describe(plan: &Plan, _program: Option<Program>) -> String {
     let mut out = String::new();
     // A path can hold codes that control a terminal, and also line breaks.
     let mut line = |text: String| {
@@ -89,6 +81,10 @@ fn describe(plan: &Plan) -> String {
         "KLeaner plan. Nothing was archived or deleted. Sizes are estimates: file lengths, not space on disk."
             .into(),
     );
+    #[cfg(target_os = "linux")]
+    if let Some(program) = _program {
+        line(format!("program: {}", program.path.display()));
+    }
     for note in &plan.notes {
         line(format!("note: {note}"));
     }
