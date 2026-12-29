@@ -25,7 +25,12 @@ fi
 case "$#:${1-}" in
     1:--uninstall)
         if "$managed"; then
-            rm -f -- "$program" "$icon" "$desktop"
+            # Match clean_staging in src/update/linux.rs, including the 12-byte suffix.
+            if [ -d "${program%/*}" ]; then
+                find "${program%/*}/" -maxdepth 1 -regextype posix-extended -type f \
+                    -regex '.*/kleaner\.update-new-[A-Za-z0-9]{12}' -delete
+            fi
+            rm -f -- "$program.update-old" "$program" "$icon" "$desktop"
             echo 'KLeaner removed.'
         else
             echo 'No installer-managed KLeaner found.'
@@ -47,15 +52,15 @@ esac
 
 check_target() {
     if [ -e "$1" ] || [ -L "$1" ]; then
-        "$managed" && [ -f "$1" ] && [ ! -L "$1" ] || fail "Refusing to replace $1"
+        "$managed" && [ -f "$1" ] && [ ! -L "$1" ] || fail "Refusing to replace $1. Move it to a backup location and run the installer again."
     fi
 }
 check_target "$program"
 check_target "$desktop"
 check_target "$icon"
 
-mkdir -p "$prefix"
-stage=$(mktemp -d "$prefix/.kleaner.XXXXXXXX")
+mkdir -p "${program%/*}"
+stage=$(mktemp -d "${program%/*}/.kleaner.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 trap 'exit 1' HUP INT TERM
 cd "$stage"
@@ -102,9 +107,9 @@ Terminal=false
 Categories=Utility;
 DESKTOP
 chmod 644 kleaner.desktop kleaner.png
-mkdir -p "${program%/*}" "${desktop%/*}" "${icon%/*}"
-mv -fT kleaner.png "$icon"
+mkdir -p "${desktop%/*}" "${icon%/*}"
 mv -fT kleaner.desktop "$desktop"
+mv -fT kleaner.png "$icon"
 mv -fT "$asset" "$program"
 echo "Installed $program"
 case :${PATH-}: in

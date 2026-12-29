@@ -4,28 +4,29 @@ cd "$(dirname "$0")/../.."
 export LC_ALL=C
 [ "$(uname -m)" = x86_64 ]
 [ "$(podman info --format '{{.Host.Security.Rootless}}')" = true ]
-git diff --exit-code HEAD -- Cargo.lock
-git ls-files --error-unmatch Cargo.lock >/dev/null
-version=$(awk -F '"' '/^version = / {print $2; exit}' Cargo.toml)
-printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$'
-asset=kleaner-$version-linux-x86_64
+commit=$(git rev-parse --verify HEAD)
+echo "Building KLeaner from $commit"
 mkdir -p dist
-[ ! -e "dist/$version" ] || { echo "dist/$version already exists" >&2; exit 1; }
 work=$(mktemp -d "$PWD/dist/.build.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
-# Only relabel disposable copies for SELinux. Keep the checkout and home private.
-mkdir -p "$work/source/docs" "$work/out"
-cp docs/GUIDE.md "$work/source/docs/"
-cp THIRD-PARTY-NOTICES.txt "$work/source/"
-cp -R Cargo.toml Cargo.lock build.rs src assets "$work/source/"
+# Archive once so the executable, lockfile, installer and icon share one commit.
+mkdir "$work/source" "$work/out"
+git archive --format=tar --output="$work/source.tar" "$commit"
+tar -xf "$work/source.tar" -C "$work/source"
+version=$(awk -F '"' '/^version = / {print $2; exit}' "$work/source/Cargo.toml")
+printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$'
+asset=kleaner-$version-linux-x86_64
+[ ! -e "dist/$version" ] || { echo "dist/$version already exists" >&2; exit 1; }
+# AlmaLinux 8 manifest index
+image=docker.io/library/almalinux@sha256:768bedc30fe0a536adb0a65d2eddb7caad364e514fbddd0ae9e026975f590342
 nice -n 19 podman run --rm -i -e CARGO_BUILD_JOBS=4 \
     -v "$work/source:/source:ro,Z" -v "$work/out:/out:Z" \
-    -w /source docker.io/library/almalinux:8 sh -es <<'BUILD'
+    -w /source "$image" sh -es <<'BUILD'
 test "$(getconf GNU_LIBC_VERSION)" = 'glibc 2.28'
 # aws-lc and bundled SQLite need a C toolchain.
 dnf -y install curl binutils gcc gcc-c++ make cmake perl-core pkgconf-pkg-config
 curl -fsSL --proto '=https' https://sh.rustup.rs -o /tmp/rustup.sh
-sh /tmp/rustup.sh -y --profile minimal --default-toolchain stable
+sh /tmp/rustup.sh -y --profile minimal --default-toolchain 1.101.0
 export CARGO_TARGET_DIR=/tmp/target
 nice -n 19 "$HOME/.cargo/bin/cargo" build --release --locked --bin kleaner
 install -m 755 /tmp/target/release/kleaner /out/kleaner
@@ -43,9 +44,9 @@ if grep -Ei 'NEEDED.*lib(ssl|crypto|gtk|gdk)' "$work/dynamic"; then
 fi
 
 mv "$work/out/kleaner" "$work/out/$asset"
-cp assets/icon.png "$work/out/kleaner.png"
+cp "$work/source/assets/icon.png" "$work/out/kleaner.png"
 # A tagged pre-release must fetch its own files even when latest points elsewhere.
-sed "s|/releases/latest/download$|/releases/download/v$version|" packaging/linux/install.sh > "$work/out/install.sh"
+sed "s|/releases/latest/download$|/releases/download/v$version|" "$work/source/packaging/linux/install.sh" > "$work/out/install.sh"
 chmod 755 "$work/out/install.sh"
 (cd "$work/out" && sha256sum "$asset" kleaner.png install.sh > SHA256SUMS.txt)
 mkdir "dist/$version"

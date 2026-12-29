@@ -43,7 +43,7 @@ curl -fsSL https://github.com/krsticlazar/KLeaner/releases/latest/download/insta
 
 The installer checks SHA-256 for the program and icon. Checksums from the same download site can detect damage but cannot establish who published the files. If `minisign` is installed, the installer also requires a valid signature on the checksum list. The command above runs the installer itself before those checks.
 
-It installs `~/.local/bin/kleaner`, `~/.local/share/applications/kleaner.desktop` and `~/.local/share/icons/hicolor/256x256/apps/kleaner.png`. The Linux updater replaces the executable at its current path, so the installed name stays `kleaner` across versions. No sudo or shell configuration changes are needed. To remove these three files and keep session data, download the same release's installer and run `sh install.sh --uninstall`.
+It installs `~/.local/bin/kleaner`, `~/.local/share/applications/kleaner.desktop` and `~/.local/share/icons/hicolor/256x256/apps/kleaner.png`. The Linux updater replaces the executable at its current path, so the installed name stays `kleaner` across versions. No sudo or shell configuration changes are needed. To remove these files and leftover updater files while keeping session data, download the same release's installer and run `sh install.sh --uninstall`.
 
 For a manual install, download `kleaner-VERSION-linux-x86_64`, `SHA256SUMS.txt` and `SHA256SUMS.txt.minisig` from the same release into an empty folder. In that folder, replace `VERSION` with the release number without the leading `v`. Run the commands in order and stop if any check fails.
 
@@ -53,7 +53,7 @@ minisign -Vm SHA256SUMS.txt -x SHA256SUMS.txt.minisig -P RWQ/bVJ5HI7oe6XkZR2U4UU
     install -Dm755 kleaner-VERSION-linux-x86_64 "$HOME/.local/bin/kleaner"
 ```
 
-This installs just the executable. Remove it by hand to uninstall.
+This installs just the executable. Remove it by hand to uninstall. To switch to the installer, move the manually installed `~/.local/bin/kleaner` to a backup location first. The installer refuses to overwrite an unmanaged copy.
 
 ## How it works
 

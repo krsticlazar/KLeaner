@@ -20,6 +20,12 @@ The debug executable is `target/debug/kleaner.exe` on Windows and `target/debug/
 
 All tests are expected to pass on both platforms.
 
+## Prepare the final release (step 4.6)
+
+Run `packaging/linux/build.sh` from the release commit. Check the printed commit ID against the intended tag. The script builds from a Git archive and writes the Linux files to `dist/VERSION/`. Use the generated `install.sh`, which points to that version's tag.
+
+The Linux checksum list is preliminary. Before publishing, combine the Windows executable and the Linux executable, `kleaner.png` and `install.sh` in **one** `SHA256SUMS.txt` using the exact release filenames. Verify all entries against the final files. The owner signs that combined list with the Ed25519 release key. Publish the list and its `SHA256SUMS.txt.minisig` signature alongside the files. Both updaters use this same signed list.
+
 ## Check Windows from Linux
 
 Preserve Windows behavior. After every shared change, check Windows types with the GNU target. Add the target once with `rustup target add x86_64-pc-windows-gnu`. Put the MinGW-w64 tools on PATH before running the check. Even without linking, the native build scripts invoke tools with the prefix `x86_64-w64-mingw32-` and the names `gcc`, `ar`, `ranlib` and `windres`.
