@@ -2,15 +2,25 @@
 //! download next to the exe, SHA-256 and minisign (Ed25519) verification, and an in-place
 //! replacement of the running exe.
 
+#[cfg(target_os = "linux")]
+pub mod linux;
+#[cfg(windows)]
 pub mod windows;
+
+#[cfg(windows)]
+const ASSET_SUFFIX: &str = "windows-x86_64.exe";
+#[cfg(target_os = "linux")]
+const ASSET_SUFFIX: &str = "linux-x86_64";
 
 use std::{
     fmt,
-    fs::{self, File},
+    fs::File,
     io::{Read, Write},
-    path::Path,
     time::Duration,
 };
+
+#[cfg(any(windows, test))]
+use std::{fs, path::Path};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -20,12 +30,13 @@ pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
 /// The path of the running exe, also after an update renamed it. Use this instead of
 /// `std::env::current_exe`.
+#[cfg(windows)]
 pub fn current_exe() -> std::io::Result<std::path::PathBuf> {
     std::env::current_exe().map(windows::renamed)
 }
 
-/// The owner's minisign public key, which signs `SHA256SUMS.txt`. Key ID 6C1501DF1964B2B8.
-const RELEASE_PUBLIC_KEY: &str = "RWS4smQZ3wEVbODDvM9RefY1xXAIS9cVRvS/lZVeeJ6klmHpJkDT9O7t";
+/// The owner's minisign public key, which signs `SHA256SUMS.txt`. Key ID 7BE88E1C79526D3F.
+const RELEASE_PUBLIC_KEY: &str = "RWQ/bVJ5HI7oe6XkZR2U4UUv1tknoyayc5GSJPnbisxI0O+IyLmfXMFT";
 
 const REPO: &str = "krsticlazar/KLeaner";
 const MAX_EXE_SIZE: u64 = 64 << 20;
@@ -34,11 +45,23 @@ pub struct Version {
     pub major: u64,
     pub minor: u64,
     pub patch: u64,
+    channel: Channel,
+}
+
+// Only the installed build can be a pre-release. Release tags must be stable.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Channel {
+    Prerelease(&'static str),
+    Stable,
 }
 
 impl fmt::Display for Version {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
+        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)?;
+        if let Channel::Prerelease(suffix) = self.channel {
+            write!(f, "-{suffix}")?;
+        }
+        Ok(())
     }
 }
 
@@ -58,12 +81,25 @@ impl Version {
             major: number()?,
             minor: number()?,
             patch: number()?,
+            channel: Channel::Stable,
         };
         parts.next().is_none().then_some(version)
     }
 
     pub fn current() -> Self {
-        Self::parse(CURRENT).expect("Cargo.toml version is MAJOR.MINOR.PATCH")
+        Self::installed(CURRENT)
+    }
+
+    fn installed(cargo_version: &'static str) -> Self {
+        let version = cargo_version.split('+').next().unwrap();
+        let (core, channel) = match version.split_once('-') {
+            Some((core, suffix)) => (core, Channel::Prerelease(suffix)),
+            None => (version, Channel::Stable),
+        };
+        Self {
+            channel,
+            ..Self::parse(core).expect("Cargo validates the version core")
+        }
     }
 }
 
@@ -73,7 +109,7 @@ pub struct Release {
     pub version: Version,
     /// GitHub release page, opened by "View release notes".
     pub page_url: String,
-    /// `kleaner-<ver>-windows-x86_64.exe`.
+    /// Release filename for this platform.
     pub asset_name: String,
     pub asset_url: String,
     pub asset_size: u64,
@@ -154,7 +190,7 @@ pub fn parse_release(json: &[u8], current: Version, base: &str) -> Result<Option
         return Ok(None);
     }
 
-    let asset_name = format!("kleaner-{version}-windows-x86_64.exe");
+    let asset_name = format!("kleaner-{version}-{ASSET_SUFFIX}");
     let sums_name = "SHA256SUMS.txt";
     let signature_name = "SHA256SUMS.txt.minisig";
     let assets = root["assets"].as_array().map_or(&[][..], Vec::as_slice);
@@ -250,14 +286,18 @@ fn open(
     http: &Http,
     headers: &[(&str, &str)],
 ) -> Result<ureq::http::Response<ureq::Body>, String> {
+    #[cfg(windows)]
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .tls_config(
-            TlsConfig::builder()
-                .provider(TlsProvider::NativeTls)
-                .root_certs(RootCerts::PlatformVerifier)
-                .build(),
-        )
+    let config = ureq::Agent::config_builder();
+    // Linux uses ureq's default rustls provider and bundled roots.
+    #[cfg(windows)]
+    let config = config.tls_config(
+        TlsConfig::builder()
+            .provider(TlsProvider::NativeTls)
+            .root_certs(RootCerts::PlatformVerifier)
+            .build(),
+    );
+    let agent: ureq::Agent = config
         .https_only(http.https_only)
         .http_status_as_error(false)
         .max_redirects(5)
@@ -294,6 +334,7 @@ fn get_capped(
 }
 
 /// For an archive, a deletion or a purge in this window: no update of this exe can run meanwhile.
+#[cfg(windows)]
 pub fn lock_job() -> Result<windows::Lock, String> {
     let exe = current_exe().map_err(|e| format!("KLeaner cannot find its own file: {e}"))?;
     windows::lock_job(&exe)
@@ -302,7 +343,6 @@ pub fn lock_job() -> Result<windows::Lock, String> {
 /// Blocking startup check. `None` when offline, up to date or rate limited, on any HTTP or metadata
 /// error, or on a platform without release files.
 pub fn check() -> Option<Release> {
-    // Only Windows x86-64 has release files.
     if !cfg!(target_arch = "x86_64") {
         return None;
     }
@@ -329,16 +369,26 @@ fn check_at(endpoints: &Endpoints) -> Option<Release> {
 /// runs and has confirmed its start, so this process must close its window now. Errors are readable
 /// sentences for the dialog.
 pub fn install(release: &Release, progress: &dyn Fn(Progress)) -> Result<(), String> {
-    let exe = current_exe().map_err(|e| format!("KLeaner cannot find its own file: {e}"))?;
-    let _lock = windows::lock_update(&exe)?;
-    let staging = windows::staging_path(&exe);
-    download(&endpoints(), release, &staging, progress)?;
-    windows::apply(&exe, &staging, progress).inspect_err(|_| {
-        let _ = fs::remove_file(&staging);
-    })
+    #[cfg(target_os = "linux")]
+    {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("KLeaner cannot find its own file: {e}"))?;
+        linux::install(&exe, &endpoints(), release, progress)
+    }
+    #[cfg(windows)]
+    {
+        let exe = current_exe().map_err(|e| format!("KLeaner cannot find its own file: {e}"))?;
+        let _lock = windows::lock_update(&exe)?;
+        let staging = windows::staging_path(&exe);
+        download(&endpoints(), release, &staging, progress)?;
+        windows::apply(&exe, &staging, progress).inspect_err(|_| {
+            let _ = fs::remove_file(&staging);
+        })
+    }
 }
 
 /// Downloads and verifies the release exe into `staging`; on any failure `staging` is removed.
+#[cfg(any(windows, test))]
 fn download(
     endpoints: &Endpoints,
     release: &Release,
@@ -346,14 +396,16 @@ fn download(
     progress: &dyn Fn(Progress),
 ) -> Result<(), String> {
     let _ = fs::remove_file(staging);
-    let file = File::create_new(staging).map_err(|e| match e.kind() {
+    let mut file = File::create_new(staging).map_err(|e| match e.kind() {
         std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => format!(
             "KLeaner cannot write to {}. Move KLeaner to a folder you can write to, or download the new version by hand.",
             staging.parent().unwrap_or(staging).display()
         ),
         _ => format!("KLeaner cannot create {}: {e}", staging.display()),
     })?;
-    fetch_verified(endpoints, release, file, progress).inspect_err(|_| {
+    let result = fetch_verified(endpoints, release, &mut file, progress);
+    drop(file);
+    result.inspect_err(|_| {
         let _ = fs::remove_file(staging);
     })
 }
@@ -361,7 +413,7 @@ fn download(
 fn fetch_verified(
     endpoints: &Endpoints,
     release: &Release,
-    mut file: File,
+    file: &mut File,
     progress: &dyn Fn(Progress),
 ) -> Result<(), String> {
     let http = Http {
@@ -435,7 +487,11 @@ mod tests {
     use serde_json::json;
 
     const BASE: &str = "https://github.com/krsticlazar/KLeaner";
-    const EXE: &str = "kleaner-0.2.0-windows-x86_64.exe";
+    const FIXTURE_EXE: &str = "kleaner-0.2.0-windows-x86_64.exe";
+    #[cfg(windows)]
+    const EXE: &str = FIXTURE_EXE;
+    #[cfg(target_os = "linux")]
+    const EXE: &str = "kleaner-0.2.0-linux-x86_64";
     const SUMS: &str = include_str!("../../tests/fixtures/update/SHA256SUMS.txt");
     const SIGNATURE: &str = include_str!("../../tests/fixtures/update/SHA256SUMS.txt.minisig");
     const TEST_KEY: &str = include_str!("../../tests/fixtures/update/test.pub");
@@ -451,7 +507,7 @@ mod tests {
     }
 
     fn release_json(base: &str, tag: &str) -> Value {
-        let exe = format!("kleaner-{}-windows-x86_64.exe", &tag[1..]);
+        let exe = format!("kleaner-{}-{ASSET_SUFFIX}", &tag[1..]);
         let url = |name: &str| format!("{base}/releases/download/{tag}/{name}");
         json!({
             "tag_name": tag,
@@ -496,7 +552,21 @@ mod tests {
         ] {
             assert_eq!(Version::parse(bad), None, "{bad:?}");
         }
-        assert_eq!(Version::current().to_string(), CURRENT);
+        assert_eq!(
+            Version::current().to_string(),
+            CURRENT.split('+').next().unwrap()
+        );
+    }
+
+    #[test]
+    fn stable_release_upgrades_its_release_candidate() {
+        let rc = Version::installed("1.0.0-rc.1");
+        assert_eq!(rc.to_string(), "1.0.0-rc.1");
+        assert!(v("0.99.99") < rc && rc < v("1.0.0"));
+        for (tag, offered) in [("v1.0.0", true), ("v1.0.0-rc.2", false)] {
+            let json = serde_json::to_vec(&release_json(BASE, tag)).unwrap();
+            assert_eq!(parse_release(&json, rc, BASE).unwrap().is_some(), offered);
+        }
     }
 
     #[test]
@@ -549,7 +619,7 @@ mod tests {
         }
         // Only an exact asset name counts.
         let mut release = ok.clone();
-        release["assets"][0]["name"] = json!("kleaner-0.2.0-windows-x86_64.exe.zip");
+        release["assets"][0]["name"] = json!(format!("{EXE}.zip"));
         assert!(parse(&release, "0.1.0").unwrap().is_none());
     }
 
@@ -643,7 +713,7 @@ mod tests {
         ] {
             assert_eq!(sums_entry(&text, EXE), None, "{text:?}");
         }
-        assert_eq!(sums_entry(SUMS, EXE).map(|h| h[0]), Some(0x68));
+        assert_eq!(sums_entry(SUMS, FIXTURE_EXE).map(|h| h[0]), Some(0x68));
     }
 
     #[test]
@@ -751,7 +821,7 @@ mod tests {
             let (origin, requests) = serve(latest);
             let release = check_at(&endpoints_at(&origin, "key")).unwrap();
             assert_eq!(release.version, v("99.0.0"));
-            assert_eq!(release.asset_name, "kleaner-99.0.0-windows-x86_64.exe");
+            assert_eq!(release.asset_name, format!("kleaner-99.0.0-{ASSET_SUFFIX}"));
             let requests = requests.lock().unwrap();
             assert_eq!(requests.len(), 1);
             let head = &requests[0];
@@ -816,6 +886,81 @@ mod tests {
             held.join().unwrap();
         }
 
+        #[cfg(target_os = "linux")]
+        mod linux_install {
+            use super::*;
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+            const PROGRAM: &[u8] = include_bytes!("../../tests/fixtures/update/linux/payload.sh");
+            const LIST: &[u8] = include_bytes!("../../tests/fixtures/update/linux/SHA256SUMS.txt");
+            const SIG: &[u8] =
+                include_bytes!("../../tests/fixtures/update/linux/SHA256SUMS.txt.minisig");
+            const KEY: &str = include_str!("../../tests/fixtures/update/linux/test.pub");
+
+            fn server() -> Endpoints {
+                let (origin, _) = serve(|origin, path| {
+                    let body: &[u8] = match path.rsplit('/').next().unwrap() {
+                        "latest" => {
+                            let mut release = release_json(&format!("{origin}/{REPO}"), "v99.0.0");
+                            release["assets"][0]["size"] = json!(PROGRAM.len());
+                            return response("200 OK", "", &serde_json::to_vec(&release).unwrap());
+                        }
+                        "SHA256SUMS.txt" => LIST,
+                        "SHA256SUMS.txt.minisig" => SIG,
+                        "kleaner-99.0.0-linux-x86_64" => PROGRAM,
+                        _ => return response("404 Not Found", "", b""),
+                    };
+                    response("200 OK", "", body)
+                });
+                endpoints_at(&origin, key_line(KEY))
+            }
+
+            #[test]
+            fn signed_restart_and_rollback() {
+                let endpoints = server();
+                let release = check_at(&endpoints).unwrap();
+                for fail in [false, true] {
+                    let dir = tempfile::tempdir().unwrap();
+                    let exe = dir.path().join("kleaner");
+                    fs::write(&exe, b"old").unwrap();
+                    let original = exe.metadata().unwrap().ino();
+                    if fail {
+                        fs::write(exe.with_extension("fail"), []).unwrap();
+                    }
+                    let result = linux::install(&exe, &endpoints, &release, &|_| {});
+                    if fail {
+                        assert!(result.unwrap_err().contains("restored"));
+                        assert_eq!(exe.metadata().unwrap().ino(), original);
+                        assert_eq!(fs::read(&exe).unwrap(), b"old");
+                    } else {
+                        result.unwrap();
+                        assert_eq!(fs::read(&exe).unwrap(), PROGRAM);
+                        assert_ne!(exe.metadata().unwrap().mode() & 0o100, 0);
+                    }
+                    assert!(!exe.with_extension("update-old").exists());
+                }
+            }
+
+            #[test]
+            fn unwritable_folder_leaves_program_alone() {
+                let endpoints = server();
+                let release = check_at(&endpoints).unwrap();
+                let dir = tempfile::tempdir().unwrap();
+                let exe = dir.path().join("kleaner");
+                fs::write(&exe, b"old").unwrap();
+                fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+                // Root can still write to a read-only directory.
+                if !rustix::process::geteuid().is_root() {
+                    let error =
+                        linux::install(&exe, &endpoints, &release, &|_| panic!()).unwrap_err();
+                    assert!(error.contains("cannot write"));
+                    assert_eq!(fs::read(&exe).unwrap(), b"old");
+                    assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+                }
+                fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+
         fn download_case(
             exe: Vec<u8>,
             key: &str,
@@ -831,7 +976,7 @@ mod tests {
             let release = Release {
                 version: v("0.2.0"),
                 page_url: String::new(),
-                asset_name: EXE.to_owned(),
+                asset_name: FIXTURE_EXE.to_owned(),
                 asset_url: format!("{origin}/exe"),
                 asset_size: size,
                 asset_digest: digest,
@@ -862,7 +1007,7 @@ mod tests {
         fn download_verifies_and_stages() {
             let key = key_line(TEST_KEY);
             let size = PAYLOAD.len() as u64;
-            let digest = sums_entry(SUMS, EXE);
+            let digest = sums_entry(SUMS, FIXTURE_EXE);
             let (result, steps, kept) = download_case(PAYLOAD.to_vec(), key, size, digest);
             assert_eq!(result, Ok(()));
             assert!(kept);

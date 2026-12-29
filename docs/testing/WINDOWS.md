@@ -125,7 +125,7 @@ In normal PowerShell, compare `codex --version` and `claude --version` with the 
 
 ### Update check
 
-- [ ] **After 1.0.0**, when a later stable release exists, use **Update & restart** from 1.0.0 and verify the new version. [Pre-releases are never offered](../../src/update/mod.rs). Do not create a tag or release for this check.
+- [ ] Install 1.0.0 by hand because 0.x copies use the old signing key. **Only after a later stable release is available**, use **Update & restart** from 1.0.0 and verify the new version. [Pre-releases are never offered](../../src/update/mod.rs). Do not create a tag or release for this check.
 
 ### Where KLeaner looks
 

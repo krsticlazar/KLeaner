@@ -17,7 +17,9 @@ mod proc;
 mod run;
 mod store;
 mod ui;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
+// The Linux UI will call check and install in step 3.7.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 mod update;
 
 use eframe::egui;
@@ -86,6 +88,10 @@ fn run(transparent: bool, updated: bool) -> eframe::Result {
                 update::windows::confirm_started();
             } else if let Ok(exe) = update::current_exe() {
                 update::windows::clean_up(&exe);
+            }
+            #[cfg(target_os = "linux")]
+            if updated {
+                update::linux::confirm_started();
             }
             Ok(Box::new(app))
         }),

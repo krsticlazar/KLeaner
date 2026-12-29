@@ -286,7 +286,7 @@ The tests ran on Windows 11 with the real programs, disposable sessions and a lo
 
 ## Updates
 
-MASKL copies cannot find KLeaner releases. Download KLeaner by hand from the [Releases page](https://github.com/krsticlazar/KLeaner/releases).
+KLeaner was called MASKL through version 0.3.0. Replace 0.x copies by hand when 1.0.0 is available. They cannot verify releases signed with the new Ed25519 key (minisign key ID `7BE88E1C79526D3F`). Download KLeaner from the [Releases page](https://github.com/krsticlazar/KLeaner/releases).
 
 KLeaner asks GitHub once at each start whether there is a newer release. There is no setting to turn this off. Without a connection, or if anything goes wrong, KLeaner says nothing and works as usual. It does not ask again until the next start.
 

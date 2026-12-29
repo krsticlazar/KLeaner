@@ -12,7 +12,9 @@ A free, open-source Windows desktop app that lists and permanently deletes local
 
 ## Download
 
-KLeaner was called MASKL through version 0.3.0. The current download still uses that name.
+KLeaner was called MASKL through version 0.3.0. Replace 0.x copies by hand when 1.0.0 is available. They cannot verify releases signed with the new Ed25519 key (minisign key ID `7BE88E1C79526D3F`).
+
+The public key for verifying `SHA256SUMS.txt.minisig` against `SHA256SUMS.txt` is `RWQ/bVJ5HI7oe6XkZR2U4UUv1tknoyayc5GSJPnbisxI0O+IyLmfXMFT`.
 
 **[Download the latest release for Windows](https://github.com/krsticlazar/KLeaner/releases/latest)** (64-bit, tested on Windows 11)
 
