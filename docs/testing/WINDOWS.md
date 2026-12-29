@@ -1,12 +1,12 @@
 # Windows test kit
 
-**Never delete, purge, archive or unarchive the owner's sessions.** Use only disposable sessions in disposable provider folders and disposable projects. Never copy real profiles, settings or transcripts. Skip a check if isolation is uncertain.
+**Agent scope ends after the isolated console checks. Never delete, purge, archive or unarchive any real session, including throwaways.** Use only disposable sessions in disposable provider folders and disposable projects. Never copy real profiles, settings or transcripts. Skip a check if isolation is uncertain.
 
 ## Paste into one Codex session
 
-> Check `git status --short --branch`. From a clean main, run `git pull --ff-only origin main` and `git rev-parse HEAD`. Stop on local changes, divergence or the wrong branch. Read the updated docs/testing/WINDOWS.md. Run its isolated ordinary tests, release build, file properties and console checks. Run the ignored provider suite only if its separate safety conditions hold. Never stop other processes or change my real data. Report the full commit hash, Windows and tool versions, command results, counts, warnings, failures and skips with reasons. Redact private paths and logs. Give me the test directory, owner launch block and manual checklist. No commits, tags, publishing or updates.
+> Check `git status --short --branch`. From a clean main, run `git pull --ff-only origin main` and `git rev-parse HEAD`. Stop on local changes, divergence or the wrong branch. Read the updated docs/testing/WINDOWS.md. Run its isolated ordinary tests, release build, file properties and console checks. Skip all ignored real-provider tests and all owner steps. Never stop other processes or change my real data. Report the full commit hash, Windows and tool versions, command results, counts, warnings, failures and skips with reasons. Redact private paths and logs. Give me the test directory, owner launch block and manual checklist. No commits, tags, publishing or updates.
 
-## Ordinary checks
+## Isolated checks for the agent
 
 Use the [Windows build prerequisites](../DEVELOPMENT.md#build-and-test), Git for Windows and Windows PowerShell. Start a fresh `powershell.exe -NoProfile` in the repository root. Run both ordinary blocks in this shell. If the agent starts a new shell for each command, run both blocks together as one PowerShell script. Use a short, new ASCII path on writable local NTFS outside provider folders, without junctions or links. Change `C:\kl-test` if needed. Stop on errors. Check `$LASTEXITCODE` after each native command and stop if nonzero.
 
@@ -66,24 +66,15 @@ Seed two synthetic transcripts like [tests/dump.rs](../../tests/dump.rs). Keep P
 
 Expect both IDs and only roots under `$base` in both inventories. Each plan should print “Nothing was archived or deleted”. Blocked plans are expected without provider programs. Neither CLI mode can execute an action. Keep the test directory for the owner and close the shell.
 
-## Real providers (optional, Windows only)
-
-Use a separate disposable Windows VM with no owner data, shared folders, logins, keys or unrelated provider processes. Skip on the agent's own desktop. Before going offline, prepare the clone at the same hash, run the ordinary build and run `cargo test --locked --test provider --no-run` to cache test dependencies. Allow loopback only. Use trusted native `codex.exe` and `claude.exe` on PATH, [tested versions](../GUIDE.md#tested-versions), Git for Windows with `Git\cmd` on PATH and `Git\bin\bash.exe` present, PowerShell, cmd and pseudo console support.
-
-In a fresh shell in the VM keep its actual disposable USERPROFILE and normal PATH. Leave provider overrides and KLEANER_TEST_* unset. Use a fresh short temp directory **outside the profile**. It and all ancestors must be free of `.claude`, `.codex`, `CLAUDE.md`, `CLAUDE.local.md` and `AGENTS.md`. GUI tests also check SystemRoot and its ancestors.
-
-```powershell
-$env:TEMP = $env:TMP = (New-Item -ItemType Directory -Path C:\kl-tmp -ErrorAction Stop).FullName
-cargo test --locked --test provider -- --ignored --test-threads=1
-```
-
-[The harness](../../tests/common/process.rs) clears child environments and supplies per-case homes, SQLite, AppData and temp folders. It uses a loopback model stand-in and proxy settings. Tests run real deletes, purges and archive operations. [Leak checks](../../tests/common/mod.rs) enumerate names under the parent profile's `.claude` and `.codex`. Environment overrides cannot isolate Windows credentials, processes or network access. The harness removes its fixtures after each case. Discard the VM after testing.
+Skip the ignored tests in `tests/provider.rs` on this desktop. They run real provider actions and [check for leaks](../../tests/common/mod.rs) by enumerating names in the parent profile's provider folders.
 
 ## Owner checklist
 
-**Never launch the test exe from Explorer or directly from a new shell. It can list real sessions and enable permanent Delete and Purge actions.**
+### View synthetic data
 
-For the first two checks, open `powershell.exe -NoProfile`, set `$base` below to the exact test directory reported by the agent and paste the entire block together.
+**For these isolated checks never launch the exe from Explorer or directly from a new shell. It can list real sessions and enable permanent Delete and Purge actions.**
+
+For the synthetic checks, open `powershell.exe -NoProfile`, set `$base` below to the exact test directory reported by the agent and paste the entire block together.
 
 ```powershell
 & {
@@ -105,11 +96,32 @@ For the first two checks, open `powershell.exe -NoProfile`, set `$base` below to
 
 - [ ] Check the KLeaner title and icon, Information guide and notices, browser links and Delete on server instructions. Avoid server actions. The GUI checks for updates online.
 - [ ] Refresh both tabs. Inspect project grouping, sizes, session details, selection and text, project, status, size and age filters. Use synthetic rows for viewing only.
-- [ ] For the remaining provider checks use the disposable VM with separate genuine test sessions created there against a local stand-in. Skip if unavailable. Build with `cargo build --release --locked` in the fresh VM shell. Use that shell for providers and `.\target\release\kleaner.exe` (default Cargo target directory). Check its `--dump` roots first. In **What will happen?** verify program path, version, files, commands and leftovers. Cancel and check nothing changed.
-- [ ] Keep a test session open and refresh. A locked Codex session should block deletion. A Codex server or desktop app can block all Codex sessions. Any running Claude program blocks all Claude sessions. Never bypass a block.
-- [ ] In a separate fixture link a session subfolder **below** the provider root to another disposable folder with a junction or symlink. [The root itself may be a link](../../src/store.rs), so keep it unlinked. Expect refusal or exclusion and an unchanged target.
-- [ ] Archive and unarchive a standalone Codex session. Delete one closed session per provider. Review Details, refresh and check unrelated sessions and project files remain. Test Claude-only Purge separately on a throwaway project with no shared memory or worktrees. Check the extra confirmation.
-- [ ] **Deferred until two published builds are available, before 1.0.0 (first candidate v1.0.0-rc.1)** — verify Update & restart between two published KLeaner builds and check the new version. Do not create a tag or release for this test.
+- [ ] Check link refusal only in a separate synthetic fixture. Put a junction or symlink below the provider root pointing to another disposable folder. Expect exclusion or refusal and an unchanged target. Keep the [root itself unlinked](../../src/store.rs).
+
+### Real CLI checks for the owner only
+
+**Do these by hand. Never delegate them to the agent.** Close the synthetic window and shell first.
+
+1. **Back up before testing.** Close KLeaner, both CLIs and all agents. With nothing using the data, copy the complete `%USERPROFILE%\.codex` and `%USERPROFILE%\.claude` folders and `%USERPROFILE%\.claude.json` (if present) into a new private, unsynced local folder such as `%LOCALAPPDATA%\KLeaner-backup-20261229`. Include any custom homes and separate database or log folders [listed below](#where-kleaner-looks). Record original paths and verify the copies. Stop if any location is uncertain or a copy fails. **The backup contains login credentials and conversations. Keep it private and delete it once testing and any recovery are complete.**
+2. In a normal terminal with your usual CLI settings, create three fresh, empty sibling folders outside any repository, for example `C:\KL-Codex-71`, `C:\KL-Claude-82` and `C:\KL-Purge-93`. Choose new suffixes if previously used. Keep them free of links, shared memory, worktrees and nested projects. Start the first two CLIs in separate terminals and save the third for step 3. In each folder start the indicated CLI and send just the matching prompt. Wait for the reply. Use a fresh session each time.
+
+   | Folder | CLI | Prompt |
+   | --- | --- | --- |
+   | `KL-Codex-71` | `codex --no-daemon --sandbox read-only` | Reply only KL-CODEX-71 |
+   | `KL-Claude-82` | `claude` | Reply only KL-CLAUDE-82 |
+   | `KL-Purge-93` | `claude` | Reply only KL-PURGE-93 |
+
+3. **Check blocking while the first two sessions are open.** From another normal PowerShell window run `& 'C:\kl-test\target\release\kleaner.exe'` using the agent's actual build path. This time real sessions will appear. Refresh and try **Delete** on each test row separately. Expect a block for the open Codex session and for Claude. Never confirm this check. Close both CLIs, create the third session and close it too. **Any running Claude program, including an agent, blocks all Claude deletions and purges.** A Codex background server can block all Codex sessions. Refresh and respect any remaining block.
+4. **Before every action**, use **Deselect all** before filtering, then match the full project path and session in Details. Select only the row or project specified below. Open **What will happen?** and check the program path, version, sessions, files, commands and leftovers. **Cancel if anything unexpected is selected or listed.** Cancel the first unblocked preview and verify the session remains. After each confirmed action check **Details**, refresh and verify unrelated sessions remain unchanged.
+   - [ ] On **Codex**, select only the standalone session in `KL-Codex-71` and **Archive**. Find that same session under **Archived**, select it alone and **Unarchive**. Clear the filter, select it alone again and **Delete**.
+   - [ ] On **Claude Code**, select only the session in `KL-Claude-82` and **Delete**. Project memory should stay.
+   - [ ] On **Claude Code**, select only the entire `KL-Purge-93` project with its one test session. Use **Purge** only if it has no shared memory or worktrees. Review the extra confirmation for memory, prompts including those from subfolders, and the project's settings entry. The project folder itself should remain.
+
+**If you need to restore**, close KLeaner, both CLIs and all agents. Move the current folders and file aside privately, including separate database folders and all SQLite sidecars. Copy the backup back to its original paths without merging. This rolls back newer changes. Verify your sessions before deleting the private copies. See [Backup and restore](../GUIDE.md#backup-and-restore) for limitations, including untested recovery after Purge.
+
+### Update check
+
+- [ ] **After 1.0.0**, when a later stable release exists, use **Update & restart** from 1.0.0 and verify the new version. [Pre-releases are never offered](../../src/update/mod.rs). Do not create a tag or release for this check.
 
 ### Where KLeaner looks
 
