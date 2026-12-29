@@ -125,6 +125,8 @@ pub struct Session {
     pub created: Option<String>,
     pub archived: bool,
     pub forked_from: Option<String>,
+    /// All rollout headers identify a Codex review or guardian.
+    pub codex_internal: bool,
     /// Empty if only Codex's database knows the session.
     pub files: Vec<OwnedFile>,
     /// Owned folders, each after its parent. They may go only once they are empty.
@@ -144,6 +146,7 @@ impl Session {
             created: None,
             archived: false,
             forked_from: None,
+            codex_internal: false,
             files: Vec::new(),
             folders: Vec::new(),
             kept: Vec::new(),

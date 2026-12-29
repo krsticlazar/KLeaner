@@ -60,7 +60,9 @@ Codex can also remove unused lock files of other sessions.
 
 ### Subagents and side chats
 
-Codex deletes subagents, also nested ones, with their session. A side chat is a session of its own, so KLeaner lists it in the plan and deletes it first. Another session in the same project folder is not touched. KLeaner does not archive a session that has subagents or side chats, because that was not tested.
+Codex deletes spawned subagents, including nested ones, with their session. In Codex 0.180.0, KLeaner lists internal review and guardian sessions as subagents and deletes each separately before its parent. If the parent is gone from both the session files and the database, the internal session appears as a session you can select and delete on its own. With any other Codex version, KLeaner blocks deletion of review and guardian sessions and any session that includes them.
+
+A side chat is a session of its own, so KLeaner lists it in the plan and deletes it first. Another session in the same project folder is not touched. KLeaner does not archive a session that has subagents or side chats, because that was not tested.
 
 ### Project memory
 

@@ -7,7 +7,7 @@ use super::*;
 use crate::{
     inventory::ProviderData,
     model::{OwnedFile, Project, Session},
-    plan::tests::{A, B, C, Fixture, write},
+    plan::tests::{A, B, C, D, Fixture, write},
     ui::view,
 };
 
@@ -85,6 +85,23 @@ fn fixture() -> Fixture {
 
 fn set(ids: &[&str]) -> std::collections::BTreeSet<String> {
     ids.iter().map(|id| id.to_string()).collect()
+}
+
+#[test]
+fn internal_subagents_are_counted_with_their_parent_or_selectable_if_orphaned() {
+    let fixture = Fixture::new();
+    fixture.codex(A, false, "", "");
+    fixture.codex(B, false, "guardian", A);
+    fixture.codex(C, false, "review", D);
+    let [codex, _] = fixture.collect().map(Loaded::new);
+    let mut tab = Tab::default();
+    tab.arrange(&codex);
+    tab.selected.extend(tab.matching.clone());
+    assert_eq!(tab.selected, set(&[A, C]));
+    assert_eq!(
+        tab.selected_size(&codex),
+        (1, codex.data.projects[0].size())
+    );
 }
 
 #[test]

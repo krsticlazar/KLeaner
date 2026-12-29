@@ -1781,3 +1781,108 @@ fn codex_delete_while_a_server_runs() {
     lab.assert_resumes(B);
     lab.finish();
 }
+
+/// Codex writes both the rollouts and the database rows. No fabricated relationships.
+fn internal_session(guardian: bool) -> Lab {
+    let first = AtomicBool::new(true);
+    let mut lab = Lab::new(
+        |_| String::new(),
+        move |_| {
+            // Trigger automatic review once. The mock's plain text response to the guardian
+            // is not an approval, but Codex still persists the guardian session.
+            if guardian && first.swap(false, Ordering::Relaxed) {
+                Some(mock::function_call(
+                    "call_probe",
+                    "",
+                    "exec_command",
+                    r#"{"cmd":"echo probe","sandbox_permissions":"require_escalated","justification":"Print a test marker?"}"#,
+                ))
+            } else {
+                None
+            }
+        },
+    );
+    let folder = lab.sandbox.root().join("project/one");
+    let (args, kind) = if guardian {
+        (
+            vec![
+                "-c",
+                "approval_policy=\"on-request\"",
+                "--approvals-reviewer",
+                "auto_review",
+                "Print a marker",
+            ],
+            serde_json::json!({"other":"guardian"}),
+        )
+    } else {
+        (
+            vec!["review", "Review this synthetic folder"],
+            serde_json::json!("review"),
+        )
+    };
+    assert_answered(&lab.exec(&folder, &args));
+    let files = snapshot(lab.sandbox.root()).unwrap();
+    let mut headers = Vec::new();
+    for path in files
+        .keys()
+        .filter(|p| p.starts_with("codex/sessions") && p.extension().is_some_and(|e| e == "jsonl"))
+    {
+        let text = lab.read(path);
+        let row: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        headers.push(row["payload"].clone());
+    }
+    assert_eq!(headers.len(), 2);
+    let parent = headers.iter().find(|h| h["source"] == "exec").unwrap();
+    let child = headers
+        .iter()
+        .find(|h| h["source"]["subagent"] == kind)
+        .unwrap();
+    assert_eq!(child["parent_thread_id"], parent["id"]);
+    for header in [parent, child] {
+        let id = header["id"].as_str().unwrap().to_owned();
+        lab.add(
+            &header["source"].to_string(),
+            id.clone(),
+            id,
+            folder.clone(),
+        );
+    }
+    assert!(
+        !lab.state().rows[B]
+            .keys()
+            .any(|table| table.ends_with(": thread_spawn_edges"))
+    );
+    lab
+}
+
+#[test]
+#[ignore]
+fn codex_executor_deletes_internal_subagents() {
+    for guardian in [false, true] {
+        let lab = internal_session(guardian);
+        lab.execute(&[A], &[A, B]);
+        assert!(lab.state().rows.iter().all(Rows::is_empty));
+        lab.finish();
+
+        // Codex alone removes shared guardian feedback but leaves the child. Its history
+        // can still mention the parent, so check all references after both deletes.
+        let lab = internal_session(guardian);
+        let (output, before, middle) = lab.step("delete", &[A, B]);
+        assert!(output.status.success());
+        for n in [A, B] {
+            let id = &lab.sessions[n].id;
+            assert_eq!(rollouts(&middle.files, id).is_empty(), n == A);
+            let listed = middle.rows[n]
+                .iter()
+                .any(|(table, rows)| rows.iter().any(|row| is_thread_row(table, row, id)));
+            assert_eq!(listed, n == B);
+        }
+        lab.executor(Mode::Execute, &[B]).assert_deleted(1);
+        let after = lab.state();
+        lab.report("delete", &[A, B], &before, &after);
+        lab.assert_gone(A, &before, &after);
+        lab.assert_gone(B, &before, &after);
+        assert!(after.rows.iter().all(Rows::is_empty));
+        lab.finish();
+    }
+}

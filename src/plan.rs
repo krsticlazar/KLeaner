@@ -303,6 +303,8 @@ pub struct Graph<'a> {
     threads: HashMap<&'a str, Vec<&'a codex::Thread>>,
     children: HashMap<&'a str, Vec<(&'a str, Role)>>,
     parents: HashMap<&'a str, Vec<(&'a str, Role)>>,
+    /// Review and guardian sessions without an incoming database edge.
+    internal: HashSet<&'a str>,
     forks: HashMap<&'a str, Vec<&'a str>>,
     /// Where the session files and Codex's database disagree, for both sessions of a relation.
     differences: HashMap<&'a str, Vec<String>>,
@@ -312,6 +314,7 @@ pub struct Graph<'a> {
 
 pub struct Member<'a> {
     pub session: &'a Session,
+    internal: bool,
     pub role: Role,
 }
 
@@ -323,6 +326,7 @@ impl<'a> Graph<'a> {
             threads: HashMap::new(),
             children: HashMap::new(),
             parents: HashMap::new(),
+            internal: HashSet::new(),
             forks: HashMap::new(),
             differences: HashMap::new(),
             uncertain: uncertain(data),
@@ -333,6 +337,9 @@ impl<'a> Graph<'a> {
         let side_chats: HashSet<&str> = data.side_chats.iter().map(String::as_str).collect();
         for session in data.projects.iter().flat_map(|project| &project.sessions) {
             let id = session.id.as_str();
+            if session.codex_internal {
+                graph.internal.insert(id);
+            }
             graph.sessions.entry(id).or_default().push(session);
             if let Some(source) = session.forked_from.as_deref() {
                 if side_chats.contains(id) {
@@ -348,7 +355,18 @@ impl<'a> Graph<'a> {
                 in_state.insert((parent, &thread.id, Role::SideChat));
             }
         }
+        for &(_, child, _) in &in_state {
+            graph.internal.remove(child);
+        }
         for &(parent, child, role) in in_files.union(&in_state) {
+            let internal = role == Role::Subagent && graph.internal.contains(child);
+            // A surviving internal session becomes selectable only if both sources lost its parent.
+            if internal
+                && !graph.sessions.contains_key(parent)
+                && !graph.threads.contains_key(parent)
+            {
+                continue;
+            }
             graph
                 .children
                 .entry(parent)
@@ -357,6 +375,7 @@ impl<'a> Graph<'a> {
             graph.parents.entry(child).or_default().push((parent, role));
             let edge = (parent, child, role);
             if data.provider == Provider::Codex
+                && !internal
                 && !(in_files.contains(&edge) && in_state.contains(&edge))
             {
                 let kind = match role {
@@ -469,7 +488,11 @@ impl<'a> Graph<'a> {
             if role != Role::Subagent && !is_session_id(member) {
                 add("its ID has an unknown form".into());
             }
-            members.push(Member { session, role });
+            members.push(Member {
+                session,
+                role,
+                internal: self.internal.contains(member),
+            });
         }
         for &(member, _) in &queue[1..] {
             for (parent, _) in self.parents.get(member).into_iter().flatten() {
@@ -669,6 +692,14 @@ pub fn plan(
             .ok_or_else(|| vec!["it is not in the list of sessions".into()])
             .and_then(|known| graph.check(known))
             .and_then(|members| {
+                if action == Action::Delete
+                    && version != Some(Version(0, 180, 0))
+                    && members.iter().any(|m| m.internal)
+                {
+                    return Err(vec![
+                        "deleting internal subagents was tested only with Codex 0.180.0".into(),
+                    ]);
+                }
                 session_operation(data, action, &members, check_paths).map_err(|e| vec![e])
             });
         match result {
@@ -872,6 +903,9 @@ fn session_operation(
                             .into(),
                     );
                 }
+                Action::Archive | Action::Unarchive if members[0].internal => {
+                    return Err("archiving was not tested for an internal subagent".into());
+                }
                 Action::Archive | Action::Unarchive if main.files.is_empty() => {
                     return Err("its session file is missing".into());
                 }
@@ -895,9 +929,12 @@ fn session_operation(
                 command.push(member.session.id.clone());
                 command
             };
-            // Codex deletes subagents with their session. A side chat comes after the session it is
-            // attached to in this list, so the reverse order is safe.
-            let own_command = members.iter().rev().filter(|m| m.role != Role::Subagent);
+            // Only spawned subagents go automatically. Reverse breadth-first order also puts
+            // internal children of spawned subagents before the command that removes their parent.
+            let own_command = members
+                .iter()
+                .rev()
+                .filter(|m| m.role != Role::Subagent || m.internal);
             method = Method::Run(own_command.map(command).collect());
             if action == Action::Delete {
                 memory = "Codex may keep memories that it made from this session.".into();
@@ -1720,6 +1757,17 @@ pub mod tests {
             let cwd = self.path("gone");
             let mut payload = serde_json::json!({"id": id, "cwd": cwd});
             match relation {
+                "review" | "guardian" | "compact" | "thread_spawn" => {
+                    payload["parent_thread_id"] = of.into();
+                    let kind = match relation {
+                        "guardian" => serde_json::json!({"other":"guardian"}),
+                        "thread_spawn" => {
+                            serde_json::json!({"thread_spawn":{"parent_thread_id":of}})
+                        }
+                        _ => relation.into(),
+                    };
+                    payload["source"] = serde_json::json!({"subagent":kind});
+                }
                 "subagent" => payload["parent_thread_id"] = of.into(),
                 "side chat" | "fork" => payload["forked_from_id"] = of.into(),
                 "forked subagent" => {
@@ -2111,6 +2159,101 @@ pub mod tests {
         let plan = tested(&data, Request::Delete(&ids(&[A, B])));
         assert_eq!(targets(&plan), [B]);
         assert_blocked(&plan, A, B);
+    }
+
+    #[test]
+    fn every_copy_must_identify_an_internal_subagent_to_allow_a_missing_edge() {
+        // Rollouts are read in filename order. Put the second copy on either side of noon.
+        for (hour, spawned) in [(11, true), (13, true), (13, false)] {
+            let fixture = Fixture::new();
+            fixture.codex(A, false, "", "");
+            fixture.codex(B, false, "review", A);
+            let first = fixture.rollout(B);
+            let second =
+                first.with_file_name(format!("rollout-2026-12-13T{hour}-00-00-{B}_{E}.jsonl"));
+            let mut row: serde_json::Value =
+                serde_json::from_slice(&fs::read(first).unwrap()).unwrap();
+            if spawned {
+                row["payload"]["source"]["subagent"] =
+                    serde_json::json!({"thread_spawn":{"parent_thread_id":A}});
+            }
+            write(&second, &format!("{row}\n"));
+            let [data, _] = fixture.collect();
+            let plan = tested(&data, Request::Delete(&ids(&[A])));
+            if spawned {
+                assert_blocked(&plan, A, "but not in Codex's database");
+                assert!(plan.operations.is_empty());
+            } else {
+                assert_eq!(targets(&plan), [B, A]);
+                assert_eq!(plan.operations[0].files.len(), 3);
+            }
+        }
+    }
+
+    #[test]
+    fn internal_subagents_have_commands_before_their_spawned_ancestors_disappear() {
+        let fixture = Fixture::new();
+        fixture.codex(A, false, "", "");
+        fixture.codex(B, false, "subagent", A);
+        fixture.codex(C, false, "review", B);
+        fixture.codex(D, false, "guardian", A);
+        let [data, _] = fixture.collect();
+        let plan = tested(&data, Request::Delete(&ids(&[A])));
+        assert_eq!(plan.blocked, []);
+        assert_eq!(targets(&plan), [C, D, A]);
+        let sessions = &plan.operations[0].sessions;
+        assert_eq!(sessions.len(), 4);
+        assert!(sessions[1..].iter().all(|s| s.role == Role::Subagent));
+        assert_blocked(&tested(&data, Request::Delete(&ids(&[C]))), C, "subagent");
+        assert_blocked(&tested(&data, Request::Archive(&ids(&[A]))), A, "subagents");
+    }
+
+    #[test]
+    fn only_known_internal_subagents_can_stand_alone_after_parent_loss() {
+        for kind in ["review", "guardian", "compact", "thread_spawn"] {
+            let fixture = Fixture::new();
+            fixture.codex(B, false, kind, A);
+            let [data, _] = fixture.collect();
+            let plan = tested(&data, Request::Delete(&ids(&[B])));
+            if matches!(kind, "review" | "guardian") {
+                assert_eq!(targets(&plan), [B]);
+                assert!(!Graph::new(&data).is_subagent(B));
+                assert_blocked(&tested(&data, Request::Archive(&ids(&[B]))), B, "subagent");
+            } else {
+                assert_blocked(&plan, B, "database");
+            }
+        }
+    }
+
+    #[test]
+    fn internal_subagents_still_require_closed_sessions_and_consistent_parents() {
+        let fixture = Fixture::new();
+        fixture.codex(A, false, "", "");
+        fixture.codex(B, false, "guardian", A);
+        let [mut data, _] = fixture.collect();
+        let selected = ids(&[A]);
+        let request = Request::Delete(&selected);
+        let newer = plan(&data, Some(Version(0, 181, 0)), &request, &check_paths);
+        assert_blocked(&newer, A, "0.180.0");
+        change(&mut data, B, |s| s.state = RunState::Alive);
+        assert_blocked(&tested(&data, request), A, "open");
+        let [mut data, _] = fixture.collect();
+        data.codex_state.links.push(SubagentLink {
+            parent_id: C.into(),
+            child_id: B.into(),
+        });
+        assert_blocked(&tested(&data, Request::Delete(&selected)), A, "database");
+
+        // Either the parent's row or its rollout alone still prevents independent deletion.
+        for file_only in [true, false] {
+            let [mut data, _] = fixture.collect();
+            if file_only {
+                data.codex_state.threads.retain(|t| t.id != A);
+            } else {
+                change(&mut data, A, |s| s.files.clear());
+            }
+            assert_blocked(&tested(&data, Request::Delete(&ids(&[B]))), B, "subagent");
+        }
     }
 
     #[test]

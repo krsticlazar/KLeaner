@@ -539,6 +539,15 @@ impl Executor<'_> {
             let (program, fresh) = match checked {
                 Ok(((data, fresh), program)) => {
                     if let Some((before, _)) = &before {
+                        // Removing an internal child's rollout also removes the only link to its
+                        // parent. Replanning alone would miss a surviving database row.
+                        let mut listed = data.projects.iter().flat_map(|p| &p.sessions);
+                        if let Some(left) = listed.find(|s| reported.contains(&s.id.as_str())) {
+                            let reason =
+                                format!("{} is still listed after its delete command", left.id);
+                            failure = Some((Status::Failed, reason));
+                            break;
+                        }
                         if !lost_in_codex(operation, before, &data.codex_state).is_empty() {
                             let reason = "it was stopped before its next command";
                             failure = Some((Status::Failed, reason.into()));
@@ -1953,6 +1962,55 @@ fn main() {
             &results[0],
             "state_5.sqlite cannot be read: file is not a database",
         );
+    }
+
+    #[test]
+    fn a_review_command_also_removes_its_spawned_subagent() {
+        let lab = Lab::codex(&[A]);
+        lab.version.set(Version(0, 180, 0));
+        lab.fixture.codex(B, false, "review", A);
+        lab.fixture.codex(C, false, "subagent", B);
+        lab.deletes(B, &[B, C], &[B, C]);
+        lab.deletes(A, &[A], &[A, B, C]);
+        let results = lab.delete(&[A]);
+        assert_eq!(statuses(&results), [Deleted], "{results:?}");
+        assert_eq!(lab.log(), [B, A]);
+    }
+
+    #[test]
+    fn internal_subagent_deletion_is_verified_with_the_whole_tree() {
+        let setup = || {
+            let lab = Lab::codex(&[A]);
+            lab.version.set(Version(0, 180, 0));
+            lab.fixture.codex(B, false, "subagent", A);
+            lab.fixture.codex(C, false, "review", B);
+            lab.deletes(C, &[C], &[C]);
+            lab
+        };
+        let lab = setup();
+        lab.deletes(A, &[A, B], &[A, B, C]);
+        assert_eq!(statuses(&lab.delete(&[A])), [Deleted]);
+        assert_eq!(lab.log(), [C, A]);
+
+        let lab = setup();
+        lab.script(A, &["fail".into()]);
+        let results = lab.delete(&[A]);
+        assert_eq!(statuses(&results), [Partial]);
+        assert!(lab.fixture.rollout(B).exists());
+        assert!(!lab.fixture.rollout(C).exists());
+
+        let lab = setup();
+        lab.script(C, &["fail".into()]);
+        assert_eq!(statuses(&lab.delete(&[A])), [Failed]);
+        assert_eq!(lab.log(), [C]);
+
+        // The command returned success but removed only the child's file.
+        let lab = setup();
+        lab.deletes(C, &[C], &[]);
+        let results = lab.delete(&[A]);
+        assert_eq!(statuses(&results), [Partial]);
+        assert!(results[0].leftovers.iter().any(|line| line.contains(C)));
+        assert_eq!(lab.log(), [C]);
     }
 
     #[test]
