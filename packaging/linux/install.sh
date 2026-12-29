@@ -18,27 +18,37 @@ desktop=$prefix/share/applications/kleaner.desktop
 icon=$prefix/share/icons/hicolor/256x256/apps/kleaner.png
 marker='# Installed by KLeaner install.sh'
 
+require_commands() {
+    for tool do
+        command -v "$tool" >/dev/null 2>&1 || fail "Missing required command: $tool"
+    done
+}
+case "$#:${1-}" in
+    1:--uninstall) require_commands grep rm ;;
+    0:) require_commands grep rm uname getconf awk mkdir mktemp curl sha256sum chmod sed cat mv ;;
+    *) fail 'Usage: install.sh [--uninstall]' ;;
+esac
+
 managed=false
 if [ -f "$desktop" ] && [ ! -L "$desktop" ] && grep -Fxq "$marker" "$desktop"; then
     managed=true
 fi
-case "$#:${1-}" in
-    1:--uninstall)
-        if "$managed"; then
-            # Match clean_staging in src/update/linux.rs, including the 12-byte suffix.
-            if [ -d "${program%/*}" ]; then
-                find "${program%/*}/" -maxdepth 1 -regextype posix-extended -type f \
-                    -regex '.*/kleaner\.update-new-[A-Za-z0-9]{12}' -delete
+if [ "${1-}" = --uninstall ]; then
+    if "$managed"; then
+        # Match clean_staging in src/update/linux.rs, including the 12-byte suffix.
+        for file in "$program.update-new-"????????????; do
+            case ${file#"$program.update-new-"} in *[!A-Za-z0-9]*) continue ;; esac
+            if [ -f "$file" ] && [ ! -L "$file" ]; then
+                rm -f -- "$file"
             fi
-            rm -f -- "$program.update-old" "$program" "$icon" "$desktop"
-            echo 'KLeaner removed.'
-        else
-            echo 'No installer-managed KLeaner found.'
-        fi
-        exit 0 ;;
-    0:) ;;
-    *) fail 'Usage: install.sh [--uninstall]' ;;
-esac
+        done
+        rm -f -- "$program.update-old" "$program" "$icon" "$desktop"
+        echo 'KLeaner removed.'
+    else
+        echo 'No installer-managed KLeaner found.'
+    fi
+    exit 0
+fi
 
 [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ] &&
     [ "$(getconf LONG_BIT)" = 64 ] &&

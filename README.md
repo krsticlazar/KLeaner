@@ -35,7 +35,7 @@ There is no Linux release yet. [Build from source](docs/DEVELOPMENT.md#build-and
 
 ### Installing a future Linux release
 
-The one-command install will work **only after a normal release includes Linux files**. It requires x86-64 Linux with glibc 2.28 or newer and curl. For a pre-release, use the tagged installer URL in its release notes.
+The one-command install will work **only after a normal release includes Linux files**. It requires x86-64 Linux with glibc 2.28 or newer, GNU coreutils, `getconf`, `curl`, `awk`, `grep` and `sed`. For a pre-release, use the tagged installer URL in its release notes.
 
 ```sh
 curl -fsSL https://github.com/krsticlazar/KLeaner/releases/latest/download/install.sh | sh

@@ -7,7 +7,7 @@ repo=$PWD
 root=$(mktemp -d "${TMPDIR:-/tmp}/kleaner-install.XXXXXXXX")
 trap 'rm -rf -- "$root"' EXIT
 trap 'exit 1' HUP INT TERM
-export HOME="$root/test home" TMPDIR="$root"
+export HOME="$root/test home [x]*?" TMPDIR="$root"
 mkdir "$HOME" "$root/release"
 cd "$root"
 # New minisign versions default to SLH-DSA. Older versions only support Ed25519.
@@ -47,6 +47,22 @@ reject_signature() {
     (cd release && sha256sum -c SHA256SUMS.txt)
     reject "$1"
 }
+
+# Omit each required command in turn, before even .local exists.
+shell_path=$(command -v "$shell")
+mkdir tools
+for tool in grep rm uname getconf awk mkdir mktemp curl sha256sum chmod sed cat mv; do
+    ln -s "$(command -v "$tool")" "tools/$tool"
+done
+for tool in tools/*; do
+    mv "$tool" omitted
+    if PATH="$root/tools" "$shell_path" install.sh >log 2>&1; then exit 1; fi
+    grep -Fx "KLeaner: Missing required command: ${tool##*/}" log
+    if grep -q glibc log; then exit 1; fi
+    test ! -e "$HOME/.local"
+    mv omitted "$tool"
+done
+echo "PASS missing install commands"
 
 release first
 "$shell" < install.sh
@@ -89,7 +105,15 @@ test -x "$program"
 touch "$program.update-old" "$program.update-new-abc123ABC456"
 touch "$program.update-old.bak" "$program.update-new-notes" "$program.update-new-abc123ABC45_"
 ln -s "$program.update-old.bak" "$program.update-new-abc123ABC457"
-"$shell" install.sh --uninstall
+touch "$program.update-new-abc123ABC45" "$program.update-new-abc123ABC4567"
+touch "$program.update-new-abc123ABC45-"
+mkdir "$program.update-new-abc123ABC458" uninstall-tools
+mv tools/grep tools/rm uninstall-tools/
+PATH="$root/uninstall-tools" "$shell_path" install.sh --uninstall
+test -d "$program.update-new-abc123ABC458"
+test -f "$program.update-new-abc123ABC45"
+test -f "$program.update-new-abc123ABC4567"
+test -f "$program.update-new-abc123ABC45-"
 test ! -e "$program" && test ! -e "$desktop" && test ! -e "$icon" || exit 1
 test ! -e "$program.update-old"
 test ! -e "$program.update-new-abc123ABC456"
