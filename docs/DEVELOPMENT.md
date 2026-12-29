@@ -22,21 +22,71 @@ All tests are expected to pass on both platforms.
 
 Run the Linux installer tests with `sh tests/install-linux.sh`. On Debian and Ubuntu, also run `dash tests/install-linux.sh dash`.
 
-## Prepare a release (step 4.6)
+## Prepare a release
 
-Run `packaging/linux/build.sh` from the release commit. Check the printed commit ID against the intended tag. The script builds from a Git archive and writes the Linux files to `dist/VERSION/`. Use the generated `install.sh`, which points to that version's tag.
+Replace `COMMIT` below with the full hash to tag. Use clean checkouts of that same commit on both systems. Stop on any mismatch or failed check.
 
-For a Linux-only GitHub pre-release, use the generated `SHA256SUMS.txt` covering the Linux executable, `kleaner.png` and `install.sh`. Mark it as a pre-release so the latest stable download still points to a release with a Windows executable.
+### Build once on Windows
 
-For a release on both platforms, regenerate **one** `SHA256SUMS.txt` on Linux with plain `sha256sum` over those three files and the Windows executable. Use the exact release filenames. Both updaters use this same signed list.
+Follow the [Windows kit](testing/WINDOWS.md) with native x64 MSVC. Check `git rev-parse HEAD` against `COMMIT`. From the repository root, the kit runs `cargo build --release --locked` with `CARGO_TARGET_DIR` set to `$base\target`. The result is `$base\target\release\kleaner.exe` (normally `target\release\kleaner.exe`). Keep the SHA-256 recorded at build time.
 
-In either case, keep the default two spaces between each hash and filename and use LF line endings. The installer is stricter than the updaters and rejects `HASH *name` entries and Windows (CRLF) line endings.
+After the owner checks pass, close KLeaner. Replace `BUILD_SHA256` with the hash from the kit. In fresh PowerShell use the kit's actual test path and the drive letter of the shared **Data** disk (example `D:`). Adjust the example hand-over folder on both systems to match the agreed location on Data. Copy the tested bytes under the exact [updater filename](../src/update/mod.rs). Do not rebuild.
 
-Verify all entries against the final files. The owner signs the final list with the Ed25519 release key.
+```powershell
+$ErrorActionPreference = 'Stop'
+$exe = 'C:\kl-test\target\release\kleaner.exe'
+$folder = 'D:\KLeaner-COMMIT'
+$name = 'kleaner-1.0.0-windows-x86_64.exe'
+$hash = (Get-FileHash $exe -Algorithm SHA256).Hash
+if ($hash -ne 'BUILD_SHA256') { throw 'Replace BUILD_SHA256 with the recorded hash and check the build' }
+New-Item -ItemType Directory -Path $folder | Out-Null
+Copy-Item -LiteralPath $exe -Destination "$folder\$name"
+if ((Get-FileHash "$folder\$name" -Algorithm SHA256).Hash -ne $hash) { throw 'Copy mismatch' }
+$hash.ToLowerInvariant()
+```
+
+Keep the hash separately for Linux. Safely unmount Data or fully shut down Windows before accessing it on Linux.
+
+### Assemble on Linux
+
+From the repository root on x86-64 Linux with rootless Podman, substitute the actual Data mount path and replace `BUILD_SHA256` with the lowercase Windows hash. The script builds from a Git archive of HEAD. Check its printed commit and the three initial OKs before proceeding. Use the generated installer pointing to the version tag.
+
+```sh
+(
+    set -eu
+    test "$(git rev-parse HEAD)" = COMMIT
+    test -z "$(git status --porcelain)"
+    packaging/linux/build.sh
+    cd dist/1.0.0
+    sha256sum --check --strict SHA256SUMS.txt
+    win=kleaner-1.0.0-windows-x86_64.exe
+    cp "/mnt/Data/KLeaner-COMMIT/$win" .
+    printf '%s  %s\n' BUILD_SHA256 "$win" | sha256sum --check --strict -
+    sha256sum kleaner-1.0.0-linux-x86_64 kleaner.png install.sh "$win" > SHA256SUMS.txt
+    sha256sum --check --strict SHA256SUMS.txt
+)
+```
+
+Require four OKs. Both updaters use this one list. Keep one entry per exact basename, 64 hex digits, two spaces and LF. The updaters also accept a space and `*` and reject conflicting hashes for the same name. The [installer](../packaging/linux/install.sh) needs exactly one Linux executable and one icon entry and cannot use the star form or CRLF for those entries.
+
+### Sign and verify
+
+In `dist/1.0.0` only the owner signs the checked list. Keep the private key on Linux. Stop on any failure and leave the signed bytes unchanged.
+
+```sh
+minisign -Sm SHA256SUMS.txt -s ~/.minisign/kleaner-ed.key -x SHA256SUMS.txt.minisig
+```
+
+Then verify the signature and all four files in the same directory.
+
+```sh
+minisign -Vm SHA256SUMS.txt -x SHA256SUMS.txt.minisig -P RWQ/bVJ5HI7oe6XkZR2U4UUv1tknoyayc5GSJPnbisxI0O+IyLmfXMFT &&
+    sha256sum --check --strict SHA256SUMS.txt
+```
 
 Before publishing, make a temporary copy of the generated `install.sh`. Change only `base` to the local release directory's `file://` URL and curl's `--proto` argument from `'=https'` to `'=file'`. Keep the release public key unchanged. Run the copy with a disposable `HOME` and `minisign` installed. Confirm that signature verification, checksum checks and installation all succeed.
 
-Publish the original installer and other release files alongside `SHA256SUMS.txt` and `SHA256SUMS.txt.minisig`. After publishing, set a fresh disposable `HOME` in the shell and run the installation command from the release notes unchanged once.
+For the approved stable release, use tag `v1.0.0` on the tested commit. Update the published notes with the actual Windows results. Publish the four listed files alongside `SHA256SUMS.txt` and `SHA256SUMS.txt.minisig`. After publishing, set a fresh disposable `HOME` in the shell and run the installation command from the release notes unchanged once.
 
 ## Check Windows from Linux
 

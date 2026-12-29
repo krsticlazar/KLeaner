@@ -12,13 +12,13 @@ A free, open-source desktop app for Windows and Linux that lists and permanently
 
 ## Download for Windows
 
-The latest Windows release, MASKL 0.3.0, uses the old signing key. Replace 0.x copies by hand when KLeaner 1.0.0 is available. They cannot verify releases signed with the new Ed25519 key (minisign key ID `7BE88E1C79526D3F`).
+MASKL 0.3.0 uses the old signing key. Replace 0.x copies by hand when KLeaner 1.0.0 is available. They cannot verify releases signed with the new Ed25519 key (minisign key ID `7BE88E1C79526D3F`).
 
 For Windows releases starting with 1.0.0, verify `SHA256SUMS.txt.minisig` against `SHA256SUMS.txt` with the public key `RWQ/bVJ5HI7oe6XkZR2U4UUv1tknoyayc5GSJPnbisxI0O+IyLmfXMFT`.
 
-**[Download the latest release for Windows](https://github.com/krsticlazar/KLeaner/releases/latest)** (64-bit, tested on Windows 11)
+**[Download the latest release for Windows](https://github.com/krsticlazar/KLeaner/releases/latest)** (64-bit)
 
-1. Download the `.exe` file only from this page.
+1. Use the release page to download the `.exe` and verify it as described in the release notes.
 2. Put it in a folder of its own, not in Downloads. Windows can load some system libraries from the folder of a program, so a harmful DLL file next to KLeaner would run with it.
 3. Start it. There is no installer.
 
@@ -26,12 +26,14 @@ Windows SmartScreen can show a warning, because KLeaner has no code signing cert
 
 ## Linux
 
-For Linux pre-releases, use the tagged installer in the release notes on the [Releases page](https://github.com/krsticlazar/KLeaner/releases). You can also [build from source](docs/DEVELOPMENT.md#build-and-test) on x86-64 Linux. On Fedora 45 (x86-64) with GNOME on Wayland and XWayland, reviewers saw only captured frames of the Codex session list. They did not check the title bar, clipboard or other screens. A local build may need the same glibc version as the build machine.
+For Linux releases and pre-releases, use the tagged installer in the release notes on the [Releases page](https://github.com/krsticlazar/KLeaner/releases). You can also [build from source](docs/DEVELOPMENT.md#build-and-test) on x86-64 Linux. A local build may need the same glibc version as the build machine.
+
+On 2026-12-29 the owner tested 1.0.0-rc.1 on Fedora 45 under Wayland and XWayland, including deleting throwaway sessions through the window. The checks passed except for the Claude Code purge issue with an empty memory folder. The owner has not repeated that check since the fix. Native X11 was not tested.
 
 - Codex stores sessions in `~/.codex/sessions` and `~/.codex/archived_sessions`. Claude Code uses `~/.claude/projects`, `~/.claude.json` and `/tmp/claude-UID`, where UID is your numeric user ID. Use the same environment overrides as your provider.
 - Use native executables on an absolute PATH. KLeaner also checks `~/.local/bin`, `~/bin`, `/usr/local/bin` and `/usr/bin`. It recognizes the standard x64 npm launcher for Codex.
 - Session changes require access to process information in `/proc`. A restricted mount with `hidepid` can block all changes. Close providers that might be using the same files outside the visible process list.
-- Linux provider tests used Codex 0.180.0 and Claude Code 2.1.358 in rootless Podman. On Windows 11, tested versions range from Codex 0.179.0 to 0.180.0 and Claude Code 2.1.355 to 2.1.358. See the [test history and limits](docs/GUIDE.md#tested-versions).
+- Linux provider tests used Codex 0.180.0 and Claude Code 2.1.358 in rootless Podman. Earlier Windows 11 tests with MASKL covered versions from Codex 0.179.0 to 0.180.0 and Claude Code 2.1.355 to 2.1.358. See the [test history and limits](docs/GUIDE.md#tested-versions).
 
 ### Installing on Linux
 

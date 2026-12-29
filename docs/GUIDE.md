@@ -260,9 +260,11 @@ Windows 11
 | Codex | 0.179.0 | 0.180.0 |
 | Claude Code | 2.1.355 | 2.1.358 |
 
-The tests ran on Windows 11 with the real programs, disposable sessions and a local stand-in for the model. The last full run was on 2026-12-24, with Codex 0.180.0 and Claude Code 2.1.358. Codex 0.179.0 passed the full run of 2026-12-23. Claude Code 2.1.355 passed the earlier tests of deletion and purge, not the last full run.
+These earlier tests ran before the rename and platform split on Windows 11 with the real programs, disposable sessions and a local stand-in for the model. The last full run was on 2026-12-24, with Codex 0.180.0 and Claude Code 2.1.358. Codex 0.179.0 passed the full run of 2026-12-23. Claude Code 2.1.355 passed the earlier tests of deletion and purge, not the last full run.
 
-On Fedora 45 (x86-64) with GNOME on Wayland and XWayland, reviewers saw only captured frames of the Codex session list. They did not check the title bar, clipboard or other screens. Linux provider tests on 2026-12-29 used disposable sessions in rootless Podman with a local model stand-in.
+On 2026-12-29 the owner tested 1.0.0-rc.1 on Fedora 45 under Wayland and XWayland, including deleting throwaway sessions through the window. The checks passed except for the Claude Code purge issue with an empty memory folder. The owner has not repeated that check since the fix. Native X11 was not tested. An update from a throwaway 1.0.0-rc.1 build to a throwaway 1.0.0 build passed using a local server in a container with a virtual display.
+
+Linux provider tests on 2026-12-29 used disposable sessions in rootless Podman with a local model stand-in.
 
 | Program | Oldest tested | Newest tested |
 | --- | --- | --- |
@@ -305,12 +307,12 @@ On Fedora 45 (x86-64) with GNOME on Wayland and XWayland, reviewers saw only cap
 
 ## Updates
 
-KLeaner was called MASKL through version 0.3.0. Replace 0.x copies by hand when 1.0.0 is available. They cannot verify releases signed with the new Ed25519 key (minisign key ID `7BE88E1C79526D3F`). See the [Releases page](https://github.com/krsticlazar/KLeaner/releases) for Windows downloads and Linux pre-release instructions.
+KLeaner was called MASKL through version 0.3.0. Replace 0.x copies by hand when 1.0.0 is available. They cannot verify releases signed with the new Ed25519 key (minisign key ID `7BE88E1C79526D3F`). See the [Releases page](https://github.com/krsticlazar/KLeaner/releases) for Windows downloads and Linux installation instructions.
 
 KLeaner asks GitHub once at each start whether there is a newer stable release. It skips pre-releases. There is no setting to turn this off. Without a connection, or if anything goes wrong, KLeaner says nothing and works as usual. It does not ask again until the next start.
 
 - On Linux, update checks and downloads use bundled TLS root certificates. Certificates added to the system, such as a company proxy's certificate, are ignored. This can prevent updates through that proxy.
-- The check is one request to `api.github.com`. It sends the name and version of KLeaner, such as `kleaner/1.0.0-rc.1`. As with every connection, GitHub sees your IP address. Nothing about you, your sessions or your projects is sent.
+- The check is one request to `api.github.com`. It sends the name and version of KLeaner, such as `kleaner/1.0.0`. As with every connection, GitHub sees your IP address. Nothing about you, your sessions or your projects is sent.
 - If there is a newer release, "Update available" appears at the top. Nothing is downloaded until you press "Update & restart".
 - An update downloads three files from the release on `github.com`, which sends the download on to GitHub's file servers: the program, a list of checksums and its signature.
 - KLeaner installs the program only if the signature is from the key of KLeaner's maker and the checksum is right. The public key is part of KLeaner.
