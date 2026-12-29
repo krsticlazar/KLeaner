@@ -33,6 +33,7 @@ For Rust type checking alone, temporary stand-ins that create the requested outp
 For Linux dependency changes compare the output of `cargo tree -e features --target x86_64-pc-windows-msvc` before and after in the same checkout.
 
 ## Test safely
+For native checks use the [Windows test kit](testing/WINDOWS.md).
 
 Use disposable homes and temporary directories for all tests. Never use real Claude or Codex data, including Claude's per-user temporary directory. For a Linux window check, build first, then run this in Bash from the repository root. Close each window before the next launch. The second launch needs XWayland on a Wayland desktop.
 
