@@ -1,4 +1,5 @@
 use super::{Outcome, Output, Program, Provider, STOP_GRACE, capture, finish, version};
+use rustix::event::{PollFd, PollFlags, poll};
 use rustix::process::{
     self, Pid, PidfdFlags, Signal, WaitId, WaitIdOptions, WaitOptions, pidfd_open,
     pidfd_send_signal, waitid,
@@ -61,16 +62,25 @@ fn resolve(
         Provider::Claude => "claude",
         Provider::Codex => "codex",
     };
+    // Ignore unusable search directories only until we encounter an install.
+    let skip = |e: &io::Error| {
+        matches!(
+            e.kind(),
+            io::ErrorKind::NotFound
+                | io::ErrorKind::NotADirectory
+                | io::ErrorKind::PermissionDenied
+        )
+    };
     for dir in dirs.filter(|dir| dir.is_absolute()) {
         let dir = match fs::canonicalize(dir) {
             Ok(dir) if excluded.contains(&dir) => continue,
             Ok(dir) => dir,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) if skip(&e) => continue,
             Err(e) => return Err(e),
         };
         let program = dir.join(name);
         match program.symlink_metadata() {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) if skip(&e) => continue,
             Err(e) => return Err(e),
             Ok(_) => {}
         }
@@ -148,9 +158,19 @@ struct Request {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Report {
     code: Option<i32>,
+    stopped: bool,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     truncated: bool,
+}
+
+impl Report {
+    fn outcome(&self) -> Outcome {
+        match (self.code, self.stopped) {
+            (Some(code), true) => Outcome::Exited(code),
+            _ => Outcome::TimedOut,
+        }
+    }
 }
 
 type Reply = Result<Report, String>;
@@ -172,6 +192,8 @@ pub fn run(
         let (socket, peer) = UnixStream::pair()?;
         let mut command = Command::new("/proc/self/exe");
         command
+            // A terminal interrupt must leave the supervisor alive to clean up.
+            .process_group(0)
             .arg0(SUPERVISOR)
             .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
             .env("DISABLE_AUTOUPDATER", "1")
@@ -216,7 +238,7 @@ pub fn run(
     }
     match reply {
         Ok(Ok(report)) => Output {
-            outcome: report.code.map_or(Outcome::TimedOut, Outcome::Exited),
+            outcome: report.outcome(),
             stdout: report.stdout,
             stderr: report.stderr,
             truncated: report.truncated,
@@ -252,7 +274,7 @@ fn serve() -> io::Result<()> {
     let mut bytes = Vec::new();
     socket.read_to_end(&mut bytes)?;
     let request = serde_json::from_slice(&bytes)?;
-    let reply = supervise(request).map_err(|error| error.to_string());
+    let reply = supervise(request, &socket).map_err(|error| error.to_string());
     socket.write_all(&serde_json::to_vec(&reply)?)
 }
 
@@ -260,7 +282,18 @@ fn serve() -> io::Result<()> {
 const ALL_CHILDREN: u32 = 0x4000_0000;
 const POLL: Duration = Duration::from_millis(10);
 
-fn supervise(request: Request) -> io::Result<Report> {
+// Shutdown::Write after the request gives EOF and POLLRDHUP. Only a full
+// disconnect (POLLHUP) or an error should abort the run.
+fn connected(socket: &UnixStream, duration: Duration) -> bool {
+    let mut fds = [PollFd::new(socket, PollFlags::HUP)];
+    let timeout = duration.try_into().unwrap();
+    matches!(
+        poll(&mut fds, Some(&timeout)),
+        Ok(0) | Err(rustix::io::Errno::INTR)
+    )
+}
+
+fn supervise(request: Request, socket: &UnixStream) -> io::Result<Report> {
     let program = PathBuf::from(OsString::from_vec(request.program));
     if !program.is_absolute() {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -279,6 +312,9 @@ fn supervise(request: Request) -> io::Result<Report> {
         return Err(io::Error::other("cannot verify child process handles"));
     }
     fs::read_to_string("/proc/thread-self/children")?;
+    if !connected(socket, Duration::ZERO) {
+        return Err(io::ErrorKind::BrokenPipe.into());
+    }
     let mut child = start(program, executable, request.args)?;
     let stdout = capture(child.stdout.take(), request.limit);
     let stderr = capture(child.stderr.take(), request.limit);
@@ -286,7 +322,7 @@ fn supervise(request: Request) -> io::Result<Report> {
     let code = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status.code(),
-            Ok(None) if start.elapsed() < request.timeout => thread::sleep(POLL),
+            Ok(None) if start.elapsed() < request.timeout && connected(socket, POLL) => continue,
             _ => break None,
         }
     };
@@ -295,7 +331,8 @@ fn supervise(request: Request) -> io::Result<Report> {
     let (stdout, cut_out) = finish(stdout, deadline);
     let (stderr, cut_err) = finish(stderr, deadline);
     Ok(Report {
-        code: code.filter(|_| stopped),
+        code,
+        stopped,
         stdout,
         stderr,
         truncated: cut_out || cut_err,
@@ -313,6 +350,7 @@ fn start(program: PathBuf, file: fs::File, args: Vec<Vec<u8>>) -> io::Result<std
         .chain(args)
         .map(CString::new)
         .collect::<Result<Vec<_>, _>>()?;
+    let supervisor = process::getpid();
     let mut argv = vec![0usize; strings.len() + 1];
     let mut command = Command::new(program);
     command
@@ -323,6 +361,12 @@ fn start(program: PathBuf, file: fs::File, args: Vec<Vec<u8>>) -> io::Result<std
     // spawn. The closure owns the strings and preallocated, null-terminated argv.
     unsafe {
         command.pre_exec(move || {
+            // PR_SET_PDEATHSIG covers only the direct child. Recheck the parent
+            // in case the supervisor died between fork and prctl.
+            process::set_parent_process_death_signal(Some(Signal::KILL))?;
+            if process::getppid() != Some(supervisor) {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
             process::setsid()?;
             for (slot, arg) in argv.iter_mut().zip(&strings) {
                 *slot = arg.as_ptr() as usize;
@@ -414,6 +458,13 @@ mod tests {
             find(Provider::Claude, &[&work, &npm, &bin]).unwrap(),
             bin.join("claude")
         );
+        let denied = temp.path().join("denied");
+        fs::create_dir(&denied).unwrap();
+        fs::set_permissions(&denied, fs::Permissions::from_mode(0o000)).unwrap();
+        let result = find(Provider::Claude, &[&bin.join("codex"), &denied, &bin]);
+        fs::set_permissions(&denied, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(result.unwrap(), bin.join("claude"));
+
         let local = temp.path().join(".local/bin");
         fs::create_dir_all(&local).unwrap();
         fs::copy("/bin/true", local.join("claude")).unwrap();
@@ -465,6 +516,127 @@ mod tests {
         fs::remove_file(&target).unwrap();
         symlink(work.join("claude"), &target).unwrap();
         assert!(claude().is_err());
+    }
+
+    #[test]
+    fn unconfirmed_stop_overrides_success() {
+        let report = Report {
+            code: Some(0),
+            stopped: false,
+            stdout: vec![],
+            stderr: vec![],
+            truncated: false,
+        };
+        assert!(matches!(report.outcome(), Outcome::TimedOut));
+    }
+
+    // Run these cases in a private subreaper so the test can wait for orphans
+    // without adopting children from unrelated tests.
+    #[test]
+    fn provider_dies_with_caller_or_supervisor() {
+        let mut test = Command::new("/proc/self/exe");
+        test.args([
+            "--exact",
+            "run::linux::tests::provider_dies_with_caller_or_supervisor",
+        ]);
+        let launch = || {
+            let dir = env::current_dir().unwrap();
+            run(
+                &dir.join("claude.exe"),
+                &[""; 0],
+                &dir,
+                Duration::from_secs(30),
+                100,
+            )
+        };
+        match env::args().next().as_deref() {
+            Some("caller") => panic!("caller unexpectedly returned: {:?}", launch()),
+            Some("monitor") => {}
+            _ => {
+                let temp = tempfile::tempdir().unwrap();
+                crate::run::tests::build(
+                    temp.path(),
+                    r#"
+                    fn main() {
+                        unsafe extern "C" { fn getppid() -> i32; }
+                        let ids = format!("{} {}", unsafe { getppid() }, std::process::id());
+                        std::fs::write("starting", ids).unwrap();
+                        std::fs::rename("starting", "ready").unwrap();
+                        std::thread::sleep(std::time::Duration::from_secs(30));
+                    }
+                "#,
+                );
+                let result = test
+                    .arg0("monitor")
+                    .current_dir(temp.path())
+                    .output()
+                    .unwrap();
+                assert!(result.status.success(), "{result:?}");
+                assert!(temp.path().join("checked").exists());
+                return;
+            }
+        }
+        process::set_child_subreaper(Some(Pid::INIT)).unwrap();
+
+        let mut caller = test.arg0("caller").spawn().unwrap();
+        let (supervisor, _) = ready();
+        kill_child(Pid::from_child(&caller));
+        assert!(!caller.wait().unwrap().success());
+        // The supervisor reaps the provider before it exits. If it left the
+        // provider alive we would inherit it and the ECHILD assertion would fail.
+        assert!(reap(supervisor).exited());
+        assert!(matches!(
+            process::wait(WaitOptions::NOHANG),
+            Err(rustix::io::Errno::CHILD)
+        ));
+
+        let killer = thread::spawn(|| {
+            let (supervisor, provider) = ready();
+            kill_child(supervisor);
+            provider
+        });
+        let output = launch();
+        let provider = killer.join().unwrap();
+        assert!(matches!(output.outcome, Outcome::TimedOut), "{output:?}");
+        assert_eq!(
+            reap(provider).terminating_signal(),
+            Some(Signal::KILL.as_raw())
+        );
+        fs::write("checked", "").unwrap();
+    }
+
+    fn ready() -> (Pid, Pid) {
+        let deadline = Instant::now() + STOP_GRACE;
+        while !Path::new("ready").exists() {
+            assert!(Instant::now() < deadline, "provider did not start");
+            thread::sleep(POLL);
+        }
+        let ids = fs::read_to_string("ready").unwrap();
+        fs::remove_file("ready").unwrap();
+        let mut ids = ids
+            .split_whitespace()
+            .map(|s| Pid::from_raw(s.parse().unwrap()).unwrap());
+        let supervisor = ids.next().unwrap();
+        assert_eq!(process::getpgid(Some(supervisor)).unwrap(), supervisor);
+        (supervisor, ids.next().unwrap())
+    }
+
+    fn kill_child(pid: Pid) {
+        let fd = pidfd_open(pid, PidfdFlags::empty()).unwrap();
+        let flags = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+        assert!(waitid(WaitId::PidFd(fd.as_fd()), flags).unwrap().is_none());
+        pidfd_send_signal(fd, Signal::KILL).unwrap();
+    }
+
+    fn reap(pid: Pid) -> process::WaitStatus {
+        let deadline = Instant::now() + STOP_GRACE;
+        loop {
+            if let Some((_, status)) = process::waitpid(Some(pid), WaitOptions::NOHANG).unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "process {pid} survived");
+            thread::sleep(POLL);
+        }
     }
 
     #[test]
