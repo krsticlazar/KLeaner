@@ -11,13 +11,17 @@ use std::{
     path::{Path, PathBuf},
 };
 
-// Other systems currently use these process checks too. The lock check handles both cases.
+#[cfg(target_os = "linux")]
+#[path = "proc/linux.rs"]
+mod linux;
+#[cfg(not(target_os = "linux"))]
 #[path = "proc/windows.rs"]
 mod windows;
+#[cfg(not(target_os = "linux"))]
 use windows::is_locked;
 
 /// A process that can belong to a provider.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct Process {
     pid: u32,
     /// Lowercase and without `.exe`.
@@ -26,8 +30,18 @@ struct Process {
     exe: Option<PathBuf>,
     /// Empty if they cannot be read.
     args: Vec<String>,
-    /// Unix seconds, 0 if unknown.
+    /// Linux clock ticks since boot, elsewhere Unix seconds. Zero if unknown.
     start: u64,
+}
+
+impl Process {
+    fn maybe_claude(&self, provider: Provider) -> bool {
+        if cfg!(target_os = "linux") {
+            provider == Provider::Claude && matches!(self.name.as_str(), "node" | "nodejs" | "bun")
+        } else {
+            matches!(self.name.as_str(), "node" | "bun")
+        }
+    }
 }
 
 /// A running program that can have sessions open. Never with its command line, which can hold a
@@ -63,6 +77,9 @@ pub fn running_texts(provider: Provider, running: &[Running]) -> Vec<String> {
             RunningKind::DesktopApp => (format!("{app} is running"), "quit the app fully"),
             RunningKind::Server => (
                 format!("a {product} background server is running"),
+                #[cfg(target_os = "linux")]
+                "it has no window, so close the program that started it",
+                #[cfg(not(target_os = "linux"))]
                 "it has no window, so close the program that started it, or end it in Task \
                  Manager when nothing uses it",
             ),
@@ -104,22 +121,25 @@ impl Processes {
         });
         let mut running: Vec<_> = programs
             .map(|process| Running {
+                #[cfg(not(target_os = "linux"))]
                 name: process.name.clone(),
+                #[cfg(target_os = "linux")]
+                name: process.display_name(provider),
                 pid: process.pid,
                 kind: if process.is_desktop_app(provider) {
                     RunningKind::DesktopApp
                 } else if process.args.is_empty() {
                     RunningKind::Unreadable
-                } else if matches!(process.name.as_str(), "node" | "bun") {
+                } else if process.maybe_claude(provider) {
                     RunningKind::MaybeClaude
                 } else if match provider {
                     // The supervisor of background sessions.
                     Provider::Claude => process.args.get(1).is_some_and(|arg| arg == "daemon"),
                     // Stricter than `is_server`, because a prompt can have "-server" in it too.
-                    Provider::Codex => process
-                        .args
-                        .iter()
-                        .any(|arg| arg.ends_with("-server") && !arg.contains(char::is_whitespace)),
+                    Provider::Codex => process.args.iter().any(|arg| {
+                        (arg.ends_with("-server") && !arg.contains(char::is_whitespace))
+                            || (cfg!(target_os = "linux") && arg == "daemon")
+                    }),
                 } {
                     RunningKind::Server
                 } else {
@@ -159,8 +179,11 @@ impl Processes {
     pub fn node_may_be_claude(&self) -> Option<&'static str> {
         let mut claude = self.0.iter().flatten().filter(|p| p.is_claude()).peekable();
         claude.peek()?;
-        (!claude.any(|p| p.name.starts_with("claude")))
-            .then_some("a Node.js or Bun program may be Claude Code; close it")
+        #[cfg(target_os = "linux")]
+        let only_node = claude.all(|p| p.maybe_claude(Provider::Claude));
+        #[cfg(not(target_os = "linux"))]
+        let only_node = !claude.any(|p| p.name.starts_with("claude"));
+        only_node.then_some("a Node.js or Bun program may be Claude Code; close it")
     }
 
     /// `records` must be older than this process list, so that a new session is not missed.
@@ -189,6 +212,7 @@ impl Processes {
         }
     }
 
+    #[cfg(not(target_os = "linux"))]
     pub fn set_codex_states(&self, home: Option<&Path>, inventory: &mut Inventory) {
         let codex: Vec<_> = self.0.iter().flatten().filter(|p| p.is_codex()).collect();
         // Without this folder, a running Codex may be too old to lock its sessions.
@@ -217,9 +241,10 @@ const LOCKS: &str = "thread-writer-locks";
 pub struct LiveRecord {
     pid: u32,
     session_id: String,
-    /// When the process started, in Windows file time.
+    /// When the process started, in Linux clock ticks since boot or Windows file time.
     proc_start: Option<String>,
     /// Unix milliseconds.
+    #[cfg(not(target_os = "linux"))]
     started_at: Option<u64>,
 }
 
@@ -251,6 +276,9 @@ pub mod tests {
     const A: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
     const B: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
     const CLI: &str = r"C:\Users\x\.local\bin\claude.exe";
+    #[cfg(target_os = "linux")]
+    const CLAUDE_APP: &str = "/opt/claude-desktop/claude-desktop";
+    #[cfg(not(target_os = "linux"))]
     const CLAUDE_APP: &str = r"C:\Program Files\WindowsApps\Claude_1.0_x64__x\app\Claude.exe";
     const CODEX_APP: &str = r"C:\Program Files\WindowsApps\OpenAI.Codex_1.0_x64__x\app";
 
@@ -294,7 +322,7 @@ pub mod tests {
     }
 
     fn process(exe: &str, args: &[&str]) -> Process {
-        let name = exe.rsplit('\\').next().unwrap().to_lowercase();
+        let name = exe.rsplit(['/', '\\']).next().unwrap().to_lowercase();
         Process {
             pid: 7,
             name: name.trim_end_matches(".exe").into(),
@@ -390,11 +418,14 @@ pub mod tests {
         };
         fs::write(home.join("sessions/8.json"), "not json").unwrap();
         fs::write(home.join("sessions/7.ab.key"), "SECRET").unwrap();
-        // 1,000,000 seconds after 1970.
-        for time in [
+        #[cfg(target_os = "linux")]
+        let times = [r#","procStart":"1000000""#];
+        #[cfg(not(target_os = "linux"))]
+        let times = [
             r#","procStart":"116454736000000000""#,
             r#","startedAt":1000900000"#,
-        ] {
+        ];
+        for time in times {
             record(time);
             assert_eq!(live_records(home).len(), 1);
             assert!(!format!("{:?}", live_records(home)).contains("SECRET"));
@@ -504,6 +535,7 @@ pub mod tests {
         assert_eq!(Processes(None).running(Provider::Claude), []);
     }
 
+    #[cfg(not(target_os = "linux"))]
     #[test]
     fn desktop_apps_are_told_apart_from_the_command_line() {
         let found = |exe: &str| {
