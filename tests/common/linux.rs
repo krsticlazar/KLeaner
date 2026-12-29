@@ -139,16 +139,41 @@ fn codex_busy() {
         let turn = scope.spawn(|| codex_turn(&s));
         rx.recv_timeout(TIME).unwrap();
         let path = rollout(&s);
+        let current = || {
+            let db = rusqlite::Connection::open_with_flags(
+                s.root().join("sqlite/state_5.sqlite"),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let row = db
+                .query_row(
+                    "SELECT * FROM threads WHERE id=?1",
+                    [session_id(&path)],
+                    |r| {
+                        (0..r.as_ref().column_count())
+                            .map(|i| r.get::<_, rusqlite::types::Value>(i))
+                            .collect::<rusqlite::Result<Vec<_>>>()
+                    },
+                )
+                .unwrap();
+            (
+                fs::read(s.root().join("codex/sessions").join(&path)).unwrap(),
+                row,
+            )
+        };
+        let before = current();
         let out = operate(&s, "delete", session_id(&path));
+        assert!(!out.timed_out && !out.status.success());
+        assert_eq!(current(), before);
         assert!(!turn.is_finished());
         release.send(()).unwrap();
         assert!(turn.join().unwrap().status.success());
-        recorded(&out, "busy", &[]);
+
         assert_eq!(rollout(&s), path);
     });
 }
 
-fn purge(slash: bool) {
+fn purge(slash: bool, executor: bool) {
     let s = provider_sandbox();
     let mock = Mock::start().unwrap();
     let url = mock.url();
@@ -212,7 +237,33 @@ fn purge(slash: bool) {
     settings["projects"] =
         json!({key.as_str():{"hasTrustDialogAccepted":true},other:{"hasTrustDialogAccepted":true}});
     fs::write(&config, settings.to_string()).unwrap();
+    let credentials = root.join("claude/.credentials.json");
+    let secret = br#"{"fixture":"kleaner-planted-secret"}"#;
+    fs::write(&credentials, secret).unwrap();
     for mode in ["--dry-run", "--yes"] {
+        if executor && mode == "--yes" {
+            use common::executor::{self, Driver, Mode};
+            let answer = executor::run(
+                &s,
+                Driver::Executor,
+                "claude",
+                &[a.to_str().unwrap()],
+                Mode::Execute,
+                &extra,
+            );
+            answer.assert_deleted(1);
+            assert!(answer.leftovers.is_empty(), "{answer:?}");
+            assert_eq!(answer.results[0][2], "");
+            let settings: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+            assert_eq!(
+                settings["projects"],
+                json!({other:{"hasTrustDialogAccepted":true}})
+            );
+            assert_eq!(fs::read_to_string(&history).unwrap(), kept);
+            assert_eq!(snapshot(&sibling).unwrap(), untouched);
+            assert!(!projects.join(&folder).try_exists().unwrap());
+            break;
+        }
         let before = snapshot(root).unwrap();
         let o = run_with_env(
             &s,
@@ -251,6 +302,7 @@ fn purge(slash: bool) {
             assert!(root.join("claude/state/deleted-transcripts").is_dir());
         }
     }
+    assert_eq!(fs::read(credentials).unwrap(), secret);
     let mut buf = [std::mem::MaybeUninit::uninit(); 4096];
     let mut events = inotify::Reader::new(fd, &mut buf);
     assert!(matches!(events.next(), Err(rustix::io::Errno::WOULDBLOCK)));
@@ -259,10 +311,16 @@ fn purge(slash: bool) {
 #[test]
 #[ignore]
 fn claude_case() {
-    purge(false)
+    purge(false, false)
 }
 #[test]
 #[ignore]
 fn claude_slash() {
-    purge(true)
+    purge(true, false)
+}
+
+#[test]
+#[ignore]
+fn executor_case_and_slash() {
+    purge(true, true);
 }

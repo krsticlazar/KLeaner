@@ -7,7 +7,7 @@ mod claude;
 mod codex;
 mod dump;
 // Only the interface uses the executor. No command line flag may ever reach it.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 mod execute;
 mod inventory;
 mod model;

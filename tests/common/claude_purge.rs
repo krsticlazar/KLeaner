@@ -160,6 +160,7 @@ fn parse(text: &str, root: &Path) -> Plan {
 }
 
 #[test]
+#[cfg(windows)]
 fn purge_plan_is_read_strictly() {
     let root = Path::new(r"D:\t\box");
     let text = r#"Purge plan for D:\t\box\project\a b:
@@ -732,6 +733,7 @@ fn claude_executor_purges_a_missing_project() {
 
 #[test]
 #[ignore]
+#[cfg(windows)]
 fn claude_gui_purges_a_project() {
     purges_a_project(Driver::Window, false, false);
 }
@@ -804,6 +806,7 @@ fn purges_a_project(driver: Driver, missing: bool, forward: bool) {
 
 #[test]
 #[ignore]
+#[cfg(windows)]
 fn claude_executor_purges_a_project_with_two_spellings() {
     // The user starts Claude Code in `D:\x\first` and in `d:\x\first`, or in `D:\x\FIRST`.
     let drive = |path: &str| path[..1].to_ascii_lowercase() + &path[1..];
@@ -822,6 +825,7 @@ fn claude_executor_purges_a_project_with_two_spellings() {
 /// One project folder with a session in each of two spellings. Unless the purge is `expected` to end
 /// as "Deleted", the other spelling also gets a settings entry and a prompt. With `second`, the purge
 /// names the other spelling. `expected` is `None` if it is blocked.
+#[cfg(windows)]
 fn two_spellings(spell: impl Fn(&str) -> String, second: bool, expected: Option<&str>) {
     let case = setup(["first", "second", "third"], false);
     let (sandbox, root) = (&case.sandbox, case.sandbox.root());

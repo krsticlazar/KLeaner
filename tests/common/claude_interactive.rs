@@ -193,8 +193,12 @@ fn interactive(
         "\ninteractive: claude {args:?}\nin: {}\ntyped: {prompt}",
         folder.display()
     );
-    let mut env = crate::claude_env(url);
+    let env = crate::claude_env(url);
+    #[cfg(windows)]
+    let mut env = env;
+    #[cfg(windows)]
     let bash;
+    #[cfg(windows)]
     if shell {
         bash = process::git_bash().unwrap();
         println!("{}: {bash}", process::GIT_BASH);
@@ -301,7 +305,8 @@ fn unknown_leftovers(
         |path: &Path, place: &str| path == claude.join("history.jsonl") && place == "content";
     let mut found = mentions(root, files, id);
     found.retain(|(path, place)| {
-        !(prompts(path, place)
+        !(kept_task_path(path, id, files)
+            || prompts(path, place)
             || *path == claude.join(".claude.json") && *place == "content"
             || *path == claude.join("debug/latest") && *place == "link target"
             || resumed && *path == log)
@@ -623,10 +628,16 @@ fn claude_executor_deletes_a_crashed_interactive_session() {
     }
     let unknown = unknown_leftovers(root, &after, [&a.id, &crashed], false);
     print_list("unknown leftovers", &unknown);
-    // The record of the killed process, which the next start of Claude Code removes.
+    // Windows clears the killed process record on the next start.
+    #[cfg(windows)]
     let record = |path: &Path| {
         path.parent() == Some(Path::new("claude/sessions"))
             && path.extension().is_some_and(|ext| ext == "json")
+    };
+    #[cfg(target_os = "linux")]
+    let record = |path: &Path| {
+        path == Path::new("claude/sessions").join(format!("{}.json", output.pid.unwrap()))
+            && killed.get(path) == after.get(path)
     };
     assert!(
         unknown
@@ -644,9 +655,15 @@ fn claude_executor_deletes_a_crashed_interactive_session() {
     );
     let files = snapshot(root).unwrap();
     print_diff("resume B", &after, &files);
-    assert_eq!(
-        unknown_leftovers(root, &files, [&a.id, &crashed], false),
-        []
+    let remaining = unknown_leftovers(root, &files, [&a.id, &crashed], false);
+    #[cfg(windows)]
+    assert!(remaining.is_empty());
+    // Linux can retain just that same stale record, byte for byte.
+    #[cfg(target_os = "linux")]
+    assert!(
+        remaining
+            .iter()
+            .all(|entry| unknown.contains(entry) && files.get(&entry.0) == killed.get(&entry.0))
     );
     crate::assert_isolated(&sandbox, &files, &[&a.id]);
 }

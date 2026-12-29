@@ -58,6 +58,28 @@ fn clean_staging(dir: &Path, prefix: &std::ffi::OsStr) -> std::io::Result<()> {
     Ok(())
 }
 
+// The directory inode survives replacement and rollback. The descriptor closes
+// on exec and the kernel releases the lock on exit.
+fn lock_folder(dir: &Path, exclusive: bool) -> Result<File, String> {
+    use rustix::fs::{Mode, OFlags, open};
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let folder = open(dir, flags, Mode::empty())
+        .map(File::from)
+        .map_err(|e| format!("Cannot open {} for locking: {e}", dir.display()))?;
+    if exclusive { folder.try_lock() } else { folder.try_lock_shared() }
+        .map_err(|e| format!("KLeaner cannot lock its folder. Another update, deletion or archive may be running ({e})."))?;
+    Ok(folder)
+}
+
+pub fn lock_job() -> Result<File, String> {
+    lock_folder(
+        current_exe()?
+            .parent()
+            .ok_or("KLeaner cannot find its folder.")?,
+        false,
+    )
+}
+
 pub(super) fn install(
     exe: &Path,
     endpoints: &Endpoints,
@@ -71,12 +93,7 @@ pub(super) fn install(
             dir.display()
         )
     };
-    // flock the directory, whose inode survives both replacement and rollback.
-    // The descriptor closes on exec and the kernel releases the lock on exit.
-    let folder = File::open(dir).map_err(cannot_write)?;
-    folder.try_lock().map_err(|e| {
-        format!("KLeaner cannot lock the update folder. Another update may be running ({e}).")
-    })?;
+    let folder = lock_folder(dir, true)?;
     let sync_folder = || folder.sync_all().map_err(cannot_write);
     let installed = exe
         .symlink_metadata()
@@ -171,4 +188,44 @@ fn restart(exe: &Path) -> Result<(), String> {
     let _ = child.kill();
     let _ = child.wait();
     Err("The new version did not confirm startup".to_owned())
+}
+
+#[test]
+fn jobs_and_updates_exclude_each_other_across_processes() {
+    const KEY: &str = "KLEANER_TEST_LOCK_DIR";
+    if let Some(dir) = std::env::var_os(KEY) {
+        let _held = lock_folder(Path::new(&dir), std::env::var_os("EXCLUSIVE").is_some()).unwrap();
+        File::create_new(Path::new(&dir).join("ready")).unwrap();
+        thread::sleep(Duration::from_secs(30));
+        return;
+    }
+    for exclusive in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "update::linux::jobs_and_updates_exclude_each_other_across_processes",
+            ])
+            .env(KEY, dir.path())
+            .env_remove("EXCLUSIVE");
+        if exclusive {
+            command.env("EXCLUSIVE", "1");
+        }
+        let mut child = command.spawn().unwrap();
+        let start = std::time::Instant::now();
+        while !dir.path().join("ready").exists() {
+            assert!(
+                child.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(10)
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        let blocked = lock_folder(dir.path(), !exclusive);
+        let shared = lock_folder(dir.path(), false).is_ok();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(blocked.unwrap_err().contains("deletion"));
+        assert_eq!(shared, !exclusive);
+        lock_folder(dir.path(), !exclusive).unwrap();
+    }
 }

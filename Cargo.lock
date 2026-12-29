@@ -1641,6 +1641,7 @@ version = "0.3.0"
 dependencies = [
  "eframe",
  "egui_kittest",
+ "libc",
  "minisign-verify",
  "rfd",
  "rusqlite",

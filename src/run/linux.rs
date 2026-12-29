@@ -175,7 +175,45 @@ impl Report {
 
 type Reply = Result<Report, String>;
 
+// Serialize the check and the launch, including version probes and dry runs.
+// A lost supervisor can have left a provider running after a job returned.
+static UNCERTAIN: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+
+fn can_resume(uncertain: &mut bool, read: impl FnOnce() -> crate::proc::Processes) -> bool {
+    if *uncertain {
+        let list = read();
+        *uncertain = !list.readable()
+            || [Provider::Claude, Provider::Codex]
+                .into_iter()
+                .any(|p| !list.running(p).is_empty());
+    }
+    !*uncertain
+}
+
 pub fn run(
+    program: &Path,
+    args: &[impl AsRef<OsStr>],
+    folder: &Path,
+    timeout: Duration,
+    limit: usize,
+) -> Output {
+    let mut uncertain = UNCERTAIN.lock().expect("provider guard");
+    if !can_resume(&mut uncertain, crate::proc::Processes::read) {
+        return Output {
+            outcome: Outcome::NotStarted(io::Error::other(
+                "a previous command ended in an unknown state. Close all provider programs first",
+            )),
+            stdout: vec![],
+            stderr: vec![],
+            truncated: false,
+        };
+    }
+    let output = launch(program, args, folder, timeout, limit);
+    *uncertain = matches!(output.outcome, Outcome::TimedOut);
+    output
+}
+
+pub(super) fn launch(
     program: &Path,
     args: &[impl AsRef<OsStr>],
     folder: &Path,
@@ -425,6 +463,16 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     #[test]
+    fn unknown_requires_a_fresh_clear_list() {
+        use crate::proc::tests::{claude_terminal, none};
+        let mut unknown = true;
+        assert!(!can_resume(&mut unknown, claude_terminal));
+        assert!(!can_resume(&mut unknown, claude_terminal));
+        assert!(can_resume(&mut unknown, none));
+        assert!(!unknown);
+    }
+
+    #[test]
     fn programs_come_only_from_other_folders_on_path() {
         let temp = tempfile::tempdir().unwrap();
         let [work, npm, bin] = ["work", "npm", "bin"].map(|name| {
@@ -541,7 +589,7 @@ mod tests {
         ]);
         let launch = || {
             let dir = env::current_dir().unwrap();
-            run(
+            super::launch(
                 &dir.join("claude.exe"),
                 &[""; 0],
                 &dir,

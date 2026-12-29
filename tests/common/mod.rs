@@ -8,18 +8,12 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-#[cfg(windows)]
 mod claude_delete;
-#[cfg(windows)]
 mod claude_interactive;
-#[cfg(windows)]
 mod claude_leftover;
-#[cfg(windows)]
 mod claude_purge;
-#[cfg(windows)]
 mod codex_delete;
-#[cfg(windows)]
-mod executor;
+pub(crate) mod executor;
 #[cfg(windows)]
 mod gui;
 #[cfg_attr(target_os = "linux", allow(dead_code))]

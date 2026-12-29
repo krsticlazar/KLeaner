@@ -236,7 +236,9 @@ fn expected(command: &str, kind: &str, path: &Path, ids: &[&str]) -> bool {
         return name.starts_with("sandbox.") && name.ends_with(".log") && kind != "removed";
     }
     // Helper scripts of one Codex process. A later process removes them if it could not.
-    if path.starts_with("codex/tmp/arg0-windows") {
+    if path.starts_with("codex/tmp/arg0-windows")
+        || cfg!(target_os = "linux") && path.starts_with("codex/tmp/arg0-linux")
+    {
         return true;
     }
     // Stale locks. Codex also removes those of other sessions that no process has open.
@@ -1107,6 +1109,7 @@ fn codex_executor_deletes_one_and_many() {
 
 #[test]
 #[ignore]
+#[cfg(windows)]
 fn codex_gui_deletes_one_and_many() {
     deletes_one_and_many(Driver::Window);
 }
@@ -1173,7 +1176,33 @@ fn codex_executor_skips_a_locked_session() {
             assert!(!executor.is_finished(), "the executor made no plan");
             pause();
         }
+        #[cfg(windows)]
         let run = scope.spawn(|| lab.resume(A, "Hold the session."));
+        // Start by the installed name as a user would. The pinned runner's
+        // /proc/self/fd/N exec path gives comm a number, an unknown writer.
+        #[cfg(target_os = "linux")]
+        let run = scope.spawn(|| {
+            let session = &lab.sessions[A];
+            process::run_watched(
+                &lab.sandbox,
+                &session.folder,
+                "codex",
+                &[
+                    "--no-daemon",
+                    "exec",
+                    "--skip-git-repo-check",
+                    "--sandbox",
+                    "read-only",
+                    "resume",
+                    &session.id,
+                    "Hold the session.",
+                ],
+                Duration::from_secs(90),
+                &[("KLEANER_MOCK_API_KEY", "mock-key")],
+                |_| {},
+            )
+            .unwrap()
+        });
         while !held.load(Ordering::Relaxed) {
             assert!(!run.is_finished(), "the session never reached the mock");
             pause();
@@ -1289,6 +1318,17 @@ fn codex_delete_with_forked_subagent() {
 #[ignore]
 fn codex_dump_open_writer_lock() {
     let mut lab = Lab::new(trust, |_| None);
+    #[cfg(target_os = "linux")]
+    let dump = |lab: &Lab, _: &Path, id: &str| {
+        let mut inventory = crate::model::Inventory {
+            sessions: vec![crate::model::Session::new(id.into())],
+            ..Default::default()
+        };
+        crate::proc::Processes::read()
+            .set_codex_states(Some(&lab.sandbox.root().join("codex")), &mut inventory);
+        format!("{:?}", inventory.sessions[0].state).to_lowercase()
+    };
+    #[cfg(windows)]
     let dump = |lab: &Lab, folder: &Path, id: &str| {
         let output = process::run_in(
             &lab.sandbox,
@@ -1447,11 +1487,7 @@ fn codex_delete_of_compressed_session() {
 fn codex_executor_deletes_sessions_with_an_image() {
     let mut lab = Lab::new(|_| String::new(), |_| None);
     let image = lab.sandbox.root().join("project/one/image.png");
-    fs::copy(
-        concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icon.png"),
-        &image,
-    )
-    .unwrap();
+    fs::write(&image, include_bytes!("../../assets/icon.png")).unwrap();
     let args = ["--image", image.to_str().unwrap(), "--"];
     lab.create("A", "one", &args);
     lab.create("B", "one", &args);
@@ -1531,6 +1567,7 @@ fn codex_executor_archives_an_interactive_session() {
 
 #[test]
 #[ignore]
+#[cfg(windows)]
 fn codex_gui_archives_an_interactive_session() {
     archives_an_interactive_session(Driver::Window);
 }
@@ -1545,6 +1582,14 @@ fn archives_an_interactive_session(driver: Driver) {
     }
     lab.isolated();
     let id = &lab.sessions[A].id;
+    // Seed credentials after interactive startup. A synthetic auth file
+    // changes Codex's startup and can prevent it from naming the sessions.
+    #[cfg(target_os = "linux")]
+    fs::write(
+        lab.sandbox.root().join("codex/auth.json"),
+        br#"{"fixture":"kleaner-planted-secret"}"#,
+    )
+    .unwrap();
     let start = lab.state();
     assert_eq!(start.index_of(id).len(), 1, "not an interactive session");
     let content = |state: &State| {
@@ -1617,12 +1662,14 @@ fn codex_delete_with_side_chat() {
 #[ignore]
 fn codex_delete_while_a_server_runs() {
     // Codex does not discover a server when either side is elevated.
+    #[cfg(windows)]
     const ELEVATED: &str = "([Security.Principal.WindowsPrincipal]\
         [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(544)";
     let mut lab = Lab::new(|_| String::new(), |_| None);
     lab.create("A", "one", &[]);
     lab.create("B", "one", &[]);
     lab.isolated();
+    #[cfg(windows)]
     let elevated = process::run(
         &lab.sandbox,
         "powershell",
@@ -1630,6 +1677,9 @@ fn codex_delete_while_a_server_runs() {
         Duration::from_secs(30),
     )
     .unwrap();
+    #[cfg(target_os = "linux")]
+    let elevated = String::from("False");
+    #[cfg(windows)]
     let elevated = String::from_utf8_lossy(&elevated.stdout).trim().to_owned();
     println!("\nelevated terminal: {elevated}");
     let before = lab.state();
@@ -1667,6 +1717,14 @@ fn codex_delete_while_a_server_runs() {
             thread::sleep(Duration::from_millis(50));
         }
         pause(5);
+        #[cfg(target_os = "linux")]
+        {
+            let answer = lab.executor(Mode::Execute, &[B]);
+            assert!(
+                !answer.blocked.is_empty() && answer.results.is_empty(),
+                "{answer:?}"
+            );
+        }
         let own = scope.spawn(|| lab.act("delete", A));
         pause(10);
         // The control: without the flag, Codex uses the server in this sandbox's CODEX_HOME.

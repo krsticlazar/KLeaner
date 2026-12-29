@@ -462,6 +462,8 @@ fn scan_temp(
         };
         for entry in entries {
             match by_id.get(&entry.name) {
+                #[cfg(target_os = "linux")]
+                Some(&index) if linux::keep_task_links(out, index, &entry) => (),
                 Some(&index) => own(&mut out.sessions[index], &entry, true),
                 None => rest.push(entry),
             }

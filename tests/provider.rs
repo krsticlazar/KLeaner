@@ -6,7 +6,6 @@ mod claude;
 #[allow(dead_code)]
 #[path = "../src/codex.rs"]
 mod codex;
-#[cfg(windows)]
 #[allow(dead_code)]
 #[path = "../src/execute.rs"]
 mod execute;
@@ -33,7 +32,6 @@ mod store;
 #[allow(dead_code)]
 #[path = "../src/ui/mod.rs"]
 mod ui;
-#[cfg(windows)]
 #[allow(dead_code)]
 #[path = "../src/update/mod.rs"]
 mod update;
@@ -721,3 +719,9 @@ fn harness_rejects_isolation_overrides() {
 #[cfg(target_os = "linux")]
 #[path = "common/linux.rs"]
 mod linux;
+
+#[cfg(target_os = "linux")]
+fn create_junction(sandbox: &Sandbox, link: &std::path::Path, target: &std::path::Path) {
+    assert!(link.starts_with(sandbox.root()) && target.starts_with(sandbox.root()));
+    std::os::unix::fs::symlink(target, link).unwrap();
+}

@@ -1,13 +1,14 @@
 //! Runs KLeaner's planner and executor on a sandbox. They work in a process of their own, because the
 //! programs they start inherit its environment, and it must hold only the sandbox's folders.
 
-use super::{Sandbox, gui, process};
+#[cfg(windows)]
+use super::gui;
+use super::{Sandbox, process};
 use crate::{
     execute::{self, Access},
     inventory::{self, Cache},
     model::Provider,
     plan::{self, Acknowledgement, Request, check_paths},
-    proc::tests::none,
     run,
 };
 use serde_json::{Value, json};
@@ -86,6 +87,9 @@ pub fn run(
     let file = |name: &str| sandbox.root().join(name);
     let window = driver == Driver::Window;
     assert!(!window || !matches!(mode, Mode::Preview | Mode::Wait));
+    #[cfg(target_os = "linux")]
+    assert!(!window);
+    #[cfg(windows)]
     let traces = window.then(|| gui::neutral_traces(sandbox));
     let request = json!({
         "window": window,
@@ -127,6 +131,7 @@ pub fn run(
             fs::remove_file(file(name)).unwrap();
         }
     }
+    #[cfg(windows)]
     if let Some(before) = traces {
         gui::assert_no_new_traces(&before, &gui::neutral_traces(sandbox));
     }
@@ -150,6 +155,10 @@ pub fn go(sandbox: &Sandbox) {
 /// Not a test by itself: `run` starts it.
 #[test]
 fn executor_process() {
+    #[cfg(target_os = "linux")]
+    if env::var_os(REQUEST).is_some() {
+        process::container().unwrap();
+    }
     let Some(request) = env::var_os(REQUEST).map(PathBuf::from) else {
         return;
     };
@@ -157,6 +166,9 @@ fn executor_process() {
     let root = request.ancestors().nth(2).unwrap();
     let name = root.file_name().unwrap().to_str().unwrap();
     assert!(name.starts_with("kleaner-provider-"));
+    #[cfg(target_os = "linux")]
+    process::check_child(root).unwrap();
+    #[cfg(windows)]
     for variable in [
         "CODEX_HOME",
         "CODEX_SQLITE_HOME",
@@ -183,6 +195,7 @@ fn executor_process() {
         "claude" => Provider::Claude,
         other => panic!("unknown provider {other}"),
     };
+    #[cfg(windows)]
     if request["window"] == true {
         let results = gui::operate(root, provider, &targets, request["archive"].as_bool());
         // `operate` fails if anything is blocked.
@@ -197,8 +210,12 @@ fn executor_process() {
     let program = find().unwrap();
     println!("program: {program:?}");
     // The user's own Claude Code and Codex may be running. Codex's locks still count.
+    #[cfg(windows)]
+    use crate::proc::tests::none as processes;
+    #[cfg(target_os = "linux")]
+    let processes = crate::proc::Processes::read;
     let mut cache = Cache::default();
-    let data = inventory::collect_one(&lookup, provider, &mut cache, none);
+    let data = inventory::collect_one(&lookup, provider, &mut cache, processes);
     let project = Path::new(&targets[0]);
     let request_for_plan = if project.is_absolute() {
         Request::Purge {
@@ -238,7 +255,9 @@ fn executor_process() {
     {
         let access = Access {
             env: &lookup,
-            processes: &none,
+            processes: &processes,
+            #[cfg(target_os = "linux")]
+            scan: crate::proc::linux::OpenFiles::for_deletion,
             find: &find,
             folder: &folder,
             timeout,

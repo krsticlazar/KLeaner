@@ -171,12 +171,13 @@ fn candidates_take_only_the_exact_temp_folder() {
         project: PathBuf::from("claude/projects/p"),
     };
     let id = &session.id;
-    let owned = PathBuf::from(format!("temp/claude/hash/{id}"));
+    let temp = crate::claude::tests::temp_name();
+    let owned = PathBuf::from(format!("temp/{temp}/hash/{id}"));
     let files: Snapshot = [
         owned.clone(),
-        format!("temp/claude/{id}").into(),
-        format!("temp/claude/hash/{id}.other").into(),
-        format!("temp/claude/hash/deeper/{id}").into(),
+        format!("temp/{temp}/{id}").into(),
+        format!("temp/{temp}/hash/{id}.other").into(),
+        format!("temp/{temp}/hash/deeper/{id}").into(),
         format!("temp/other/hash/{id}").into(),
     ]
     .map(|path| (path, Entry::Dir))
@@ -222,11 +223,39 @@ fn candidates(session: &Session, files: &Snapshot) -> Vec<PathBuf> {
             .filter(|(path, state)| {
                 **state == Entry::Dir
                     && path.file_name().is_some_and(|name| name == id.as_str())
-                    && path.parent().and_then(Path::parent) == Some(Path::new("temp/claude"))
+                    && path.parent().and_then(Path::parent)
+                        == Some(
+                            Path::new("temp")
+                                .join(crate::claude::tests::temp_name())
+                                .as_path(),
+                        )
             })
             .map(|(path, _)| path.clone()),
     );
     paths
+}
+
+/// A Linux task link and the two directories needed to keep it.
+pub(super) fn kept_task_path(path: &Path, id: &str, files: &Snapshot) -> bool {
+    if !cfg!(target_os = "linux") || !path.starts_with("temp") {
+        return false;
+    }
+    files.iter().any(|(p, state)| {
+        let Entry::Link(target) = state else {
+            return false;
+        };
+        let Some(agent) = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_suffix(".output"))
+        else {
+            return false;
+        };
+        p.ends_with(format!("{id}/tasks/{agent}.output"))
+            && target.ends_with(format!("{id}/subagents/agent-{agent}.jsonl"))
+            && p.starts_with(path)
+            && carries(path, id)
+    })
 }
 
 /// Every existing path in A's candidates, each checked to carry A's ID and no other session's.
@@ -234,14 +263,21 @@ pub(super) fn owned_paths(a: &Session, others: [&Session; 2], files: &Snapshot) 
     let list = candidates(a, files);
     let owned: Vec<_> = files
         .keys()
-        .filter(|path| list.iter().any(|candidate| path.starts_with(candidate)))
+        .filter(|path| {
+            list.iter().any(|candidate| path.starts_with(candidate))
+                && !kept_task_path(path, &a.id, files)
+        })
         .cloned()
         .collect();
     print_list(&format!("delete list for {}", a.label), &owned);
     for path in &owned {
         assert!(carries(path, &a.id), "{path:?} does not carry A's ID");
         assert!(!others.iter().any(|other| carries(path, &other.id)));
-        assert!(!matches!(files[path], Entry::Link(_)), "{path:?} is a link");
+        assert!(
+            !matches!(files[path], Entry::Link(_)),
+            "{path:?} is a link {:?}",
+            files[path]
+        );
     }
     owned
 }
@@ -263,7 +299,8 @@ pub(super) fn assert_produced(a: &Session, files: &Snapshot, owned: &[PathBuf]) 
         assert!(
             owned
                 .iter()
-                .any(|p| p.starts_with(path) && matches!(files[p], Entry::File { .. })),
+                .any(|p| p.starts_with(path) && matches!(files[p], Entry::File { .. }))
+                || kept_task_path(path, &a.id, files),
             "A produced no file in {path:?}"
         );
     }
@@ -529,6 +566,12 @@ struct Trio {
 fn trio(sandbox: &Sandbox) -> Trio {
     crate::version("claude");
     let root = sandbox.root();
+    #[cfg(target_os = "linux")]
+    fs::write(
+        root.join("claude/.credentials.json"),
+        br#"{"fixture":"kleaner-planted-secret"}"#,
+    )
+    .unwrap();
     let shared = root.join("project").join("my_app");
     let similar = root.join("project").join("my-app");
     for folder in [&shared, &similar] {
@@ -590,6 +633,7 @@ fn claude_executor_deletes_one_session() {
 
 #[test]
 #[ignore]
+#[cfg(windows)]
 fn claude_gui_deletes_one_session() {
     deletes_one_session(Driver::Window);
 }
@@ -749,7 +793,10 @@ fn claude_executor_deletes_nested_subagents() {
     assert_eq!(result.added, Vec::<PathBuf>::new());
     assert_eq!(result.changed, Vec::<PathBuf>::new());
     for needle in [&a.id, &marker] {
-        let left = mentions(root, &after, needle);
+        let mut left = mentions(root, &after, needle);
+        if needle == &a.id {
+            left.retain(|(p, _)| !kept_task_path(p, needle, &after));
+        }
         assert!(left.is_empty(), "A is still in {left:?}");
     }
 
@@ -904,7 +951,10 @@ fn claude_single_session_delete() {
     }
     // A built-in plugin's shared file records the last session's ID, never its conversation.
     let known = |path: &Path, place: &str, needle: &str| {
-        place == "content" && path.parent() == Some(store) && needle == a.id
+        needle == a.id
+            && (place == "content" && path.parent() == Some(store)
+                || kept_task_path(path, needle, &deleted)
+                || cfg!(target_os = "linux") && path == latest && place == "link target")
     };
     let unexpected: Vec<_> = [a.id.as_str(), marker_a]
         .into_iter()
@@ -1096,7 +1146,11 @@ fn claude_running_process_is_recognised() {
     )
     .unwrap();
     assert!(
-        output.program.ends_with("claude.exe"),
+        output.program.ends_with(if cfg!(windows) {
+            "claude.exe"
+        } else {
+            "claude"
+        }),
         "{:?}",
         output.program
     );
@@ -1115,12 +1169,28 @@ fn counts_as_claude(pid: u32) -> bool {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64;
-    let record: LiveRecord = serde_json::from_value(serde_json::json!({
+    let probe = serde_json::json!({
         "pid": pid,
         "sessionId": "probe",
         "startedAt": millis,
-    }))
-    .unwrap();
+    });
+    #[cfg(target_os = "linux")]
+    let mut probe = probe;
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let ticks = stat
+            .rsplit_once(')')
+            .unwrap()
+            .1
+            .split_whitespace()
+            .nth(19)
+            .unwrap();
+        probe["procStart"] = ticks.into();
+    }
+    let record: LiveRecord = serde_json::from_value(probe).unwrap();
     let mut inventory = Inventory {
         sessions: vec![model::Session::new("probe".into())],
         ..Inventory::default()

@@ -211,19 +211,25 @@ fn scan(root: &Path) -> io::Result<Vec<Process>> {
 }
 
 /// One fresh scan for a batch of files. Repeat immediately before deletion.
+/// mmap-only holders with no remaining descriptor are invisible here.
 /// Failure means none of the files can be assumed closed.
 pub(crate) struct OpenFiles(HashSet<(u64, u64)>);
 
 impl OpenFiles {
     pub(crate) fn read() -> io::Result<Self> {
-        Self::scan(Path::new("/proc"))
+        Self::scan(Path::new("/proc"), false)
     }
 
     pub(crate) fn contains(&self, file: &fs::Metadata) -> bool {
         self.0.contains(&(file.dev(), file.ino()))
     }
 
-    fn scan(root: &Path) -> io::Result<Self> {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn for_deletion() -> io::Result<Self> {
+        Self::scan(Path::new("/proc"), true)
+    }
+
+    fn scan(root: &Path, strict: bool) -> io::Result<Self> {
         let mut files = Self(HashSet::new());
         let mut saw_self = false;
         for entry in fs::read_dir(root)? {
@@ -241,6 +247,9 @@ impl OpenFiles {
                     return Ok(None);
                 };
                 if let Err(error) = files.descriptors(&dir) {
+                    if strict {
+                        return Err(error);
+                    }
                     let p = identity(&dir, pid, start)?;
                     if p.name.is_empty()
                         || p.is_claude()
@@ -268,9 +277,16 @@ impl OpenFiles {
             let path = entry?.path();
             // Follow the proc link with stat, never open its target. A descriptor
             // can close between readdir and stat. Keep all other observations.
-            match fs::metadata(&path) {
+            use rustix::fs::{AtFlags, CWD, StatxFlags, makedev, statx};
+            match statx(CWD, &path, AtFlags::STATX_DONT_SYNC, StatxFlags::INO)
+                .map_err(io::Error::from)
+            {
+                Ok(m) if m.stx_mask & StatxFlags::INO.bits() == 0 => {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
                 Ok(m) => {
-                    self.0.insert((m.dev(), m.ino()));
+                    self.0
+                        .insert((makedev(m.stx_dev_major, m.stx_dev_minor), m.stx_ino));
                 }
                 Err(e)
                     if e.kind() == io::ErrorKind::NotFound
@@ -292,18 +308,29 @@ impl Processes {
         self.codex_states(Path::new("/proc"), home, inventory, OpenFiles::read);
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn check_writers(
+        &self,
+        home: &Path,
+        inventory: &mut Inventory,
+        scan: impl FnOnce() -> io::Result<OpenFiles>,
+    ) -> Result<OpenFiles, String> {
+        self.codex_states(Path::new("/proc"), Some(home), inventory, scan)
+            .ok_or_else(|| "cannot confirm that Codex sessions and files are closed".into())
+    }
+
     fn codex_states(
         &self,
         root: &Path,
         home: Option<&Path>,
         inventory: &mut Inventory,
         scan: impl FnOnce() -> io::Result<OpenFiles>,
-    ) {
+    ) -> Option<OpenFiles> {
         let Some(home) = home else {
             for session in &mut inventory.sessions {
                 session.state = RunState::Unknown;
             }
-            return;
+            return None;
         };
         let mut held = HashSet::new();
         let mut trusted = self.readable()
@@ -335,9 +362,9 @@ impl Processes {
             let file = home.join(LOCKS).join(format!("{}.lock", session.id));
             match store::file_metadata(home, &file) {
                 Ok(m) if held.contains(&(m.dev(), m.ino())) => session.state = RunState::Alive,
-                Ok(m) if trusted => pending.push((session, m)),
+                Ok(m) if trusted => pending.push((session, file, Some(m))),
                 Err(e) if trusted && e.kind() == io::ErrorKind::NotFound => {
-                    session.state = RunState::Dead
+                    pending.push((session, file, None))
                 }
                 _ => {}
             }
@@ -345,13 +372,35 @@ impl Processes {
         if !pending.is_empty()
             && let Ok(open) = scan()
         {
-            for (session, metadata) in pending {
-                if !open.contains(&metadata) {
+            for (session, file, metadata) in pending {
+                let closed = match (metadata, store::file_metadata(home, &file)) {
+                    (Some(old), Ok(now)) => unchanged(&old, &now) && !open.contains(&now),
+                    (None, Err(e)) => e.kind() == io::ErrorKind::NotFound,
+                    _ => false,
+                };
+                if closed {
                     session.state = RunState::Dead;
                 }
             }
+            return Some(open);
         }
+        None
     }
+}
+
+pub(crate) fn unchanged(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    let stamp = |m: &fs::Metadata| {
+        (
+            m.dev(),
+            m.ino(),
+            m.len(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
+        )
+    };
+    stamp(a) == stamp(b)
 }
 
 fn writer_info(info: &str, pid: u32, inode: u64) -> bool {
@@ -599,6 +648,10 @@ mod tests {
         };
         processes.set_codex_states(Some(home), &mut inventory);
         assert_eq!(inventory.sessions[0].state, RunState::Unknown);
+        // A restricted /proc can also block the strict scan.
+        if let Ok(open) = OpenFiles::for_deletion() {
+            assert!(open.contains(&file.metadata().unwrap()));
+        }
         file.unlock().unwrap();
         processes.set_codex_states(Some(home), &mut inventory);
         assert_eq!(inventory.sessions[0].state, RunState::Unknown);
@@ -610,6 +663,14 @@ mod tests {
         );
         processes.set_codex_states(Some(home), &mut inventory);
         assert_eq!(inventory.sessions[0].state, RunState::Dead);
+        processes
+            .check_writers(home, &mut inventory, || {
+                let open = OpenFiles::read()?;
+                fs::write(home.join(LOCKS).join("a.lock"), b"changed")?;
+                Ok(open)
+            })
+            .unwrap();
+        assert_eq!(inventory.sessions[0].state, RunState::Unknown);
     }
 
     #[test]
@@ -626,10 +687,11 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let root = tmp.path();
             fixture(root, name, "/bin/other", arg);
-            assert_eq!(OpenFiles::scan(root).is_ok(), safe);
+            assert_eq!(OpenFiles::scan(root, false).is_ok(), safe);
+            assert!(OpenFiles::scan(root, true).is_err());
             if safe {
                 fs::remove_file(root.join(std::process::id().to_string()).join("cmdline")).unwrap();
-                assert!(OpenFiles::scan(root).is_err());
+                assert!(OpenFiles::scan(root, false).is_err());
             }
         }
     }
@@ -685,7 +747,9 @@ mod tests {
                 sessions: ["a", "b"].map(|s| Session::new(s.into())).into(),
                 ..Inventory::default()
             };
-            p.codex_states(&root, Some(&home), &mut inv, || OpenFiles::scan(&root));
+            p.codex_states(&root, Some(&home), &mut inv, || {
+                OpenFiles::scan(&root, false)
+            });
             inv.sessions.iter().map(|s| s.state).collect::<Vec<_>>()
         };
         assert_eq!(read(&Processes(None)), [Unknown; 2]);
@@ -724,7 +788,7 @@ mod tests {
         assert_eq!(read(&p), [Unknown; 2]);
         fs::remove_dir_all(dir).unwrap();
         assert_eq!(read(&p), [Unknown; 2]);
-        assert_eq!(read(&empty), [Unknown, Dead]);
+        assert_eq!(read(&empty), [Unknown; 2]);
         fixture(&root, "other", "/bin/other", "other");
         fs::create_dir(root.join(std::process::id().to_string()).join("fd")).unwrap();
         assert_eq!(read(&empty), [Dead; 2]);

@@ -583,6 +583,13 @@ pub fn plan(
         }
         Err(reason) => obstacle = Some(reason),
     }
+    #[cfg(target_os = "linux")]
+    if data.roots.iter().any(|root| {
+        root.kind == RootKind::ClaudeTemp
+            && matches!(root.state, crate::model::RootState::Unreadable(_))
+    }) {
+        obstacle = Some("Claude Code's temp folder cannot be verified".into());
+    }
     let graph = Graph::new(data);
     let find = |path: &Path| {
         let mut projects = data.projects.iter();
@@ -1243,6 +1250,16 @@ fn purge(
     let mut listed: Vec<&Path> = Vec::new();
     let mut transcripts: Vec<(&Path, bool)> = Vec::new();
     let mut shared_changes = Vec::new();
+    #[cfg(target_os = "linux")]
+    if dry_run
+        .items
+        .iter()
+        .filter(|i| i.kind == ItemKind::Config)
+        .count()
+        > 1
+    {
+        reasons.push("the dry run has an unexpected item: multiple project entries".into());
+    }
     for item in &dry_run.items {
         let value = Path::new(&item.value);
         let expected = match item.kind {
@@ -1281,7 +1298,17 @@ fn purge(
                     "the project's entry in .claude.json is removed: trust, history, MCP servers"
                         .into(),
                 );
-                if let Some(other) = name.filter(|name| !is(Path::new(name), path)) {
+                if let Some(other) = name.filter(|name| {
+                    #[cfg(target_os = "linux")]
+                    {
+                        let target = key(path);
+                        *name != target && name.strip_suffix('/') != Some(target.as_str())
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        !is(Path::new(name), path)
+                    }
+                }) {
                     // The main repository's, if this is a subfolder or a worktree of it.
                     reasons.push(format!(
                         "the purge would also remove the settings entry of {other}"
@@ -1478,6 +1505,7 @@ fn purge(
             "{} can still name the project",
             home.join("backups").display()
         ),
+        #[cfg(not(target_os = "linux"))]
         format!(
             "Claude Code adds two empty files per session to {}",
             home.join("state").join("deleted-transcripts").display()
@@ -2274,6 +2302,28 @@ pub mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unreadable_temp_folder_blocks_claude_deletion() {
+        let fixture = Fixture::new();
+        fixture.claude_project();
+        let [_, mut data] = fixture.collect();
+        let temp = data
+            .roots
+            .iter_mut()
+            .find(|r| r.kind == RootKind::ClaudeTemp)
+            .unwrap();
+        temp.state = crate::model::RootState::Unreadable(fixture.path("temp"));
+        let plan = tested(&data, Request::Delete(&ids(&[A])));
+        assert!(plan.operations.is_empty());
+        assert!(
+            plan.blocked[0]
+                .reasons
+                .iter()
+                .any(|s| s.contains("temp folder"))
+        );
+    }
+
     #[test]
     fn claude_sessions_are_an_exact_list_of_files() {
         let fixture = Fixture::new();
@@ -2577,6 +2627,12 @@ pub mod tests {
         }
         #[cfg(not(windows))]
         {
+            #[cfg(target_os = "linux")]
+            for (suffix, ok) in [("/", true), ("//", false), ("/.", false)] {
+                let text = good.replace(&config(&known), &config(&format!("{known}{suffix}")));
+                let result = purge(&data, TESTED_CLAUDE[1], &text);
+                assert_eq!(result.blocked.is_empty(), ok, "{result:?}");
+            }
             let other = known.replace("my app", "My app");
             let text = fixture.dry_run(" and memory/", &[&config(&other)], "");
             blocked(&text, &format!("also remove the settings entry of {other}"));

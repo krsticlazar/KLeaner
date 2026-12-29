@@ -15,7 +15,6 @@ use crate::claude::folder_name;
 use serde_json::{Value, json};
 use std::{
     fs,
-    os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
@@ -264,6 +263,7 @@ impl Home {
     }
 }
 
+#[cfg(windows)]
 fn lower_drive(path: &str) -> String {
     path[..1].to_lowercase() + &path[1..]
 }
@@ -463,6 +463,7 @@ fn claude_leftover_parent_folder() {
 /// The settings, the prompts and the data folder have only `d:`, and the purge names `D:`.
 #[test]
 #[ignore]
+#[cfg(windows)]
 fn claude_leftover_lower_case_drive() {
     crate::version("claude");
     let home = Home::new(false);
@@ -486,6 +487,7 @@ fn claude_leftover_lower_case_drive() {
 /// The same with a session, and with everything recorded by `d:`.
 #[test]
 #[ignore]
+#[cfg(windows)]
 fn claude_executor_purges_a_project_with_a_lower_case_drive() {
     crate::version("claude");
     let home = Home::new(false);
@@ -506,8 +508,10 @@ fn claude_executor_purges_a_project_with_a_lower_case_drive() {
 
 #[test]
 #[ignore]
+#[cfg(windows)]
 fn claude_leftover_files_in_use() {
     crate::version("claude");
+    use std::os::windows::fs::OpenOptionsExt;
     // The file in use, and whether the project has a prompt.
     for (prompts, prompt, expected) in [
         (true, true, "Partial"),
@@ -588,4 +592,48 @@ fn claude_executor_purges_beside_a_similar_project_and_a_worktree() {
         let ids = case.projects.each_ref().map(|p| p.session.id.as_str());
         crate::assert_isolated(&case.sandbox, &settled(case.sandbox.root()), &ids);
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore]
+fn claude_leftover_files_in_use() {
+    let home = Home::new(false);
+    let folder = home.folder("open");
+    home.all(&folder);
+    for path in [
+        home.config(),
+        home.history(),
+        home.data(&folder).join("memory/MEMORY.md"),
+    ] {
+        std::thread::scope(|scope| {
+            let mut env = crate::claude_env("http://127.0.0.1:1");
+            env.retain(|(key, _)| *key != "CLAUDE_CODE_DISABLE_AUTO_MEMORY");
+            let (sandbox, target) = (&home.sandbox, folder.as_str());
+            let job = scope.spawn(move || {
+                executor::run(
+                    sandbox,
+                    Driver::Executor,
+                    "claude",
+                    &[target],
+                    Mode::Wait,
+                    &env,
+                )
+            });
+            while !executor::is_planned(&home.sandbox) {
+                assert!(!job.is_finished());
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            // Hold the current inode, after Claude has initialized settings.
+            let _held = fs::File::open(&path).unwrap();
+            let before = (home.shared(), fs::read(&path).unwrap());
+            executor::go(&home.sandbox);
+            let answer = job.join().unwrap();
+            answer.assert_all("Skipped", 1);
+            assert!(answer.results[0][2].contains("may be open"), "{answer:?}");
+            assert_eq!((home.shared(), fs::read(&path).unwrap()), before);
+        });
+    }
+    home.purges(&folder, &home.with_memory(&folder));
+    home.end();
 }
