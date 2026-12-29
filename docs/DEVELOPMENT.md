@@ -20,11 +20,15 @@ The debug executable is `target/debug/kleaner.exe` on Windows and `target/debug/
 
 All tests are expected to pass on both platforms.
 
+Run the Linux installer tests with `sh tests/install-linux.sh`. On Debian and Ubuntu, also run `dash tests/install-linux.sh dash`.
+
 ## Prepare the final release (step 4.6)
 
 Run `packaging/linux/build.sh` from the release commit. Check the printed commit ID against the intended tag. The script builds from a Git archive and writes the Linux files to `dist/VERSION/`. Use the generated `install.sh`, which points to that version's tag.
 
-The Linux checksum list is preliminary. Before publishing, combine the Windows executable and the Linux executable, `kleaner.png` and `install.sh` in **one** `SHA256SUMS.txt` using the exact release filenames. Verify all entries against the final files. The owner signs that combined list with the Ed25519 release key. Publish the list and its `SHA256SUMS.txt.minisig` signature alongside the files. Both updaters use this same signed list.
+The Linux checksum list is preliminary. On Linux, use plain `sha256sum` to create **one** `SHA256SUMS.txt` covering the Windows and Linux executables, `kleaner.png` and `install.sh` under their exact release filenames. Keep the default two spaces between each hash and filename and use LF line endings. The installer is stricter than the updaters and rejects `HASH *name` entries and Windows (CRLF) line endings.
+
+Verify all entries against the final files. The owner signs the combined list with the Ed25519 release key. Before publishing, run the release's `install.sh` against the final signed files with a disposable `HOME` and `minisign` installed. Confirm that signature verification, checksum checks and installation all succeed. Publish the list and its `SHA256SUMS.txt.minisig` signature alongside the files. Both updaters use this same signed list.
 
 ## Check Windows from Linux
 
