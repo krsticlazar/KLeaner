@@ -297,6 +297,32 @@ fn claude_leftover_parts() {
 
 #[test]
 #[ignore]
+fn claude_purge_empty_memory() {
+    crate::version("claude");
+    let home = Home::new(false);
+    let mock = Mock::start().unwrap();
+    for name in ["bare", "session", "missing"] {
+        let folder = home.folder(name);
+        home.entry(&folder);
+        if name != "bare" {
+            home.session(&mock, &folder);
+        }
+        if name == "missing" {
+            fs::remove_dir(&folder).unwrap();
+        }
+        let memory = home.data(&folder).join("memory");
+        fs::create_dir_all(&memory).unwrap();
+        assert!(fs::read_dir(&memory).unwrap().next().is_none());
+        let (answer, gone) = home.purge(&folder);
+        answer.assert_deleted(1);
+        assert!(gone.data.contains(&home.with_memory(&folder)[1]));
+        assert!(!home.data(&folder).exists());
+    }
+    home.end();
+}
+
+#[test]
+#[ignore]
 fn claude_leftover_after_deleted_sessions() {
     let home = Home::new(false);
     let mock = Mock::start().unwrap();

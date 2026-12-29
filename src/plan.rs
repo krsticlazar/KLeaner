@@ -1369,6 +1369,12 @@ fn purge(
         reasons.push("the dry run does not list the project's settings entry".into());
     }
     let mut memory_goes = false;
+    let mut empty_memory = None;
+    // Claude Code says nothing if the other project has no sessions.
+    let similar_project = projects.clone().chain(entries.clone()).find(|other| {
+        !is(other, path)
+            && same_folder_name(&folder_name(other), &name, data.case_sensitive_projects)
+    });
 
     let mut others: BTreeSet<String> = BTreeSet::new();
     // The dry run does not list a folder of which nothing goes.
@@ -1387,29 +1393,40 @@ fn purge(
         }
         if shared && goes {
             reasons.push("the dry run removes memory that another project shares".into());
-        } else if goes {
-            // Claude Code says nothing if the other project has no sessions.
-            let same_folder = |other: &&Path| {
-                !is(other, path)
-                    && same_folder_name(&folder_name(other), &name, data.case_sensitive_projects)
-            };
-            if let Some(other) = projects.clone().chain(entries.clone()).find(same_folder) {
-                reasons.push(format!(
-                    "the dry run removes memory that {} shares, because its name is similar",
-                    other.display()
-                ));
-            }
+        } else if goes && let Some(other) = similar_project {
+            reasons.push(format!(
+                "the dry run removes memory that {} shares, because its name is similar",
+                other.display()
+            ));
         }
+        let removes_folder = stays.is_none() && !shared && similar_project.is_none();
         let listed_sessions = data.projects.iter().flat_map(|project| &project.sessions);
         let unproven = listed_sessions.flat_map(|session| &session.kept);
         for entry in unproven.chain(&data.unassigned) {
             if entry.path == folder.join("memory") {
+                let memory = data.memories.iter().find(|m| m.path == entry.path);
+                // Claude Code omits an empty memory/ from the description but removes it
+                // with an unshared transcript folder. No memory files go in this case.
+                if !goes
+                    && removes_folder
+                    && let Some(memory) = memory
+                    && memory.complete
+                    && memory.files.is_empty()
+                    && memory.folders.len() == 1
+                {
+                    empty_memory = Some(&entry.path);
+                    folders.push(PlannedFolder {
+                        root: home.into(),
+                        path: entry.path.clone(),
+                    });
+                    continue;
+                }
                 has_memory = true;
                 if !goes {
                     kept.push(entry.clone());
                     continue;
                 }
-                match data.memories.iter().find(|m| m.path == entry.path) {
+                match memory {
                     Some(memory) if memory.complete => {
                         files.extend(memory.files.iter().map(|file| PlannedFile {
                             root: home.into(),
@@ -1531,6 +1548,12 @@ fn purge(
              my-app and my_app, also use the same one. KLeaner knows of no other here.",
             folder.join("memory").display()
         ),
+        None if let Some(path) = empty_memory => {
+            format!(
+                "The empty project memory folder {} is DELETED.",
+                path.display()
+            )
+        }
         None => {
             "Project memory is KEPT. If this is a Git repository, its subfolders and worktrees \
                  use the same memory."
@@ -2973,6 +2996,20 @@ pub mod tests {
         assert!(purge(&data, Some(ALL), &[], "").operations.is_empty());
         fs::remove_file(extra).unwrap();
 
+        fs::remove_file(folder.join("memory/MEMORY.md")).unwrap();
+        let [_, data] = fixture.collect();
+        let plan = purge(&data, Some(TRANSCRIPTS), &[], "");
+        assert_eq!(plan.blocked, []);
+        assert_eq!(plan.operations[0].folders[0].path, folder.join("memory"));
+        let plan = purge(&data, None, &[], "");
+        assert!(plan.operations[0].folders.is_empty());
+        assert!(
+            plan.operations[0]
+                .kept
+                .iter()
+                .any(|k| k.path == folder.join("memory"))
+        );
+
         // KLeaner deleted the sessions, and the empty folder stayed.
         fs::remove_dir_all(folder.join("memory")).unwrap();
         let [_, data] = fixture.collect();
@@ -3214,6 +3251,34 @@ pub mod tests {
         );
         crate::store::tests::remove_junction(&home);
         assert_eq!(plan().targets[0], None);
+    }
+
+    #[test]
+    fn shared_empty_memory_stays_even_if_only_settings_identify_the_other_project() {
+        let fixture = Fixture::new();
+        fixture.claude_project();
+        let memory = fixture.home("projects/p/memory");
+        fs::remove_file(memory.join("MEMORY.md")).unwrap();
+        let project = &fixture.path("my app");
+        fixture.settings(&[&settings_path(fixture.path("my-app").to_str().unwrap())]);
+        for sessions in [false, true] {
+            let mut note = String::new();
+            if sessions {
+                fixture.settings(&[]);
+                fixture.claude("other", C);
+                note = format!(
+                    "Sessions stay for a folder with a similar name: {}\n",
+                    fixture.path("other").display()
+                );
+            }
+            let [_, data] = fixture.collect();
+            let dry_run = DryRun::parse(&fixture.dry_run("", &[], &note), "");
+            let plan = tested(&data, Request::Purge { project, dry_run });
+            assert_eq!(plan.blocked, []);
+            let operation = &plan.operations[0];
+            assert!(operation.kept.iter().any(|entry| entry.path == memory));
+            assert!(!operation.folders.iter().any(|folder| folder.path == memory));
+        }
     }
 
     #[test]

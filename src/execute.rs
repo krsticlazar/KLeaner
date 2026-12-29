@@ -2642,6 +2642,30 @@ fn main() {
     }
 
     #[test]
+    fn a_purge_removes_the_empty_memory_folder_with_the_transcripts() {
+        let lab = purge_lab();
+        let memory = lab.fixture.home("projects/p/memory");
+        fs::remove_file(memory.join("MEMORY.md")).unwrap();
+        let text = lab.fixture.dry_run("", &[], "");
+        fs::write(lab.fixture.path("bin/plan"), text).unwrap();
+        nothing_after(&lab);
+        let plan = lab.purge(lab.dry_run());
+        let operation = &plan.operations[0];
+        assert!(operation.folders.iter().any(|folder| folder.path == memory));
+        assert!(!operation.kept.iter().any(|entry| entry.path == memory));
+        assert!(operation.memory.contains(memory.to_str().unwrap()));
+
+        // Even if the dry run stays the same, a new file invalidates the preview.
+        let file = memory.join("topic.md");
+        write(&file, "new");
+        assert_eq!(statuses(&lab.execute(&plan)), [Skipped]);
+        assert!(!lab.log().iter().any(|line| line.ends_with("--yes")));
+        fs::remove_file(file).unwrap();
+        let results = lab.execute(&plan);
+        assert_eq!(statuses(&results), [Deleted], "{results:?}");
+    }
+
+    #[test]
     fn a_purge_repeats_its_dry_run() {
         let lab = purge_lab();
         let upload = lab.fixture.home(&format!("uploads/{A}/a.png"));
