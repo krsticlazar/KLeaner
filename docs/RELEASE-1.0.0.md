@@ -41,7 +41,7 @@ Expect **OK for all three Linux files**. The Windows file can be absent. Only th
 
 ## Testing limits
 
-For Windows after the rename and platform split, only Rust type checking for the Windows GNU target has been done. The native MSVC build, tests and manual Windows checks are pending, including deletion, archiving and both purge cases. Earlier MASKL tests do not verify this build.
+For Windows after the rename and platform split, only Rust type checking for the Windows GNU target has been done. The native MSVC build, tests and manual Windows checks are pending, including deletion, archiving, three purge cases (empty memory, memory files and a project without sessions) and isolated updates (successful restart, checksum rejection and rollback). Earlier MASKL tests do not verify this build.
 
 Earlier Linux distribution checks covered installation, synthetic listings, blocked previews and removal in ten container images. Separate container tests used Codex 0.180.0 and Claude Code 2.1.358.
 

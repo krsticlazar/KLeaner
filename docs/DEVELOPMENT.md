@@ -24,13 +24,13 @@ Run the Linux installer tests with `sh tests/install-linux.sh`. On Debian and Ub
 
 ## Prepare a release
 
-Replace `COMMIT` below with the full hash to tag. Use clean checkouts of that same commit on both systems. Stop on any mismatch or failed check.
+Replace `COMMIT` below with the full hash to tag. Use clean checkouts of that same commit on both systems. Keep main at `COMMIT` until tagging. Record Windows results only in the GitHub release text. Stop on any mismatch or failed check.
 
 ### Build once on Windows
 
-Follow the [Windows kit](testing/WINDOWS.md) with native x64 MSVC. Check `git rev-parse HEAD` against `COMMIT`. From the repository root, the kit runs `cargo build --release --locked` with `CARGO_TARGET_DIR` set to `$base\target`. The result is `$base\target\release\kleaner.exe` (normally `target\release\kleaner.exe`). Keep the SHA-256 recorded at build time.
+Follow the [Windows kit](testing/WINDOWS.md) with native x64 MSVC. Stop if `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS` is set. Either can override the static CRT and DLL protection flags from `.cargo/config.toml`. Check `git rev-parse HEAD` against `COMMIT`. From the repository root, the kit runs `cargo build --release --locked` with `CARGO_TARGET_DIR` set to `$base\target`. The result is `$base\target\release\kleaner.exe` (normally `target\release\kleaner.exe`). Keep the SHA-256 recorded at build time.
 
-After the owner checks pass, close KLeaner. Replace `BUILD_SHA256` with the hash from the kit. In fresh PowerShell use the kit's actual test path and the drive letter of the shared **Data** disk (example `D:`). Adjust the example hand-over folder on both systems to match the agreed location on Data. Copy the tested bytes under the exact [updater filename](../src/update/mod.rs). Do not rebuild.
+Only after the entire agent suite (including isolated debug updates) passes may the owner start manual checks. After those pass, close KLeaner. Replace `BUILD_SHA256` with the hash from the kit. In fresh PowerShell use the kit's actual test path and the drive letter of the shared **Data** disk (example `D:`). Adjust the example hand-over folder on both systems to match the agreed location on Data. Copy the tested bytes under the exact [updater filename](../src/update/mod.rs). Do not rebuild.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -45,7 +45,7 @@ if ((Get-FileHash "$folder\$name" -Algorithm SHA256).Hash -ne $hash) { throw 'Co
 $hash.ToLowerInvariant()
 ```
 
-Keep the hash separately for Linux. Safely unmount Data or fully shut down Windows before accessing it on Linux.
+Keep the hash separately for Linux. Save work and run `shutdown /s /t 0` before mounting Data on Linux. Fast Startup can leave NTFS hibernated.
 
 ### Assemble on Linux
 
@@ -86,7 +86,7 @@ minisign -Vm SHA256SUMS.txt -x SHA256SUMS.txt.minisig -P RWQ/bVJ5HI7oe6XkZR2U4UU
 
 Before publishing, make a temporary copy of the generated `install.sh`. Change only `base` to the local release directory's `file://` URL and curl's `--proto` argument from `'=https'` to `'=file'`. Keep the release public key unchanged. Run the copy with a disposable `HOME` and `minisign` installed. Confirm that signature verification, checksum checks and installation all succeed.
 
-For the approved stable release, use tag `v1.0.0` on the tested commit. Update the published notes with the actual Windows results. Publish the four listed files alongside `SHA256SUMS.txt` and `SHA256SUMS.txt.minisig`. After publishing, set a fresh disposable `HOME` in the shell and run the installation command from the release notes unchanged once.
+For the approved stable release, use tag `v1.0.0` on the tested commit. Publish the four listed files alongside `SHA256SUMS.txt` and `SHA256SUMS.txt.minisig`. After publishing, set a fresh disposable `HOME` in the shell and run the installation command from the release notes unchanged once.
 
 ## Check Windows from Linux
 
