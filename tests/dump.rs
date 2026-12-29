@@ -149,7 +149,6 @@ fn listing(folder: &Path) -> Vec<(PathBuf, Vec<u8>)> {
 }
 
 /// Writes its arguments down, and answers only `--version`.
-#[cfg(windows)]
 const FAKE: &str = r#"
 use std::{env, fs, io::Write};
 fn main() {
@@ -165,7 +164,6 @@ fn main() {
 }
 "#;
 
-#[cfg(windows)]
 #[test]
 fn no_flag_can_do_more_than_plan() {
     let temp = tempfile::tempdir().unwrap();
@@ -174,13 +172,14 @@ fn no_flag_can_do_more_than_plan() {
         fs::create_dir_all(root.join(folder)).unwrap();
     }
     write(root, "fake.rs", FAKE);
+    let executable = |name: &str| root.join(format!("bin/{name}{}", std::env::consts::EXE_SUFFIX));
     let status = Command::new(option_env!("RUSTC").unwrap_or("rustc"))
         .args(["--edition", "2024", "-o"])
-        .args([root.join("bin/codex.exe"), root.join("fake.rs")])
+        .args([executable("codex"), root.join("fake.rs")])
         .status()
         .unwrap();
     assert!(status.success());
-    fs::copy(root.join("bin/codex.exe"), root.join("bin/claude.exe")).unwrap();
+    fs::copy(executable("codex"), executable("claude")).unwrap();
 
     let cwd = root.join("project");
     let header = serde_json::json!({"type": "session_meta", "payload": {"id": A, "cwd": cwd}});
@@ -241,6 +240,11 @@ fn no_flag_can_do_more_than_plan() {
         let (success, text) = plan(&[&["--plan"][..], &arguments].concat());
         assert!(
             success && text.contains("Nothing was archived or deleted"),
+            "{text}"
+        );
+        #[cfg(target_os = "linux")]
+        assert!(
+            text.contains(&format!("program: {}/bin/{}", root.display(), arguments[0])),
             "{text}"
         );
         // The PC that runs this can have a provider open, which only blocks the session.
