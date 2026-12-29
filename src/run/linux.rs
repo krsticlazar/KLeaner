@@ -32,11 +32,8 @@ pub fn neutral_folder() -> PathBuf {
 pub fn find(provider: Provider, folder: &Path) -> io::Result<Program> {
     let search = env::var_os("PATH").unwrap_or_default();
     let home = env::var_os("HOME").map(PathBuf::from);
-    let path = resolve(
-        provider,
-        search_dirs(&search, home.as_deref()),
-        &[&env::current_dir()?, folder],
-    )?;
+    // Absolute search paths remain valid even when launched from an install directory.
+    let path = resolve(provider, search_dirs(&search, home.as_deref()), &[folder])?;
     let version = version(provider, &path, folder);
     Ok(Program { path, version })
 }
@@ -492,6 +489,32 @@ mod tests {
         assert!(!can_resume(&mut unknown, claude_terminal));
         assert!(can_resume(&mut unknown, none));
         assert!(!unknown);
+    }
+
+    #[test]
+    fn absolute_install_directory_can_be_the_current_directory() {
+        if env::args().next().as_deref() == Some("lookup") {
+            let bin = env::current_dir().unwrap();
+            let program = find(Provider::Claude, &neutral_folder()).unwrap();
+            assert_eq!(program.path, bin.join("claude"));
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join(".local/bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::copy("/bin/true", bin.join("claude")).unwrap();
+        let status = Command::new(env::current_exe().unwrap())
+            .arg0("lookup")
+            .args([
+                "--exact",
+                "run::linux::tests::absolute_install_directory_can_be_the_current_directory",
+            ])
+            .current_dir(&bin)
+            .env("HOME", home.path())
+            .env("PATH", &bin)
+            .status()
+            .unwrap();
+        assert!(status.success());
     }
 
     #[test]

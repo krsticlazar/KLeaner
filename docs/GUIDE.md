@@ -47,7 +47,7 @@ KLeaner never edits Codex's files or databases. It runs Codex's own commands wit
 
 ### Where the data is
 
-- Sessions: `sessions` and `archived_sessions` in the Codex folder. That is `%USERPROFILE%\.codex`, or the folder in `CODEX_HOME`.
+- Sessions: `sessions` and `archived_sessions` in the Codex folder. The default is `%USERPROFILE%\.codex` on Windows and `~/.codex` on Linux. `CODEX_HOME` overrides it.
 - Databases: the `.sqlite` files in the same folder, or in the one that `sqlite_home`, `log_dir` or `CODEX_SQLITE_HOME` names.
 
 ### What a delete removes
@@ -75,7 +75,9 @@ Codex may keep memories that it made from a session. Whether it removes them was
 
 ### What is blocked
 
-- A session that is open, and every session while the ChatGPT or Codex desktop app or a Codex background server runs. Close the program that started the server, such as an editor. On Linux, interactive Codex can leave a server running after you exit. If the server is idle and no other program needs it, open System Monitor, match the server name and process ID shown by KLeaner, and choose End Process.
+- A session that is open, and every session while the ChatGPT or Codex desktop app or a Codex background server runs. Close the program that started the server, such as an editor. Only stop your own idle server after checking that no other program needs it. Match its name and process ID with the ones KLeaner shows.
+- On Windows, open Task Manager, find the server under Details and choose End task.
+- On Linux, interactive Codex can leave a server running after you exit. In System Monitor choose End Process, or run `kill PID` in a terminal, replacing `PID` with the process ID shown by KLeaner.
 - A session whose history another session, a fork, still uses. Delete the fork first.
 - A session for which the files and the databases disagree.
 
@@ -93,7 +95,11 @@ Claude Code has no documented command that deletes one local session. `claude rm
 
 ### Where the data is
 
-The Claude folder is `%USERPROFILE%\.claude`, or the folder in `CLAUDE_CONFIG_DIR`. Temporary files are in `%TEMP%\claude`, or in `claude` below the folder in `CLAUDE_CODE_TMPDIR`.
+The Claude folder defaults to `%USERPROFILE%\.claude` on Windows and `~/.claude` on Linux. `CLAUDE_CONFIG_DIR` overrides it. The paths below use Windows separators. On Linux use `/` in place of `\`.
+
+- Windows uses `%TEMP%\claude` for temporary files.
+- Linux uses `/tmp/claude-UID`, where UID is your numeric user ID. If `TMPDIR` is set, it replaces `/tmp`.
+- On either system, `CLAUDE_CODE_TMPDIR` takes precedence as the parent of the temporary folder. Start KLeaner with the same settings as Claude Code.
 
 ### What deleting a session removes
 
@@ -102,7 +108,7 @@ The Claude folder is `%USERPROFILE%\.claude`, or the folder in `CLAUDE_CONFIG_DI
 - `file-history\SESSION-ID` and `tasks\SESSION-ID`.
 - `debug\SESSION-ID.txt`.
 - `session-env\SESSION-ID`, if it is empty.
-- `%TEMP%\claude\HASH\SESSION-ID`.
+- `HASH\SESSION-ID` in Claude Code's temporary folder, if KLeaner can safely remove its contents.
 
 ### What a purge removes
 
@@ -130,6 +136,7 @@ Deleting sessions keeps project memory. If a deletion takes all sessions of a pr
 - `history.jsonl` keeps the full text of the prompts that you typed. Only a purge removes them.
 - The session ID can stay in `.claude.json`, `debug\latest` and `plugins\store`, and after a crash in `sessions` until Claude Code starts again.
 - A fork has its own copy of the conversation, which stays. It can lose the full text of large tool results, because only the source has those files.
+- On Linux, sessions with subagents leave symbolic links and the folder containing them in Claude Code's temporary folder. KLeaner leaves the links in place.
 - Pasted text, plans, shell snapshots and numbered scratch folders. KLeaner cannot tell which session made them.
 - Files with the session's ID in `uploads`, `image-cache` and `dev-mods`, and transcripts that Claude Code set aside, because no test proved whose they are.
 - A `session-env\SESSION-ID` folder that is not empty.
@@ -137,7 +144,7 @@ Deleting sessions keeps project memory. If a deletion takes all sessions of a pr
 
 ### What stays after a purge
 
-- The session's folder in `%TEMP%\claude`, with its scratch files and pasted images.
+- The session's folder in Claude Code's temporary folder, with its scratch files and pasted images.
 - `session-env\SESSION-ID`.
 - The session IDs in `plugins\store`.
 - Shell snapshots, pasted text and plans can stay.
@@ -255,7 +262,7 @@ Windows 11
 
 The tests ran on Windows 11 with the real programs, disposable sessions and a local stand-in for the model. The last full run was on 2026-12-24, with Codex 0.180.0 and Claude Code 2.1.358. Codex 0.179.0 passed the full run of 2026-12-23. Claude Code 2.1.355 passed the earlier tests of deletion and purge, not the last full run.
 
-Linux provider tests on 2026-12-29 used disposable sessions in rootless Podman with a local model stand-in.
+On Fedora 45 (x86-64), the window was checked on GNOME with Wayland and XWayland. Linux provider tests on 2026-12-29 used disposable sessions in rootless Podman with a local model stand-in.
 
 | Program | Oldest tested | Newest tested |
 | --- | --- | --- |
@@ -272,6 +279,8 @@ Linux provider tests on 2026-12-29 used disposable sessions in rootless Podman w
 - Chinese, Japanese and Korean text shows as boxes. KLeaner's fonts do not have these characters.
 - On Windows, KLeaner needs `claude.exe` or `codex.exe` on PATH. It also finds both when installed with npm on x64. The npm install of Claude Code was checked only with test files, not with a real install. Other layouts behind `claude.cmd` or `codex.cmd` are blocked, also when another install is later on PATH.
 - Any running Claude program blocks all Claude Code sessions. Close every window, and quit the desktop app fully.
+- On Linux, KLeaner looks for native `claude` and `codex` executables in absolute PATH entries, then in `~/.local/bin`, `~/bin`, `/usr/local/bin` and `/usr/bin`. It can follow the standard x64 npm Codex launcher to the native program. A broken or unsupported first install can block a later one.
+- Linux needs access to `/proc` to check for open sessions. If `hidepid` on that mount prevents the process check, all session changes stay blocked.
 - On Linux, process names can miss Electron apps started as `electron app.asar` and versioned Node.js executables such as `node22`. Close these programs before changing sessions.
 - A Node.js or Bun program blocks them too if it may be Claude Code: it has "claude" in its arguments, or they cannot be read. Close that program.
 - After you delete single sessions, `history.jsonl` still has their prompts, for both programs.
@@ -296,10 +305,11 @@ Linux provider tests on 2026-12-29 used disposable sessions in rootless Podman w
 
 ## Updates
 
-KLeaner was called MASKL through version 0.3.0. Replace 0.x copies by hand when 1.0.0 is available. They cannot verify releases signed with the new Ed25519 key (minisign key ID `7BE88E1C79526D3F`). Download KLeaner from the [Releases page](https://github.com/krsticlazar/KLeaner/releases).
+KLeaner was called MASKL through version 0.3.0. Replace 0.x copies by hand when 1.0.0 is available. They cannot verify releases signed with the new Ed25519 key (minisign key ID `7BE88E1C79526D3F`). There is no Linux release yet. Download the Windows release from the [Releases page](https://github.com/krsticlazar/KLeaner/releases).
 
 KLeaner asks GitHub once at each start whether there is a newer release. There is no setting to turn this off. Without a connection, or if anything goes wrong, KLeaner says nothing and works as usual. It does not ask again until the next start.
 
+- On Linux, update checks and downloads use bundled TLS root certificates. Certificates added to the system, such as a company proxy's certificate, are ignored. This can prevent updates through that proxy.
 - The check is one request to `api.github.com`. It sends the name and version of KLeaner, such as `kleaner/0.3.0`. As with every connection, GitHub sees your IP address. Nothing about you, your sessions or your projects is sent.
 - If there is a newer release, "Update available" appears at the top. Nothing is downloaded until you press "Update & restart".
 - An update downloads three files from the release on `github.com`, which sends the download on to GitHub's file servers: the program, a list of checksums and its signature.
@@ -312,13 +322,13 @@ KLeaner asks GitHub once at each start whether there is a newer release. There i
 
 ## Command line
 
-These print text. No command line option can delete. `--dump` changes nothing. `--plan` also runs `codex --version` or `claude --version`, and these programs may write files of their own: Codex can write small helper files to `tmp\arg0-windows` in its folder.
+These print text. No command line option can delete. `--dump` changes nothing. `--plan` also runs `codex --version` or `claude --version`, and these programs may write files of their own: on Windows, Codex can write small helper files to `tmp\arg0-windows` in its folder.
 
 - `kleaner --dump` lists the sessions without their names.
 - `kleaner --plan claude delete SESSION-ID` shows what a deletion would do. Run `kleaner --plan` to see the other forms.
 
 ## Build and license
 
-Build with Rust using `cargo build --release`. The executable is in `target/release/kleaner.exe`.
+Build with Rust using `cargo build --release`. The executable is `target/release/kleaner.exe` on Windows and `target/release/kleaner` on Linux.
 
 KLeaner is licensed under the MIT License. `THIRD-PARTY-NOTICES.txt` has the licenses of the code and fonts by others in the program. In KLeaner they are in Information, under "Third-party notices".

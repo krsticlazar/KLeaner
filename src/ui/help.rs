@@ -401,7 +401,12 @@ fn browser_command(url: &str) -> Option<std::process::Command> {
         return None;
     }
     let mut command = std::process::Command::new("xdg-open");
-    command.arg(url);
+    use std::process::Stdio;
+    command
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     Some(command)
 }
 
@@ -519,17 +524,23 @@ mod tests {
             .flat_map(|names| names.split(", "))
             .collect();
         // Cargo.lock does not say which packages are only for tests or other systems.
-        let tree = std::process::Command::new(env!("CARGO"))
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .args(["tree", "--locked", "--offline", "--edges", "normal"])
-            .args(["--target", "x86_64-pc-windows-msvc", "--prefix", "none"])
-            .output()
-            .unwrap();
-        assert!(tree.status.success(), "{tree:?}");
-        let tree = String::from_utf8(tree.stdout).unwrap();
-        let crates = tree.lines().filter_map(|line| line.split(' ').next());
-        let mut used: Vec<String> = crates.map(Into::into).collect();
-        assert!(used.len() > 100, "{used:?}");
+        // sctk-adwaita embeds this fallback font for Wayland title bars.
+        let mut used = vec![String::from("Cantarell-Regular.ttf")];
+        for target in ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"] {
+            let tree = std::process::Command::new(env!("CARGO"))
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .args(["tree", "--locked", "--offline", "--edges", "normal"])
+                .args(["--target", target, "--prefix", "none"])
+                .output()
+                .unwrap();
+            assert!(tree.status.success(), "{target}: {tree:?}");
+            let tree = String::from_utf8(tree.stdout).unwrap();
+            assert!(tree.lines().count() > 100, "{target}: {tree}");
+            used.extend(
+                tree.lines()
+                    .filter_map(|line| line.split_once(' ').map(|(name, _)| name.to_owned())),
+            );
+        }
         let fonts = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/fonts");
         for file in std::fs::read_dir(fonts).unwrap() {
             let name = file.unwrap().file_name().into_string().unwrap();

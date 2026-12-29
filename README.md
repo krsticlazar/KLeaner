@@ -1,6 +1,6 @@
 # KLeaner
 
-A free, open-source Windows desktop app that lists and permanently deletes local OpenAI Codex and Claude Code sessions. It can also archive Codex sessions.
+A free, open-source desktop app for Windows and Linux that lists and permanently deletes local OpenAI Codex and Claude Code sessions. It can also archive Codex sessions.
 
 [![Rust](https://img.shields.io/badge/Built_with-Rust-000000?logo=rust)](https://www.rust-lang.org/)
 [![Windows](https://img.shields.io/badge/Platform-Windows-0078D4)](https://www.microsoft.com/windows/)
@@ -10,7 +10,7 @@ A free, open-source Windows desktop app that lists and permanently deletes local
 
 ![Illustration of KLeaner: select sessions, confirm the deletion, see the result](docs/images/hero.png)
 
-## Download
+## Download for Windows
 
 KLeaner was called MASKL through version 0.3.0. Replace 0.x copies by hand when 1.0.0 is available. They cannot verify releases signed with the new Ed25519 key (minisign key ID `7BE88E1C79526D3F`).
 
@@ -23,6 +23,15 @@ The public key for verifying `SHA256SUMS.txt.minisig` against `SHA256SUMS.txt` i
 3. Start it. There is no installer.
 
 Windows SmartScreen can show a warning, because KLeaner has no code signing certificate. The release notes explain how to compare the checksum first.
+
+## Linux
+
+There is no Linux release yet. [Build from source](docs/DEVELOPMENT.md#build-and-test) on x86-64 Linux. The window was checked on Fedora 45 with GNOME on Wayland and XWayland. A local build may need the same glibc version as the build machine.
+
+- Codex stores sessions in `~/.codex/sessions` and `~/.codex/archived_sessions`. Claude Code uses `~/.claude/projects`, `~/.claude.json` and `/tmp/claude-UID`, where UID is your numeric user ID. Use the same environment overrides as your provider.
+- Use native executables on an absolute PATH. KLeaner also checks `~/.local/bin`, `~/bin`, `/usr/local/bin` and `/usr/bin`. It recognizes the standard x64 npm launcher for Codex.
+- Session changes require access to process information in `/proc`. A restricted mount with `hidepid` can block all changes. Close providers that might be using the same files outside the visible process list.
+- Linux provider tests used Codex 0.180.0 and Claude Code 2.1.358 in rootless Podman. On Windows 11, tested versions range from Codex 0.179.0 to 0.180.0 and Claude Code 2.1.355 to 2.1.358. See the [test history and limits](docs/GUIDE.md#tested-versions).
 
 ## How it works
 

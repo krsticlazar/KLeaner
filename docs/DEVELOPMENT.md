@@ -62,7 +62,7 @@ With Codex 0.180.0, isolated Linux runs of `delete --force` and `archive` on moc
 
 ### Real provider tests
 
-The ordinary suite uses fixtures. For the eight ignored Linux cases run `tests/providers-linux.sh` from the repository root. To select a case, append its exact name, for example `linux::codex_busy`. The helper test `common::process::invoke` is internal. Running the real tests directly on the host fails the isolation check.
+The ordinary suite uses fixtures. For the 57 container cases on Linux run `tests/providers-linux.sh` from the repository root. To select a case, append its exact name, for example `linux::codex_busy`. The helper test `common::process::invoke` is internal. Running the real tests directly on the host fails the isolation check.
 
 The script targets x86-64 Linux with glibc libraries under `/lib64` (tested on Fedora 45). It needs rootless Podman with CPU limits, Python 3, Bash, the Cargo dependencies cached locally and both native programs on PATH. It resolves the supported npm Codex launcher to its native binary. It builds offline and assembles a minimal temporary root filesystem from Bash and local libraries. No image pull or login is needed.
 
