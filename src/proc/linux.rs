@@ -217,19 +217,14 @@ pub(crate) struct OpenFiles(HashSet<(u64, u64)>);
 
 impl OpenFiles {
     pub(crate) fn read() -> io::Result<Self> {
-        Self::scan(Path::new("/proc"), false)
+        Self::scan(Path::new("/proc"))
     }
 
     pub(crate) fn contains(&self, file: &fs::Metadata) -> bool {
         self.0.contains(&(file.dev(), file.ino()))
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn for_deletion() -> io::Result<Self> {
-        Self::scan(Path::new("/proc"), true)
-    }
-
-    fn scan(root: &Path, strict: bool) -> io::Result<Self> {
+    fn scan(root: &Path) -> io::Result<Self> {
         let mut files = Self(HashSet::new());
         let mut saw_self = false;
         for entry in fs::read_dir(root)? {
@@ -247,9 +242,9 @@ impl OpenFiles {
                     return Ok(None);
                 };
                 if let Err(error) = files.descriptors(&dir) {
-                    if strict {
-                        return Err(error);
-                    }
+                    // systemd --user and (sd-pam) can hide their descriptors.
+                    // Require readable comm and argv[0] and rule out providers
+                    // and script runtimes before accepting that exception.
                     let p = identity(&dir, pid, start)?;
                     if p.name.is_empty()
                         || p.is_claude()
@@ -648,10 +643,8 @@ mod tests {
         };
         processes.set_codex_states(Some(home), &mut inventory);
         assert_eq!(inventory.sessions[0].state, RunState::Unknown);
-        // A restricted /proc can also block the strict scan.
-        if let Ok(open) = OpenFiles::for_deletion() {
-            assert!(open.contains(&file.metadata().unwrap()));
-        }
+        let open = OpenFiles::read().expect("the production scan must work on the host");
+        assert!(open.contains(&file.metadata().unwrap()));
         file.unlock().unwrap();
         processes.set_codex_states(Some(home), &mut inventory);
         assert_eq!(inventory.sessions[0].state, RunState::Unknown);
@@ -677,6 +670,7 @@ mod tests {
     fn unreadable_descriptors_require_a_harmless_identity() {
         for (name, arg, safe) in [
             ("systemd", "/usr/lib/systemd/systemd", true),
+            ("(sd-pam)", "(sd-pam)", true),
             ("codex", "other", false),
             ("other", "/bin/claude", false),
             ("other", "/bin/chatgpt", false),
@@ -687,11 +681,10 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let root = tmp.path();
             fixture(root, name, "/bin/other", arg);
-            assert_eq!(OpenFiles::scan(root, false).is_ok(), safe);
-            assert!(OpenFiles::scan(root, true).is_err());
+            assert_eq!(OpenFiles::scan(root).is_ok(), safe);
             if safe {
                 fs::remove_file(root.join(std::process::id().to_string()).join("cmdline")).unwrap();
-                assert!(OpenFiles::scan(root, false).is_err());
+                assert!(OpenFiles::scan(root).is_err());
             }
         }
     }
@@ -747,9 +740,7 @@ mod tests {
                 sessions: ["a", "b"].map(|s| Session::new(s.into())).into(),
                 ..Inventory::default()
             };
-            p.codex_states(&root, Some(&home), &mut inv, || {
-                OpenFiles::scan(&root, false)
-            });
+            p.codex_states(&root, Some(&home), &mut inv, || OpenFiles::scan(&root));
             inv.sessions.iter().map(|s| s.state).collect::<Vec<_>>()
         };
         assert_eq!(read(&Processes(None)), [Unknown; 2]);

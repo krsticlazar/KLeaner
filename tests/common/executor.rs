@@ -256,8 +256,6 @@ fn executor_process() {
         let access = Access {
             env: &lookup,
             processes: &processes,
-            #[cfg(target_os = "linux")]
-            scan: crate::proc::linux::OpenFiles::for_deletion,
             find: &find,
             folder: &folder,
             timeout,

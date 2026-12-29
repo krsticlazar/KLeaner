@@ -1505,7 +1505,6 @@ fn purge(
             "{} can still name the project",
             home.join("backups").display()
         ),
-        #[cfg(not(target_os = "linux"))]
         format!(
             "Claude Code adds two empty files per session to {}",
             home.join("state").join("deleted-transcripts").display()
@@ -2563,6 +2562,8 @@ pub mod tests {
         // The dry run does not mention these.
         for stays in [
             "x.output",
+            "deleted-transcripts",
+            "two empty files per session",
             "session-env",
             "pasted text, plans and shell snapshots can stay",
             "usage-data",

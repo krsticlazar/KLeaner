@@ -208,17 +208,27 @@ pub fn run(
             truncated: false,
         };
     }
-    let output = launch(program, args, folder, timeout, limit);
-    *uncertain = matches!(output.outcome, Outcome::TimedOut);
-    output
+    launch_guarded(program, args, folder, timeout, limit, &mut uncertain)
 }
 
+#[cfg(test)]
 pub(super) fn launch(
     program: &Path,
     args: &[impl AsRef<OsStr>],
     folder: &Path,
     timeout: Duration,
     limit: usize,
+) -> Output {
+    launch_guarded(program, args, folder, timeout, limit, &mut false)
+}
+
+fn launch_guarded(
+    program: &Path,
+    args: &[impl AsRef<OsStr>],
+    folder: &Path,
+    timeout: Duration,
+    limit: usize,
+    uncertain: &mut bool,
 ) -> Output {
     let start = || -> io::Result<_> {
         if !program.is_absolute() || !folder.is_absolute() {
@@ -269,19 +279,31 @@ pub(super) fn launch(
         socket.read_to_end(&mut bytes)?;
         Ok(serde_json::from_slice(&bytes)?)
     };
+    // Once the request might reach the supervisor, require a definite reply.
+    *uncertain = true;
     let reply = exchange();
     drop(socket);
     if !supervisor.wait().is_ok_and(|status| status.success()) {
         return empty(Outcome::TimedOut);
     }
     match reply {
-        Ok(Ok(report)) => Output {
-            outcome: report.outcome(),
-            stdout: report.stdout,
-            stderr: report.stderr,
-            truncated: report.truncated,
-        },
-        Ok(Err(error)) => empty(Outcome::NotStarted(io::Error::other(error))),
+        Ok(Ok(report)) => {
+            let outcome = report.outcome();
+            // A stopped version probe cannot have changed session data.
+            // A timed-out mutating command can, even after its tree exits.
+            let version = args.len() == 1 && args[0].as_ref() == OsStr::new("--version");
+            *uncertain = matches!(outcome, Outcome::TimedOut) && !(version && report.stopped);
+            Output {
+                outcome,
+                stdout: report.stdout,
+                stderr: report.stderr,
+                truncated: report.truncated,
+            }
+        }
+        Ok(Err(error)) => {
+            *uncertain = false;
+            empty(Outcome::NotStarted(io::Error::other(error)))
+        }
         Err(_) => empty(Outcome::TimedOut),
     }
 }
@@ -564,6 +586,28 @@ mod tests {
         fs::remove_file(&target).unwrap();
         symlink(work.join("claude"), &target).unwrap();
         assert!(claude().is_err());
+    }
+
+    #[test]
+    fn timed_out_version_probe_with_confirmed_cleanup_does_not_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = super::super::tests::build(
+            dir.path(),
+            "fn main() { std::thread::sleep(std::time::Duration::from_secs(30)); }",
+        );
+        for (arg, blocked) in [("--version", false), ("delete", true)] {
+            let mut uncertain = false;
+            let output = launch_guarded(
+                &program,
+                &[arg],
+                dir.path(),
+                Duration::ZERO,
+                100,
+                &mut uncertain,
+            );
+            assert!(matches!(output.outcome, Outcome::TimedOut));
+            assert_eq!(uncertain, blocked);
+        }
     }
 
     #[test]

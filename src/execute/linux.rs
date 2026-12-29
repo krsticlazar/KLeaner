@@ -15,9 +15,16 @@ pub(super) fn how_to_finish(project: &Path) -> String {
 // Take a new process list even if the last inventory was made moments ago.
 // Bracket the descriptor scan with metadata reads so a replacement cannot
 // inherit the old inode's closed state.
-pub type Scan = fn() -> io::Result<OpenFiles>;
-
 pub(super) fn closed(
+    processes: Processes,
+    files: &[PlannedFile],
+    codex: Option<(&Path, &[plan::PlannedSession])>,
+    shared: &[PathBuf],
+) -> Result<(), String> {
+    check_closed(OpenFiles::read, processes, files, codex, shared)
+}
+
+fn check_closed(
     scan: impl FnOnce() -> io::Result<OpenFiles>,
     processes: Processes,
     files: &[PlannedFile],
@@ -75,14 +82,12 @@ fn shell_quotes() {
 }
 
 pub(super) fn codex_closed(
-    scan: Scan,
     processes: Processes,
     operation: &Operation,
     roots: &[Root],
 ) -> Result<(), String> {
     let home = ready_root(roots, RootKind::CodexHome).ok_or("cannot locate Codex home")?;
     closed(
-        scan,
         processes,
         &operation.files,
         Some((home, &operation.sessions)),
@@ -112,13 +117,12 @@ pub(super) fn shared_paths(roots: &[Root]) -> Result<Vec<PathBuf>, String> {
 }
 
 pub(super) fn purge_closed(
-    scan: Scan,
     processes: Processes,
     operation: &Operation,
     roots: &[Root],
 ) -> Result<(), String> {
     let shared = shared_paths(roots)?;
-    closed(scan, processes, &operation.files, None, &shared)?;
+    closed(processes, &operation.files, None, &shared)?;
     check_paths(&operation.files, &operation.folders)
 }
 
@@ -139,7 +143,7 @@ fn scan_failure_or_replacement_blocks_the_item() {
     };
     let files = [planned];
     assert!(
-        closed(
+        check_closed(
             || Err(io::ErrorKind::PermissionDenied.into()),
             none(),
             &files,
@@ -157,7 +161,7 @@ fn scan_failure_or_replacement_blocks_the_item() {
         Ok(open)
     };
     assert!(
-        closed(replace, none(), &files, None, &[])
+        check_closed(replace, none(), &files, None, &[])
             .unwrap_err()
             .contains("changed")
     );

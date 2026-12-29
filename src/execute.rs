@@ -42,8 +42,6 @@ const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 pub struct Access<'a> {
     /// The programs inherit the environment of this process, so it must be the same one.
     pub env: Env<'a>,
-    #[cfg(all(test, target_os = "linux"))]
-    pub scan: linux::Scan,
     pub processes: &'a dyn Fn() -> Processes,
     /// Finds the provider's program and its version, see `run::find`.
     pub find: &'a dyn Fn() -> io::Result<Program>,
@@ -53,20 +51,6 @@ pub struct Access<'a> {
     /// Called before each operation with the results so far, which the last check can still change.
     /// `false` stops the batch, and the rest is skipped.
     pub proceed: &'a dyn Fn(&[ItemResult]) -> bool,
-}
-
-#[cfg(target_os = "linux")]
-impl Access<'_> {
-    fn scan(&self) -> linux::Scan {
-        #[cfg(test)]
-        {
-            self.scan
-        }
-        #[cfg(not(test))]
-        {
-            crate::proc::linux::OpenFiles::for_deletion
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -589,12 +573,8 @@ impl Executor<'_> {
             #[cfg(windows)]
             let _ = fresh;
             #[cfg(target_os = "linux")]
-            if let Err(reason) = linux::codex_closed(
-                access.scan(),
-                (access.processes)(),
-                &fresh,
-                &self.plan.roots,
-            ) {
+            if let Err(reason) = linux::codex_closed((access.processes)(), &fresh, &self.plan.roots)
+            {
                 if at == 0 {
                     return Done::untouched(Status::Skipped, reason);
                 }
@@ -665,12 +645,7 @@ impl Executor<'_> {
         };
         let access = self.access;
         #[cfg(target_os = "linux")]
-        if let Err(reason) = linux::codex_closed(
-            access.scan(),
-            (access.processes)(),
-            operation,
-            &before.roots,
-        ) {
+        if let Err(reason) = linux::codex_closed((access.processes)(), operation, &before.roots) {
             return Done::untouched(Status::Skipped, reason);
         }
         let output = run::run(
@@ -691,15 +666,9 @@ impl Executor<'_> {
         if let Err(reason) = checked {
             return Done::untouched(Status::Skipped, reason);
         }
-        let failure = remove(
-            &operation.files,
-            &operation.folders,
-            self.access.processes,
-            #[cfg(target_os = "linux")]
-            self.access.scan(),
-        )
-        .err()
-        .map(|reason| (Status::Failed, reason));
+        let failure = remove(&operation.files, &operation.folders, self.access.processes)
+            .err()
+            .map(|reason| (Status::Failed, reason));
         let left = remaining(operation);
         let total = operation.files.len() + operation.folders.len();
         let gone = total - left.len();
@@ -715,9 +684,9 @@ impl Executor<'_> {
         // Even a dry run can replace the settings file. Check the shared
         // files before that happens and check again just before --yes.
         #[cfg(target_os = "linux")]
-        if let Err(reason) = linux::shared_paths(&self.plan.roots).and_then(|shared| {
-            linux::closed(access.scan(), (access.processes)(), &[], None, &shared)
-        }) {
+        if let Err(reason) = linux::shared_paths(&self.plan.roots)
+            .and_then(|shared| linux::closed((access.processes)(), &[], None, &shared))
+        {
             return skipped(reason);
         }
         let program = match self.find() {
@@ -740,12 +709,7 @@ impl Executor<'_> {
             Err(reason) => return skipped(reason),
         };
         #[cfg(target_os = "linux")]
-        if let Err(reason) = linux::purge_closed(
-            access.scan(),
-            (access.processes)(),
-            operation,
-            &before.roots,
-        ) {
+        if let Err(reason) = linux::purge_closed((access.processes)(), operation, &before.roots) {
             return skipped(reason);
         }
         #[cfg(windows)]
@@ -947,14 +911,13 @@ fn remove(
     files: &[PlannedFile],
     folders: &[PlannedFolder],
     processes: &dyn Fn() -> Processes,
-    #[cfg(target_os = "linux")] scan: linux::Scan,
 ) -> Result<(), String> {
     for (at, file) in files.iter().enumerate() {
         // The last file is the transcript. It stays if Claude Code was started in the meantime or
         // anything appeared in the session's folders.
         let last = at + 1 == files.len();
         #[cfg(target_os = "linux")]
-        linux::closed(scan, processes(), &files[at..], None, &[])?;
+        linux::closed(processes(), &files[at..], None, &[])?;
         #[cfg(windows)]
         if last && let Some(reason) = processes().claude_running() {
             return Err(reason.into());
@@ -966,7 +929,7 @@ fn remove(
     }
     for folder in folders {
         #[cfg(target_os = "linux")]
-        linux::closed(scan, processes(), &[], None, &[])?;
+        linux::closed(processes(), &[], None, &[])?;
         check_paths(&[], slice::from_ref(folder))?;
         // Works only on an empty folder.
         fs::remove_dir(&folder.path)
@@ -1450,6 +1413,19 @@ fn main() {
         fn new() -> Self {
             let fixture = Fixture::new();
             fs::create_dir(fixture.path("bin")).unwrap();
+            // Compile once, but give each fixture its own disposable executable.
+            static PROGRAM: OnceLock<Vec<u8>> = OnceLock::new();
+            let path = fixture.path("bin/claude.exe");
+            let bytes = PROGRAM.get_or_init(|| {
+                let dir = tempfile::tempdir().unwrap();
+                fs::read(build(dir.path(), FAKE)).unwrap()
+            });
+            fs::write(&path, bytes).unwrap();
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            }
             Self {
                 fixture,
                 processes: Cell::new(none),
@@ -1516,17 +1492,8 @@ fn main() {
         }
 
         pub fn program(&self) -> Program {
-            // One for all: Windows checks each new program file, and all other starts wait.
-            static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
-            let program = PROGRAM.get_or_init(|| {
-                let folder = std::env::current_exe()
-                    .unwrap()
-                    .with_file_name(format!("fake-{}", std::process::id()));
-                fs::create_dir_all(&folder).unwrap();
-                build(&folder, FAKE)
-            });
             Program {
-                path: program.clone(),
+                path: self.fixture.path("bin/claude.exe"),
                 version: Some(self.version.get()),
             }
         }
@@ -1551,8 +1518,6 @@ fn main() {
             let access = Access {
                 env: &self.fixture.env(),
                 processes: &processes,
-                #[cfg(target_os = "linux")]
-                scan: crate::proc::linux::OpenFiles::read,
                 find: &find,
                 folder: &self.fixture.path("bin"),
                 timeout: self.timeout,
@@ -2475,14 +2440,7 @@ fn main() {
         let operation = &plan.operations[0];
         let late = lab.fixture.home(&format!("tasks/{A}/late.json"));
         write(&late, "x");
-        let error = remove(
-            &operation.files,
-            &operation.folders,
-            &none,
-            #[cfg(target_os = "linux")]
-            crate::proc::linux::OpenFiles::read,
-        )
-        .unwrap_err();
+        let error = remove(&operation.files, &operation.folders, &none).unwrap_err();
         assert!(error.contains("late.json is not in the plan"), "{error}");
         let transcript = &operation.files.last().unwrap().file.path;
         assert_eq!(remaining(operation).len(), 1 + operation.folders.len());
@@ -2497,14 +2455,7 @@ fn main() {
         let transcript = &operation.files.last().unwrap().file.path;
         let grown = fs::read_to_string(transcript).unwrap() + "more";
         write(transcript, &grown);
-        let error = remove(
-            &operation.files,
-            &operation.folders,
-            &none,
-            #[cfg(target_os = "linux")]
-            crate::proc::linux::OpenFiles::read,
-        )
-        .unwrap_err();
+        let error = remove(&operation.files, &operation.folders, &none).unwrap_err();
         assert!(error.contains("has changed"), "{error}");
         assert_eq!(fs::read_to_string(transcript).unwrap(), grown);
     }
