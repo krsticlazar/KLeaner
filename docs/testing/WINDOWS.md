@@ -1,6 +1,6 @@
 # Windows test kit
 
-**Agent scope ends after the isolated console checks. Never delete, purge, archive or unarchive any real session, including throwaways.** Use only disposable sessions in disposable provider folders and disposable projects. Never copy real profiles, settings or transcripts. Skip a check if isolation is uncertain.
+**Agent scope ends after the isolated console checks. Never delete, purge, archive or unarchive any real session, including throwaways.** Use only disposable sessions in disposable provider folders and disposable projects. The agent must never copy real profiles, settings or transcripts. Skip a check if isolation is uncertain.
 
 ## Paste into one Codex session
 
@@ -102,7 +102,11 @@ For the synthetic checks, open `powershell.exe -NoProfile`, set `$base` below to
 
 **Do these by hand. Never delegate them to the agent.** Close the synthetic window and shell first.
 
-1. **Back up before testing.** Close KLeaner, both CLIs and all agents. With nothing using the data, copy the complete `%USERPROFILE%\.codex` and `%USERPROFILE%\.claude` folders and `%USERPROFILE%\.claude.json` (if present) into a new private, unsynced local folder such as `%LOCALAPPDATA%\KLeaner-backup-20261229`. Include any custom homes and separate database or log folders [listed below](#where-kleaner-looks). Record original paths and verify the copies. Stop if any location is uncertain or a copy fails. **The backup contains login credentials and conversations. Keep it private and delete it once testing and any recovery are complete.**
+In normal PowerShell, compare `codex --version` and `claude --version` with the [tested ranges](../GUIDE.md#tested-versions). KLeaner asks you to accept newer versions and blocks older or unknown ones.
+
+1. **Back up before testing.** Close KLeaner, both CLIs and all agents. From the build's `target\release` folder in normal PowerShell, run `.\kleaner.exe --dump | Out-Host`. Read the `root` lines to locate the actual data. This read-only inventory prints private paths. **Never paste it to the agent.**
+
+   With nothing using the data, copy the complete `%USERPROFILE%\.codex` and `%USERPROFILE%\.claude` folders and `%USERPROFILE%\.claude.json` (if present) into a new private, unsynced local folder such as `%LOCALAPPDATA%\KLeaner-backup-20261229`. Include any custom homes and separate database or log folders [listed below](#where-kleaner-looks). Record original paths. Compare file counts and total **Size** in Explorer Properties for each source and copy. Stop on uncertain paths, copy errors or mismatches. This backup excludes `%TEMP%\claude`, where KLeaner also removes the session's temporary folder. **The backup contains login credentials and conversations. Keep it private and delete it once testing and any recovery are complete.**
 2. In a normal terminal with your usual CLI settings, create three fresh, empty sibling folders outside any repository, for example `C:\KL-Codex-71`, `C:\KL-Claude-82` and `C:\KL-Purge-93`. Choose new suffixes if previously used. Keep them free of links, shared memory, worktrees and nested projects. Start the first two CLIs in separate terminals and save the third for step 3. In each folder start the indicated CLI and send just the matching prompt. Wait for the reply. Use a fresh session each time.
 
    | Folder | CLI | Prompt |
@@ -117,7 +121,7 @@ For the synthetic checks, open `powershell.exe -NoProfile`, set `$base` below to
    - [ ] On **Claude Code**, select only the session in `KL-Claude-82` and **Delete**. Project memory should stay.
    - [ ] On **Claude Code**, select only the entire `KL-Purge-93` project with its one test session. Use **Purge** only if it has no shared memory or worktrees. Review the extra confirmation for memory, prompts including those from subfolders, and the project's settings entry. The project folder itself should remain.
 
-**If you need to restore**, close KLeaner, both CLIs and all agents. Move the current folders and file aside privately, including separate database folders and all SQLite sidecars. Copy the backup back to its original paths without merging. This rolls back newer changes. Verify your sessions before deleting the private copies. See [Backup and restore](../GUIDE.md#backup-and-restore) for limitations, including untested recovery after Purge.
+**Recovery.** Close KLeaner, both CLIs and all agents. Try [Bring back one session](../GUIDE.md#bring-back-one-session) first. A full rollback is a last resort **because it loses everything newer in the restored locations**. Move the current folders and file aside privately, including separate database folders and all SQLite sidecars. Copy the backup to the original paths without merging. Verify your sessions before deleting private copies. Recovery after Purge is untested.
 
 ### Update check
 
