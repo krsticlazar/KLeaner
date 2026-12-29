@@ -33,6 +33,28 @@ There is no Linux release yet. [Build from source](docs/DEVELOPMENT.md#build-and
 - Session changes require access to process information in `/proc`. A restricted mount with `hidepid` can block all changes. Close providers that might be using the same files outside the visible process list.
 - Linux provider tests used Codex 0.180.0 and Claude Code 2.1.358 in rootless Podman. On Windows 11, tested versions range from Codex 0.179.0 to 0.180.0 and Claude Code 2.1.355 to 2.1.358. See the [test history and limits](docs/GUIDE.md#tested-versions).
 
+### Installing a future Linux release
+
+The one-command install will work **only after a normal release includes Linux files**. It requires x86-64 Linux with glibc 2.28 or newer and curl. For a pre-release, use the tagged installer URL in its release notes.
+
+```sh
+curl -fsSL https://github.com/krsticlazar/KLeaner/releases/latest/download/install.sh | sh
+```
+
+The installer checks SHA-256 for the program and icon. Checksums from the same download site can detect damage but cannot establish who published the files. If `minisign` is installed, the installer also requires a valid signature on the checksum list. The command above runs the installer itself before those checks.
+
+It installs `~/.local/bin/kleaner`, `~/.local/share/applications/kleaner.desktop` and `~/.local/share/icons/hicolor/256x256/apps/kleaner.png`. The Linux updater replaces the executable at its current path, so the installed name stays `kleaner` across versions. No sudo or shell configuration changes are needed. To remove these three files and keep session data, download the same release's installer and run `sh install.sh --uninstall`.
+
+For a manual install, download `kleaner-VERSION-linux-x86_64`, `SHA256SUMS.txt` and `SHA256SUMS.txt.minisig` from the same release into an empty folder. In that folder, replace `VERSION` with the release number without the leading `v`. Run the commands in order and stop if any check fails.
+
+```sh
+minisign -Vm SHA256SUMS.txt -x SHA256SUMS.txt.minisig -P RWQ/bVJ5HI7oe6XkZR2U4UUv1tknoyayc5GSJPnbisxI0O+IyLmfXMFT &&
+    sha256sum --check --ignore-missing SHA256SUMS.txt &&
+    install -Dm755 kleaner-VERSION-linux-x86_64 "$HOME/.local/bin/kleaner"
+```
+
+This installs just the executable. Remove it by hand to uninstall.
+
 ## How it works
 
 The pictures show made-up data.
