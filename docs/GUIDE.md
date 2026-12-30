@@ -166,7 +166,7 @@ Deleting sessions keeps project memory files. After deleting all sessions of a p
 - Old copies of `.claude.json` in `backups`, which can name the project.
 - Two empty files per session, which Claude Code adds to `state\deleted-transcripts`.
 - Debug logs of other sessions, which can name the project.
-- Claude Code can leave prompts under another path or spelling and last-session references in other projects’ settings. KLeaner checks the project spellings known to the preview and reports remaining effects it can verify.
+- Claude Code can leave prompts under another path or spelling and last-session references in other projects’ settings. KLeaner checks the project spellings known to the preview and reports remaining effects it can verify. It does not check other spellings or other projects’ last-session references, so the result does not list them.
 - If `history.jsonl` or `.claude.json` is in use, a part can stay. Review the result and resolve the access problem before checking the bounded remainder.
 
 ### What is blocked
