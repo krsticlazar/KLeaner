@@ -1,24 +1,17 @@
-//! Ownership and byte ranges in the shared provider files. No prompt or settings value is reported.
+//! Bounded, strict parsing for read-only checks of provider data.
 
-use crate::model::is_session_id;
 use serde::{
     Deserialize, Deserializer,
     de::{self, MapAccess, Visitor},
 };
 use serde_json::value::RawValue;
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     fmt,
-    io::{self, BufRead, BufReader, Read},
-    ops::Range,
+    io::{self, Read},
 };
 
-#[cfg(any(target_os = "linux", test))]
-use std::{io::Write, path::Path};
-
 const LIMIT: usize = 8 * 1024 * 1024;
-const MAX_RECORDS: usize = 1_000_000;
 pub(crate) type Fingerprint = [u8; 32];
 
 pub(crate) fn invalid() -> io::Error {
@@ -28,7 +21,7 @@ pub(crate) fn invalid() -> io::Error {
     )
 }
 
-/// An object with unique decoded member names. Borrow raw values so the exact bytes survive.
+/// An object with unique decoded member names, including keys in nested values.
 struct Fields<'a>(Vec<(String, &'a RawValue)>);
 
 impl<'de> Deserialize<'de> for Fields<'de> {
@@ -82,107 +75,6 @@ fn unique_nested(raw: &RawValue, depth: usize) -> io::Result<()> {
     Ok(())
 }
 
-fn string(raw: &RawValue) -> io::Result<String> {
-    serde_json::from_str(raw.get()).map_err(|_| invalid())
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Record {
-    pub id: Option<String>,
-    pub bytes: Fingerprint,
-}
-
-fn history_owner(line: &[u8]) -> io::Result<Option<String>> {
-    if line
-        .iter()
-        .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-    {
-        return Ok(None);
-    }
-    let row = fields(str::from_utf8(line).map_err(|_| invalid())?)?;
-    let mut id = None;
-    let mut shape = 0;
-    for (name, value) in row.0 {
-        match name.as_str() {
-            "sessionId" | "session_id" | "id" => {
-                if name != "sessionId" {
-                    return Err(invalid());
-                }
-                let candidate = string(value)?;
-                if !is_session_id(&candidate) {
-                    return Err(invalid());
-                }
-                id = Some(candidate);
-            }
-            "project" => {
-                string(value)?;
-            }
-            "display" => {
-                string(value)?;
-                shape |= 1;
-            }
-            "timestamp" => {
-                serde_json::from_str::<i64>(value.get()).map_err(|_| invalid())?;
-                shape |= 2;
-            }
-            _ => {}
-        }
-    }
-    if shape != 3 {
-        return Err(invalid());
-    }
-    Ok(id)
-}
-
-fn scan_history(
-    input: &mut dyn Read,
-    mut each: impl FnMut(Option<String>, &[u8]) -> io::Result<()>,
-) -> io::Result<()> {
-    let mut input = BufReader::new(input);
-    let mut line = Vec::new();
-    for _ in 0..MAX_RECORDS {
-        line.clear();
-        if (&mut input)
-            .take(LIMIT as u64 + 1)
-            .read_until(b'\n', &mut line)?
-            == 0
-        {
-            return Ok(());
-        }
-        if line.len() > LIMIT {
-            return Err(invalid());
-        }
-        each(history_owner(&line)?, &line)?;
-    }
-    Err(invalid())
-}
-
-pub(crate) fn history_records(input: &mut dyn Read) -> io::Result<Vec<Record>> {
-    let mut records = Vec::new();
-    scan_history(input, |id, line| {
-        records.push(Record {
-            id,
-            bytes: Sha256::digest(line).into(),
-        });
-        Ok(())
-    })?;
-    Ok(records)
-}
-
-#[cfg(any(target_os = "linux", test))]
-pub(crate) fn without_history(
-    input: &mut dyn Read,
-    output: &mut dyn Write,
-    remove: impl Fn(&str) -> bool,
-) -> io::Result<()> {
-    scan_history(input, |id, line| {
-        if !id.as_deref().is_some_and(&remove) {
-            output.write_all(line)?;
-        }
-        Ok(())
-    })
-}
-
 pub(crate) fn config_bytes(input: &mut dyn Read) -> io::Result<String> {
     let mut text = String::new();
     input
@@ -195,33 +87,6 @@ pub(crate) fn config_bytes(input: &mut dyn Read) -> io::Result<String> {
     Ok(text)
 }
 
-pub(crate) struct Project {
-    pub key: String,
-    pub last: Option<String>,
-    #[cfg_attr(all(windows, not(test)), allow(dead_code))]
-    span: Option<Range<usize>>,
-}
-
-fn skip_space(text: &str, at: usize) -> usize {
-    at + text[at..].len() - text[at..].trim_start_matches([' ', '\r', '\n', '\t']).len()
-}
-
-/// The offsets are into the original text. A preceding comma is preferred so a following
-/// property's indentation remains untouched. The first member takes its following comma.
-fn member_span(object: &str, previous: Option<usize>, end: usize) -> Range<usize> {
-    if let Some(previous) = previous {
-        skip_space(object, previous)..end
-    } else {
-        let start = skip_space(object, 1);
-        let next = skip_space(object, end);
-        start..if object.as_bytes()[next] == b',' {
-            next + 1
-        } else {
-            end
-        }
-    }
-}
-
 /// Strict object structure without requiring session-pointer schema.
 pub(crate) fn checked_object(text: &str) -> io::Result<serde_json::Value> {
     for (_, value) in fields(text)?.0 {
@@ -230,131 +95,9 @@ pub(crate) fn checked_object(text: &str) -> io::Result<serde_json::Value> {
     serde_json::from_str(text).map_err(|_| invalid())
 }
 
-pub(crate) fn projects(text: &str) -> io::Result<Vec<Project>> {
-    let top = fields(text)?;
-    for (_, raw) in &top.0 {
-        unique_nested(raw, 0)?;
-    }
-    let Some((_, raw)) = top.0.into_iter().find(|(key, _)| key == "projects") else {
-        return Ok(Vec::new());
-    };
-    fields(raw.get())?
-        .0
-        .into_iter()
-        .map(|(key, raw)| {
-            let entry = raw.get();
-            let entry_fields = fields(entry)?;
-            let base = entry.as_ptr() as usize - text.as_ptr() as usize;
-            let mut previous = None;
-            let mut last = None;
-            let mut span = None;
-            for (name, value) in &entry_fields.0 {
-                let raw = value.get();
-                let end = raw.as_ptr() as usize - entry.as_ptr() as usize + raw.len();
-                if name == "lastSessionId" {
-                    if value.get() == "null" {
-                        previous = Some(end);
-                        continue;
-                    }
-                    let id = string(value)?;
-                    if !is_session_id(&id) {
-                        return Err(invalid());
-                    }
-                    last = Some(id);
-                    let range = member_span(entry, previous, end);
-                    span = Some((base + range.start)..(base + range.end));
-                }
-                previous = Some(end);
-            }
-            Ok(Project { key, last, span })
-        })
-        .collect()
-}
-
-/// Rewrites only the exact key and scalar witnessed at preview. Other projects, or other
-/// fields in the same project, are never reserialized.
-#[cfg(any(target_os = "linux", test))]
-pub(crate) fn without_pointers(
-    text: &str,
-    targets: impl Fn(&str, &str) -> bool,
-) -> io::Result<(String, usize)> {
-    let mut ranges = Vec::new();
-    for project in projects(text)? {
-        if let (Some(id), Some(range)) = (project.last, project.span)
-            && Path::new(&project.key).is_absolute()
-            && targets(&project.key, &id)
-        {
-            ranges.push(range);
-        }
-    }
-    let count = ranges.len();
-    let mut staged = text.to_owned();
-    for range in ranges.into_iter().rev() {
-        staged.replace_range(range, "");
-    }
-    projects(&staged)?;
-    Ok((staged, count))
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::plan::tests::{A, B};
-
-    #[test]
-    fn filtering_preserves_exact_surviving_history_bytes() {
-        let keep = format!(
-            "  {{ \"sessionId\":\"{B}\", \"display\":\"fixture\", \"timestamp\":1, \"nested\":{{ \"sessionId\": \"{A}\" }} }}\r\n"
-        );
-        let remove = format!(r#"{{"sessionId":"{A}","display":"fixture","timestamp":1}}"#);
-        let last = keep.trim_end();
-        let bytes = format!("{remove}\r\n{keep}\n{keep}{remove}\n{last}");
-        let mut stage = Vec::new();
-        without_history(&mut bytes.as_bytes(), &mut stage, |id| id == A).unwrap();
-        assert_eq!(stage, format!("{keep}\n{keep}{last}").into_bytes());
-    }
-
-    #[test]
-    fn ambiguous_records_fail_without_a_publishable_result() {
-        for line in [
-            format!(
-                r#"{{"sessionId":"{A}","session\u0049d":"{A}","timestamp":1,"display":"test"}}"#
-            ),
-            format!(r#"{{"sessionId":"{A}","id":"{B}","timestamp":1,"display":"test"}}"#),
-            format!(r#"{{"sessionId":"{A}","timestamp":1,"display":"unfinished"#),
-        ] {
-            assert!(history_records(&mut line.as_bytes()).is_err());
-        }
-        assert!(history_records(&mut &b"\xff\n"[..]).is_err());
-        assert!(history_records(&mut vec![b' '; LIMIT + 1].as_slice()).is_err());
-    }
-
-    #[test]
-    fn removes_only_the_pointer_in_the_exact_project_entry() {
-        let pointer = format!(r#""lastSessionId" : "{A}""#);
-        let other = format!(
-            r#""mcpServers" : {{"fixture":{{"env":{{"NAME":"value"}}}}}}, "lastCost": 0, "copy":"{A}""#
-        );
-        for (entry, expected) in [
-            (format!("{pointer},\r\n  {other}"), format!("\r\n  {other}")),
-            (format!("{other}, {pointer}"), other.clone()),
-            (pointer.clone(), String::new()),
-            (
-                format!("{other}, {pointer}, \"tail\": true"),
-                format!("{other}, \"tail\": true"),
-            ),
-        ] {
-            let prefix = r#"{"userID":"private","projects":{"other":{"value":true},"/exact":{"#;
-            let suffix = format!(r#"}},"/EXACT":{{{pointer}}}}}}}"#);
-            let input = format!("{prefix}{entry}{suffix}");
-            let (staged, count) =
-                without_pointers(&input, |key, id| key == "/exact" && id == A).unwrap();
-            assert_eq!(count, 1);
-            assert_eq!(staged, format!("{prefix}{expected}{suffix}"));
-        }
-        assert!(projects(r#"{"projects":{"/a":{},"\u002fa":{}}}"#).is_err());
-        assert!(projects(r#"{"projects":{},"projects":{}}"#).is_err());
-        assert!(projects(r#"{"projects":{"/a":{"unknown":{"a":0,"a":1}}}}"#).is_err());
-        assert!(projects(r#"{"projects":{"/a":{"lastSessionId":3}}}"#).is_err());
-    }
+#[test]
+fn checked_settings_reject_duplicate_keys() {
+    assert!(checked_object(r#"{"x":{},"\u0078":{}}"#).is_err());
+    assert!(checked_object(r#"{"unknown":{"a":0,"a":1}}"#).is_err());
 }

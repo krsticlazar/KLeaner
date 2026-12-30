@@ -184,12 +184,9 @@ fn retry_operation(
             .all(|member| cleanup::gone(approved, data, member, old))
         {
             rest.method = Method::FinishReviewed;
-            rest.shared_changes = retry_shared(&rest)?;
+            rest.shared_changes.clear();
             rest.memory = plan::MemoryEffect::Unchanged;
-            if rest.deferred_results.is_none()
-                && rest.claude_cleanup.is_empty()
-                && rest.shared_changes.is_empty()
-            {
+            if rest.deferred_results.is_none() && rest.claude_cleanup.is_empty() {
                 return Err("no reviewed cleanup remains that can be retried".into());
             }
             rest.reclaimed = rest
@@ -341,10 +338,6 @@ fn bounded(old: &Operation, fresh: &Operation, partial: bool) -> bool {
         && !batch::new_leaves(old, fresh)
         && fresh.shared_changes.iter().all(|effect| {
             old.shared_changes.contains(effect) || match effect {
-                SharedEffect::Cleanup(edit) if partial => old.shared_changes.iter().any(|old| {
-                    matches!(old, SharedEffect::Cleanup(old) if old.path == edit.path && old.format == edit.format
-                        && batch::ordered_subset(&edit.records, &old.records))
-                }),
                 SharedEffect::ClaudePromptFilter { history, .. } if partial => old.shared_changes.iter().any(|old| {
                     matches!(old, SharedEffect::ClaudePromptFilter { history: old, .. } if old == history)
                 }),
@@ -371,46 +364,16 @@ pub(super) fn keep_deferred_separate(old: &Operation, fresh: &mut Operation) {
 }
 
 #[cfg(target_os = "linux")]
-fn retry_shared(operation: &Operation) -> Result<Vec<SharedEffect>, String> {
-    let mut effects = Vec::new();
-    for effect in &operation.shared_changes {
-        let SharedEffect::Cleanup(approved) = effect else {
-            continue;
-        };
-        let mut current = approved.clone();
-        current.records = residue::inspect(&approved.path, approved.format, &operation.sessions)
-            .map_err(|_| {
-                format!(
-                    "{} could not be checked for remaining records",
-                    approved.path.display()
-                )
-            })?;
-        let mut reviewed = approved.records.iter();
-        if !current
-            .records
-            .iter()
-            .all(|record| reviewed.any(|old| old == record))
-        {
-            return Err(format!(
-                "unreviewed records appeared in {}",
-                approved.path.display()
-            ));
-        }
-        if !current.records.is_empty() {
-            effects.push(SharedEffect::Cleanup(current));
-        }
-    }
-    Ok(effects)
-}
-
-#[cfg(target_os = "linux")]
 impl Executor<'_> {
     pub(super) fn finish_reviewed(&mut self, operation: &Operation, data: &ProviderData) -> Done {
         if !residue::tested(
             data.provider,
             self.plan.batch.as_ref().and_then(|review| review.version),
         ) {
-            return Done::untouched(Status::Skipped, residue::disabled());
+            return Done::untouched(
+                Status::Skipped,
+                "private cleanup has not been tested with this provider version",
+            );
         }
         if let Err(reason) = claude::cleanup::closed_inventory(data) {
             return Done::untouched(Status::Skipped, reason);
@@ -418,26 +381,14 @@ impl Executor<'_> {
         if let Err(reason) = cleanup::verify(self.plan, operation, data, &operation.sessions) {
             return Done::untouched(Status::Skipped, reason.to_string());
         }
-        if retry_shared(operation).as_ref() != Ok(&operation.shared_changes) {
-            return Done::drift("the reviewed remaining shared records changed");
-        }
         let Ok(Some(lock)) = self.coordinate(data) else {
             return Done::untouched(
                 Status::Skipped,
                 "the storage cleanup lock could not be acquired",
             );
         };
-        let members = residue::claude_members(data, &operation.sessions);
-        let prepared = cleanup::Prepared::new(operation, &members);
         let mut done = Done::untouched(Status::Deleted, "");
-        self.finish_claude(
-            operation,
-            operation,
-            data,
-            &mut done,
-            Some(&lock),
-            Some(prepared),
-        );
+        self.finish_claude(operation, operation, data, &mut done, Some(&lock));
         done
     }
 }

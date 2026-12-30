@@ -1,48 +1,12 @@
-//! Reviewed Claude Purge edits and exact Codex capability markers.
+//! Private Codex capability markers and read-only Claude history checks.
 
 use crate::{
-    claude,
     inventory::ProviderData,
-    model::{Provider, Root, RootKind, ready_root},
+    model::{Provider, RootKind, ready_root},
     plan::{Exclusion, PlannedSession, SharedEffect, Version},
-    shared::{self, Record},
-    store,
+    shared, store,
 };
-use sha2::{Digest, Sha256};
-use std::{
-    fmt, io,
-    path::{Path, PathBuf},
-};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Format {
-    ClaudeHistory,
-    ClaudeSettings,
-    Marker,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Edit {
-    pub path: PathBuf,
-    pub format: Format,
-    pub records: Vec<Record>,
-}
-
-impl fmt::Display for Edit {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let description = match self.format {
-            Format::ClaudeHistory => "prompt history line(s)",
-            Format::ClaudeSettings => "exact lastSessionId field(s)",
-            Format::Marker => "empty capability marker(s)",
-        };
-        write!(
-            f,
-            "{} {description} in {}",
-            self.records.len(),
-            self.path.display()
-        )
-    }
-}
+use std::{io, path::Path};
 
 pub(crate) fn tested(provider: Provider, version: Option<Version>) -> bool {
     cfg!(target_os = "linux")
@@ -53,139 +17,11 @@ pub(crate) fn tested(provider: Provider, version: Option<Version>) -> bool {
             })
 }
 
-pub(crate) fn disabled() -> &'static str {
-    if cfg!(windows) {
-        "direct residue cleanup is disabled on Windows pending native ACL, sharing and interruption checks"
-    } else {
-        "direct residue cleanup has not been tested with this provider version"
-    }
-}
-
-pub(crate) fn purge_paths(roots: &[Root]) -> Vec<(PathBuf, Format)> {
-    let Some(home) = ready_root(roots, RootKind::ClaudeHome) else {
-        return Vec::new();
-    };
-    let mut paths = vec![(home.join("history.jsonl"), Format::ClaudeHistory)];
-    if let Ok(path) = claude::account_file(roots) {
-        paths.push((path, Format::ClaudeSettings));
-    }
-    paths
-}
-
-pub(crate) fn matching(records: Vec<Record>, members: &[PlannedSession]) -> Vec<Record> {
-    records
-        .into_iter()
-        .filter(|row| {
-            row.id
-                .as_deref()
-                .is_some_and(|id| members.iter().any(|s| s.id == id))
-        })
-        .collect()
-}
-
-pub(crate) fn pointers(text: &str, members: &[PlannedSession]) -> io::Result<Vec<Record>> {
-    let mut records = Vec::new();
-    for project in shared::projects(text)? {
-        if let Some(id) = project.last
-            && let Some(member) = members.iter().find(|s| s.id == id)
-        {
-            let exact = member
-                .project
-                .as_deref()
-                .filter(|p| p.is_absolute())
-                .and_then(Path::to_str);
-            if exact != Some(project.key.as_str()) {
-                return Err(io::Error::other(
-                    "the last-session pointer is under a different project spelling",
-                ));
-            }
-            records.push(Record {
-                id: Some(id),
-                bytes: Sha256::digest(project.key.as_bytes()).into(),
-            });
-        }
-    }
-    Ok(records)
-}
-
-pub(crate) fn optional<T: Default>(value: io::Result<T>) -> io::Result<T> {
+fn optional<T: Default>(value: io::Result<T>) -> io::Result<T> {
     match value {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(T::default()),
         other => other,
     }
-}
-
-pub(crate) fn inspect(
-    path: &Path,
-    format: Format,
-    members: &[PlannedSession],
-) -> io::Result<Vec<Record>> {
-    let parent = path.parent().ok_or_else(shared::invalid)?;
-    match format {
-        Format::ClaudeHistory => {
-            optional(store::inspect(parent, path, |f| shared::history_records(f)))
-                .map(|rows| matching(rows, members))
-        }
-        Format::ClaudeSettings => optional(store::inspect(parent, path, |f| {
-            pointers(&shared::config_bytes(f)?, members)
-        })),
-        Format::Marker => {
-            let id = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .ok_or_else(shared::invalid)?;
-            optional(store::inspect(parent, path, |f| {
-                let metadata = f.metadata()?;
-                if metadata.len() != 0 {
-                    return Err(io::Error::other("the capability marker is not empty"));
-                }
-                let (_, identity) = store::checked_file(parent, path)?;
-                let mut digest = Sha256::new();
-                digest.update(identity.device.to_le_bytes());
-                digest.update(identity.file.to_le_bytes());
-                digest.update(identity.mount.to_le_bytes());
-                Ok(vec![Record {
-                    id: Some(id.into()),
-                    bytes: digest.finalize().into(),
-                }])
-            }))
-        }
-    }
-}
-
-pub(crate) fn plan_purge(
-    data: &ProviderData,
-    version: Option<Version>,
-    members: &[PlannedSession],
-) -> (Vec<SharedEffect>, Vec<Exclusion>) {
-    let paths = purge_paths(&data.roots);
-    let parents: std::collections::BTreeSet<_> =
-        paths.iter().filter_map(|(path, _)| path.parent()).collect();
-    let mut exclusions: Vec<_> = parents
-        .into_iter()
-        .flat_map(interrupted)
-        .map(Exclusion::InterruptedStage)
-        .collect();
-    if !tested(Provider::Claude, version) {
-        exclusions.push(Exclusion::Unverified(disabled().into()));
-        return (Vec::new(), exclusions);
-    }
-    if !data.running.is_empty() || !data.notes.is_empty() || !data.blocked.is_empty() {
-        exclusions.push(Exclusion::Unverified(
-            "shared cleanup needs a complete inventory with the provider closed".into(),
-        ));
-        return (Vec::new(), exclusions);
-    }
-    if let Err(reason) = claude::account_file(&data.roots) {
-        exclusions.push(Exclusion::Unverified(reason.into()));
-    }
-    for session in members.iter().filter(|s| data.has_other_owner(&s.id)) {
-        exclusions.push(Exclusion::Unverified(format!(
-            "a job or crash record for {} still exists; its prompt history and last-session pointer can stay",
-            session.id
-        )));
-    }
-    review(paths, &claude_members(data, members), exclusions)
 }
 
 pub(crate) fn plan_markers(
@@ -229,56 +65,42 @@ pub(crate) fn plan_markers(
             "capability marker removal needs a complete inventory with Codex closed".into(),
         );
     }
-    let paths = members
+    let mut effects = Vec::new();
+    let mut exclusions = Vec::new();
+    for session in members
         .iter()
         .filter(|session| crate::model::is_session_id(&session.id))
-        .map(|session| (folder.join(&session.id), Format::Marker));
-    review(paths, members, Vec::new())
-}
-
-fn review(
-    paths: impl IntoIterator<Item = (PathBuf, Format)>,
-    members: &[PlannedSession],
-    mut exclusions: Vec<Exclusion>,
-) -> (Vec<SharedEffect>, Vec<Exclusion>) {
-    let mut edits = Vec::new();
-    for (path, format) in paths {
-        let inspected = inspect(&path, format, members).and_then(|records| {
+    {
+        let path = folder.join(&session.id);
+        let inspected = inspect_marker(&path).and_then(|identity| {
             #[cfg(target_os = "linux")]
-            if !records.is_empty() {
+            if identity.is_some() {
                 crate::execute::mutation::private_parent(&path)?;
-                crate::execute::mutation::Snapshot::read(
-                    path.parent().ok_or_else(shared::invalid)?,
-                    &path,
-                )?;
+                crate::execute::mutation::MarkerSnapshot::read(&folder, &path)?;
             }
-            Ok(records)
+            Ok(identity)
         });
         match inspected {
-            Ok(records) if !records.is_empty() => edits.push(SharedEffect::Cleanup(Edit {
-                path,
-                format,
-                records,
-            })),
-            Ok(_) => {}
+            Ok(Some(identity)) => effects.push(SharedEffect::CodexMarker { path, identity }),
+            Ok(None) => {}
             Err(error) => exclusions.push(Exclusion::Unverified(format!(
                 "{} could not be reviewed for cleanup ({error})",
                 path.display()
             ))),
         }
     }
-    (edits, exclusions)
+    (effects, exclusions)
 }
 
-pub(crate) fn claude_members(
-    data: &ProviderData,
-    members: &[PlannedSession],
-) -> Vec<PlannedSession> {
-    members
-        .iter()
-        .filter(|s| !data.has_other_owner(&s.id))
-        .cloned()
-        .collect()
+pub(crate) fn inspect_marker(path: &Path) -> io::Result<Option<store::Identity>> {
+    let parent = path.parent().ok_or_else(shared::invalid)?;
+    optional(store::inspect(parent, path, |f| {
+        if f.metadata()?.len() != 0 {
+            return Err(io::Error::other("the capability marker is not empty"));
+        }
+        let (_, identity) = store::checked_file(parent, path)?;
+        Ok(Some(identity))
+    }))
 }
 
 /// The provider owns the native path filter and its preview count. Refuse a
@@ -405,31 +227,6 @@ struct HistoryOwner {
     project: Option<String>,
     #[serde(rename = "sessionId")]
     session_id: Option<String>,
-}
-
-/// Paths left by the very short publish window. The name alone is not proof of ownership.
-pub(crate) fn interrupted(folder: &Path) -> impl Iterator<Item = PathBuf> {
-    store::checked_entries(folder, folder)
-        .ok()
-        .into_iter()
-        .flat_map(|(_, names)| names)
-        .filter_map(move |name| {
-            let value = name.to_str()?;
-            (value == ".kleaner-rewrite" || value.starts_with(".kleaner-rewrite-"))
-                .then(|| folder.join(name))
-        })
-}
-
-/// Native Purge can remove reviewed rows before KLeaner checks what remains.
-#[cfg(target_os = "linux")]
-pub(crate) fn native_remainder(before: &[Record], after: &[Record]) -> bool {
-    let mut after = after.iter().peekable();
-    for row in before {
-        if after.peek() == Some(&row) {
-            after.next();
-        }
-    }
-    after.next().is_none()
 }
 
 #[cfg(all(test, target_os = "linux"))]

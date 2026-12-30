@@ -1,11 +1,9 @@
 use super::{EffectResult, Operation, ProviderData, SharedEffect, same_roots};
 use crate::{
-    execute::mutation::{self, ReplaceError, Snapshot, StorageLock},
+    execute::mutation::{self, MarkerSnapshot, StorageLock},
     model::{Provider, RootKind, RunState, ready_root},
     plan::PlannedSession,
-    residue::{self, Format},
-    shared::{self, Record},
-    store,
+    residue, shared, store,
 };
 use std::{
     io,
@@ -25,8 +23,8 @@ pub(super) fn lock(data: &ProviderData) -> io::Result<StorageLock> {
         let dir = home.join("tui-thread-reference-capabilities");
         store::checked_directory(home, &dir).ok().map(|_| dir)
     });
-    // Ancillary locations can be unsafe for direct cleanup. Omit such a location
-    // from the lock set so unrelated native operations still proceed.
+    // Coordinate native Claude Purge and private marker removal with other KLeaner jobs.
+    // An unverifiable ancillary location must not stop unrelated native operations.
     for dir in [
         account.as_deref().and_then(Path::parent),
         markers.as_deref(),
@@ -53,218 +51,70 @@ pub(super) fn coordinate(data: &ProviderData) -> Result<Option<StorageLock>, Str
     }
 }
 
-struct Source {
+struct PreparedMarker {
     path: PathBuf,
-    format: Format,
-    reviewed: Vec<Record>,
-    before: io::Result<Before>,
+    identity: store::Identity,
+    before: io::Result<MarkerSnapshot>,
 }
 
-#[derive(Default)]
-struct Before {
-    rows: Vec<Record>,
-    snapshot: Option<Snapshot>,
-}
+pub(super) struct PreparedMarkers(Vec<PreparedMarker>);
 
-pub(super) struct Prepared(Vec<Source>);
-
-impl Prepared {
-    pub(super) fn new(operation: &Operation, members: &[PlannedSession]) -> Self {
-        let sources = operation
+impl PreparedMarkers {
+    pub(super) fn new(operation: &Operation) -> Self {
+        let markers = operation
             .shared_changes
             .iter()
             .filter_map(|effect| {
-                let SharedEffect::Cleanup(edit) = effect else {
+                let SharedEffect::CodexMarker { path, identity } = effect else {
                     return None;
                 };
-                Some(edit)
-            })
-            .map(|edit| {
-                let (path, format, reviewed) =
-                    (edit.path.clone(), edit.format, edit.records.clone());
-                let before = Before::read(&path, format, members).and_then(|before| {
-                    let selected = residue::matching(before.rows.clone(), members);
-                    if selected != reviewed {
-                        return Err(io::Error::other(
-                            "the exact records changed after the preview",
-                        ));
-                    }
-                    Ok(before)
-                });
-                Source {
-                    path,
-                    format,
-                    reviewed,
-                    before,
-                }
+                Some(PreparedMarker {
+                    path: path.clone(),
+                    identity: *identity,
+                    before: reviewed_marker(path, *identity),
+                })
             })
             .collect();
-        Self(sources)
+        Self(markers)
     }
 
     pub(super) fn finish(
         self,
         lock: &StorageLock,
-        provider: Provider,
-        operation: &Operation,
         gone: &[PlannedSession],
         verify: impl Fn() -> io::Result<()>,
     ) -> Vec<EffectResult> {
-        let native_purge = matches!(operation.method, super::Method::Purge { .. });
         let mut results = Vec::new();
-        for source in self.0 {
-            let reviewed = residue::matching(source.reviewed.clone(), gone);
-            if reviewed.is_empty() {
+        for marker in self.0 {
+            let id = marker.path.file_name().and_then(|name| name.to_str());
+            if !gone.iter().any(|session| id == Some(session.id.as_str())) {
                 continue;
             }
-            let path = source.path.clone();
-            if let Err(error) = source.finish(lock, provider, gone, native_purge, &verify) {
-                results.push(EffectResult::Failed(format!("{}: {error}", path.display())));
+            let result = marker.before.and_then(|before| {
+                reviewed_marker(&marker.path, marker.identity)?;
+                verify()?;
+                mutation::remove_marker(lock, &marker.path, &before, &verify)
+            });
+            if let Err(error) = result {
+                results.push(EffectResult::Failed(format!(
+                    "{}: {error}",
+                    marker.path.display()
+                )));
             }
         }
         results
     }
 }
 
-impl Before {
-    fn read(path: &Path, format: Format, members: &[PlannedSession]) -> io::Result<Self> {
-        let parent = path.parent().ok_or_else(shared::invalid)?;
-        let snapshot = match Snapshot::read(parent, path) {
-            Ok(snapshot) => Some(snapshot),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(e) => return Err(e),
-        };
-        let rows = match format {
-            Format::ClaudeHistory => {
-                store::inspect(parent, path, |file| shared::history_records(file))
-            }
-            _ => residue::inspect(path, format, members),
-        }?;
-        Ok(Self { rows, snapshot })
+fn reviewed_marker(path: &Path, identity: store::Identity) -> io::Result<MarkerSnapshot> {
+    let parent = path.parent().ok_or_else(shared::invalid)?;
+    let snapshot = MarkerSnapshot::read(parent, path)?;
+    if residue::inspect_marker(path)? != Some(identity) {
+        return Err(io::Error::other(
+            "the capability marker changed after review",
+        ));
     }
-}
-
-impl Source {
-    fn finish(
-        self,
-        lock: &StorageLock,
-        provider: Provider,
-        members: &[PlannedSession],
-        native_purge: bool,
-        verify: &impl Fn() -> io::Result<()>,
-    ) -> io::Result<()> {
-        let Self {
-            path,
-            format,
-            reviewed,
-            before,
-        } = self;
-        let before = before?;
-        let current = Before::read(&path, format, members)?;
-        let gone = |id: &str| members.iter().any(|s| s.id == id);
-        let is_target = |row: &Record| row.id.as_deref().is_some_and(gone);
-        let targets = residue::matching(current.rows.clone(), members);
-        let expected = residue::matching(reviewed, members);
-
-        let matches = if native_purge {
-            residue::native_remainder(&expected, &targets)
-        } else {
-            expected == targets
-        };
-        if !matches {
-            return Err(io::Error::other(
-                "the exact records changed after review; review the remaining data again",
-            ));
-        }
-        if targets.is_empty() {
-            return Ok(());
-        }
-        verify()?;
-        let snapshot = if native_purge {
-            current.snapshot
-        } else {
-            before.snapshot
-        };
-        let source = || snapshot.as_ref().ok_or_else(shared::invalid);
-        let check = |error| match error {
-            ReplaceError::Before(e) => e,
-            ReplaceError::After(e) => io::Error::other(format!(
-                "replacement was installed but could not be verified ({e}); inspect the remaining data before retrying"
-            )),
-        };
-        match format {
-            Format::ClaudeHistory => {
-                let survivors: Vec<_> = current
-                    .rows
-                    .into_iter()
-                    .filter(|row| !is_target(row))
-                    .collect();
-                mutation::replace(
-                    lock,
-                    provider,
-                    &path,
-                    source()?,
-                    |input, output| shared::without_history(input, output, gone),
-                    |input| {
-                        if shared::history_records(input)? != survivors {
-                            return Err(io::Error::other(
-                                "surviving lines differ from the inspected bytes",
-                            ));
-                        }
-                        Ok(())
-                    },
-                    verify,
-                )
-                .map_err(check)
-            }
-            Format::ClaudeSettings => {
-                let parent = path.parent().ok_or_else(shared::invalid)?;
-                let staged = store::inspect(parent, &path, |input| {
-                    let text = shared::config_bytes(input)?;
-                    let own = |key: &str, id: &str| {
-                        members.iter().any(|s| {
-                            s.id == id && s.project.as_deref().and_then(Path::to_str) == Some(key)
-                        })
-                    };
-                    let (staged, count) = shared::without_pointers(&text, own)?;
-                    if count != targets.len() || residue::pointers(&text, members)? != targets {
-                        return Err(shared::invalid());
-                    }
-                    Ok(staged)
-                })?;
-                mutation::replace(
-                    lock,
-                    provider,
-                    &path,
-                    source()?,
-                    |input, output| {
-                        // Compare the staged bytes below. Guarded replacement also authenticates
-                        // the input inode and bytes read before native deletion.
-                        let text = shared::config_bytes(input)?;
-                        let (actual, count) = shared::without_pointers(&text, |key, id| {
-                            members.iter().any(|s| {
-                                s.id == id
-                                    && s.project.as_deref().and_then(Path::to_str) == Some(key)
-                            })
-                        })?;
-                        if count != targets.len() || actual != staged {
-                            return Err(shared::invalid());
-                        }
-                        output.write_all(staged.as_bytes())
-                    },
-                    |input| {
-                        if shared::config_bytes(input)? != staged {
-                            return Err(shared::invalid());
-                        }
-                        Ok(())
-                    },
-                    verify,
-                )
-                .map_err(check)
-            }
-            Format::Marker => mutation::remove_marker(lock, &path, source()?, verify),
-        }
-    }
+    Ok(snapshot)
 }
 
 pub(super) fn gone(

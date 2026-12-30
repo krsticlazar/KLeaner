@@ -3,7 +3,7 @@ use super::*;
 use crate::{
     execute::Access,
     model::Provider,
-    plan::{Method, Request, Role, batch::Selection},
+    plan::{Method, Request, Role, SharedEffect, batch::Selection},
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path, process::Command};
@@ -64,6 +64,15 @@ fn seed_claude(home: &Path) {
                 "Synthetic private memory\n",
             )
             .unwrap();
+        }
+        if count == 0 {
+            // A record for the first Claude-Alpha session under a different project path.
+            // That prompt and project entry are outside the native Alpha purge scope.
+            entry["lastSessionId"] = json!(id(1));
+            history.push_str(&format!(
+                "{}\n",
+                json!({"sessionId":id(1),"project":project,"display":"Synthetic prompt outside Claude-Alpha","timestamp":1767614400000_i64})
+            ));
         }
         settings.insert(project.to_str().unwrap().to_owned(), entry);
     }
@@ -280,11 +289,22 @@ fn seed_and_check() {
             .iter()
             .all(|op| matches!(op.method, Method::Purge { .. }))
     );
+    assert!(
+        batch
+            .operations
+            .iter()
+            .flat_map(|op| &op.shared_changes)
+            .all(|effect| matches!(
+                effect,
+                SharedEffect::ClaudeProjectSettings { .. }
+                    | SharedEffect::ClaudePromptFilter { .. }
+            ))
+    );
     let preview = format!("{batch:?}");
     assert!(preview.contains("mcpServers: example"));
     assert!(preview.contains("allowedTools (1 saved entries)"));
     assert!(!preview.contains("example-only"));
     println!(
-        "Verified three eligible Claude projects, including MCP settings, two empty folders and two child-first deletes. Typed prompts and other shared records can stay after Delete."
+        "Verified three native Claude Purge previews, including MCP settings, two empty folders and two child-first deletes. Provider commands own changes to history and settings. Shared records can stay after Delete or Purge."
     );
 }

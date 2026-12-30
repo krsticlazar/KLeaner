@@ -81,7 +81,7 @@ ldd "$app" "$testbin" "${programs[@]}" "${libs[@]}" |
 mode=window
 if $headless; then mode=headless; fi
 echo "Starting a fresh synthetic profile with MCP approvals and project memory. Close the window or press Ctrl+C here to stop."
-echo "Typed prompts and other shared records can stay after Delete."
+echo "Provider commands control shared changes. Typed prompts and other shared records can stay after Delete or Purge."
 nice -n 19 podman run --rm --cpus=2 --network=none --pid=private --userns=keep-id \
     --user "$EUID:$(id -g)" --cap-drop=all --security-opt=no-new-privileges \
     --security-opt=label=disable --http-proxy=false --read-only \

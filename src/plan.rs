@@ -371,11 +371,14 @@ impl fmt::Display for MemoryEffect {
     }
 }
 
-/// Expected native effects on shared storage, separate from planned files and folders.
+/// Reviewed effects separate from the planned files and folders.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SharedEffect {
     CodexUnusedLocks,
-    Cleanup(residue::Edit),
+    CodexMarker {
+        path: PathBuf,
+        identity: store::Identity,
+    },
     ClaudeProjectSettings {
         entry: String,
         details: Vec<String>,
@@ -390,7 +393,9 @@ pub enum SharedEffect {
 impl fmt::Display for SharedEffect {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Cleanup(edit) => edit.fmt(f),
+            Self::CodexMarker { path, .. } => {
+                write!(f, "Empty capability marker in {}", path.display())
+            }
             Self::CodexUnusedLocks => f.write_str(
                 "Codex may also remove unused lock files of other sessions in thread-writer-locks",
             ),
@@ -426,7 +431,6 @@ pub enum Exclusion {
     Unverified(String),
     /// An inventoried path outside the native command's scope.
     Path(PathBuf),
-    InterruptedStage(PathBuf),
 }
 
 impl fmt::Display for Exclusion {
@@ -437,11 +441,6 @@ impl fmt::Display for Exclusion {
             | Self::ProviderManaged(text)
             | Self::Unverified(text) => f.write_str(text),
             Self::Path(path) => write!(f, "{} stays", path.display()),
-            Self::InterruptedStage(path) => write!(
-                f,
-                "{} may be a staged copy from an interrupted edit. This is private data and may contain prompts or a copy of .claude.json. It does not block new edits. Verify its origin before removing it.",
-                path.display()
-            ),
         }
     }
 }
@@ -1121,7 +1120,7 @@ fn plan_with(
                         }
                         if !plan.operations.is_empty() {
                             plan.acknowledgements.push(Acknowledgement::ProjectPurge);
-                            plan.warnings.push("Native purge is blocked. This plan removes only the listed data. The project settings entry and any prompts without a verified session ID stay.".into());
+                            plan.warnings.push("Native purge is blocked. This plan removes only the listed data. The project settings entry and prompt history stay.".into());
                         }
                     }
                 }
@@ -1937,6 +1936,8 @@ fn purge(
     version: Option<Version>,
     nested_first: &[PathBuf],
 ) -> Result<(Operation, Vec<String>), PurgeFailure> {
+    #[cfg(windows)]
+    let _ = version;
     let mut members = Vec::new();
     // Each reason once, with the sessions that have it.
     let mut found: Vec<(String, Vec<&str>)> = Vec::new();
@@ -2427,9 +2428,6 @@ fn purge(
                     .map(|folder| Exclusion::Path(folder.path)),
             ),
     );
-    let (edits, unverified) = residue::plan_purge(data, version, &sessions);
-    shared_changes.extend(edits);
-    exclusions.extend(unverified);
     let reclaimed = total(&files);
     #[cfg(target_os = "linux")]
     let reclaimed = reclaimed

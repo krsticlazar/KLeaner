@@ -10,8 +10,6 @@ mod cleanup;
 pub(crate) mod mutation;
 pub(crate) use batch_execution::execute_batch;
 
-#[cfg(target_os = "linux")]
-use crate::plan::PlannedSession;
 use crate::{
     claude, codex,
     inventory::{self, Cache, ProviderData, key},
@@ -22,10 +20,11 @@ use crate::{
         purge_path, unpacked,
     },
     proc::Processes,
-    residue,
     run::{self, Outcome, Program},
     store::Env,
 };
+#[cfg(target_os = "linux")]
+use crate::{plan::PlannedSession, residue};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     ffi::OsStr,
@@ -810,7 +809,9 @@ impl Executor<'_> {
             if operation.method == Method::RestrictedMemory
                 && !residue::tested(Provider::Claude, self.find()?.version)
             {
-                return Err(residue::disabled().into());
+                return Err(
+                    "private cleanup has not been tested with this provider version".into(),
+                );
             }
             let data = self.collect();
             same_roots(self.plan, &data)?;
@@ -858,34 +859,14 @@ impl Executor<'_> {
     }
 
     #[cfg(target_os = "linux")]
-    fn verify_cleanup(&self, operation: &Operation, gone: &[PlannedSession]) -> io::Result<()> {
-        let access = self.access;
+    fn verify_markers(&self, operation: &Operation, gone: &[PlannedSession]) -> io::Result<()> {
         let data = inventory::collect_one(
-            access.env,
-            self.plan.provider,
-            &mut if self.plan.provider == Provider::Claude {
-                self.cache.clone()
-            } else {
-                Cache::default()
-            },
-            access.processes,
+            self.access.env,
+            Provider::Codex,
+            &mut Cache::default(),
+            self.access.processes,
         );
         same_roots(self.plan, &data).map_err(io::Error::other)?;
-        if let Some(reviewed) = operation
-            .shared_changes
-            .iter()
-            .find_map(|effect| match effect {
-                SharedEffect::Cleanup(edit) if edit.format == residue::Format::ClaudeSettings => {
-                    Some(&edit.path)
-                }
-                _ => None,
-            })
-            && claude::account_file(&data.roots).ok().as_ref() != Some(reviewed)
-        {
-            return Err(io::Error::other(
-                "the Claude account settings location changed",
-            ));
-        }
         cleanup::verify(self.plan, operation, &data, gone)
     }
 
@@ -1017,14 +998,10 @@ impl Executor<'_> {
                                     };
                                     if residue::tested(Provider::Codex, program.version)
                                         && operation.shared_changes.iter().any(|effect| {
-                                            matches!(effect, SharedEffect::Cleanup(edit)
-                                                if edit.format == residue::Format::Marker)
+                                            matches!(effect, SharedEffect::CodexMarker { .. })
                                         })
                                     {
-                                        cleanup = Some(cleanup::Prepared::new(
-                                            operation,
-                                            &operation.sessions,
-                                        ));
+                                        cleanup = Some(cleanup::PreparedMarkers::new(operation));
                                     }
                                 }
                                 before = Some((data, found));
@@ -1095,11 +1072,7 @@ impl Executor<'_> {
             if !gone.is_empty() && lost_in_codex(operation, &before, &after.codex_state).is_empty()
             {
                 marker_results =
-                    Some(
-                        cleanup.finish(&lock, before.provider, operation, &gone, || {
-                            self.verify_cleanup(operation, &gone)
-                        }),
-                    );
+                    Some(cleanup.finish(&lock, &gone, || self.verify_markers(operation, &gone)));
                 self.next = None;
             }
         }
@@ -1125,12 +1098,10 @@ impl Executor<'_> {
                     .shared_changes
                     .iter()
                     .filter_map(|effect| match effect {
-                        SharedEffect::Cleanup(edit)
-                            if edit.format == residue::Format::Marker && !is_gone(&edit.path) =>
-                        {
+                        SharedEffect::CodexMarker { path, .. } if !is_gone(path) => {
                             Some(EffectResult::Failed(format!(
                                 "{} could not be reverified for removal",
-                                edit.path.display()
+                                path.display()
                             )))
                         }
                         _ => None,
@@ -1268,14 +1239,7 @@ impl Executor<'_> {
         #[cfg(target_os = "linux")]
         let mut done = done;
         #[cfg(target_os = "linux")]
-        self.finish_claude(
-            operation,
-            &fresh,
-            &before,
-            &mut done,
-            storage.as_deref(),
-            None,
-        );
+        self.finish_claude(operation, &fresh, &before, &mut done, storage.as_deref());
         done
     }
 
@@ -1287,16 +1251,11 @@ impl Executor<'_> {
         before: &ProviderData,
         done: &mut Done,
         storage: Option<&mutation::StorageLock>,
-        prepared: Option<cleanup::Prepared>,
     ) {
-        let original_status = done.status;
-        let purge = matches!(operation.subject, Subject::Project(_));
-        if (storage.is_none() || prepared.is_none()) && operation.claude_cleanup.is_empty() {
-            if purge && done.status == Status::Deleted {
-                add_purge_cleanup(done, remaining_purge_shared(before, operation, false));
-            }
+        if operation.claude_cleanup.is_empty() {
             return;
         }
+        let original_status = done.status;
         let after = self.collect();
         let changed_elsewhere = !lost(operation, before).is_empty();
         let gone: Vec<_> = operation
@@ -1310,17 +1269,6 @@ impl Executor<'_> {
             })
             .cloned()
             .collect();
-        if let (Some(storage), Some(prepared)) = (storage, prepared)
-            && !gone.is_empty()
-        {
-            let mut results = prepared.finish(storage, Provider::Claude, operation, &gone, || {
-                self.verify_cleanup(operation, &gone)
-            });
-            results.extend(remaining_purge_shared(before, operation, true));
-            add_purge_cleanup(done, results);
-        } else if purge && done.status == Status::Deleted && !operation.sessions.is_empty() {
-            add_purge_cleanup(done, remaining_purge_shared(before, operation, false));
-        }
         let temp = ready_root(&before.roots, RootKind::ClaudeTemp);
         let temp_lock = temp
             .filter(|root| {
@@ -1469,13 +1417,6 @@ impl Executor<'_> {
         if let Some(reason) = (access.processes)().claude_running() {
             return skipped(reason.into());
         }
-        #[cfg(target_os = "linux")]
-        let prepared = residue::tested(before.provider, program.version).then(|| {
-            cleanup::Prepared::new(
-                operation,
-                &residue::claude_members(&before, &operation.sessions),
-            )
-        });
         let output = run::run(
             &program.path,
             &command[1..],
@@ -1530,25 +1471,12 @@ impl Executor<'_> {
             }
         }
 
-        if unit.is_some() && done.surprise {
-            return checked_roots(operation, done);
-        }
-
         #[cfg(target_os = "linux")]
-        self.finish_claude(
-            operation,
-            &fresh,
-            &before,
-            &mut done,
-            storage.as_deref(),
-            prepared,
-        );
+        if unit.is_none() || !done.surprise {
+            self.finish_claude(operation, &fresh, &before, &mut done, storage.as_deref());
+        }
         #[cfg(windows)]
         let _ = fresh;
-        #[cfg(windows)]
-        if done.status == Status::Deleted && !operation.sessions.is_empty() {
-            add_purge_cleanup(&mut done, remaining_purge_shared(&before, operation, false));
-        }
 
         let again = |path| {
             if before.entries.is_ok() {
@@ -1573,13 +1501,11 @@ impl Executor<'_> {
                 done.status = Status::Partial;
                 done.reason += "; some of the project's other data is gone or cannot be checked";
             }
-            if done.status == Status::Partial
+            if matches!(done.status, Status::Partial | Status::Unknown)
                 && let Ok(now) = now
             {
                 done.leftovers.extend(still_there(&now, project));
-                if unit.is_none() {
-                    add_reason(&mut done.reason, &how_to_finish(project));
-                }
+                add_reason(&mut done.reason, &how_to_finish(project));
             }
         } else if native_status == Status::Deleted {
             // Claude Code can leave the entry and the prompts of another spelling of the path, and
@@ -1633,13 +1559,13 @@ impl Executor<'_> {
                 }
             }
             if !still.is_empty() {
-                done.status = Status::Partial;
+                if done.status != Status::Unknown {
+                    done.status = Status::Partial;
+                }
                 done.surprise = true;
                 let reason = "not everything was removed from the shared files";
                 add_reason(&mut done.reason, reason);
-                if unit.is_none() {
-                    add_reason(&mut done.reason, &how_to_finish(project));
-                }
+                add_reason(&mut done.reason, &how_to_finish(project));
                 done.leftovers.extend(still);
             }
             if let Some(reason) = unchecked {
@@ -1714,64 +1640,6 @@ fn codex_command_members(
         }
     }
     seen.into_iter().map(str::to_owned).collect()
-}
-
-fn add_purge_cleanup(done: &mut Done, leftovers: Vec<EffectResult>) {
-    if !leftovers.is_empty() {
-        if done.status == Status::Deleted
-            && leftovers
-                .iter()
-                .any(|effect| matches!(effect, EffectResult::Failed(_)))
-        {
-            done.status = Status::Partial;
-            add_reason(
-                &mut done.reason,
-                "some shared data remains or could not be verified",
-            );
-        }
-        done.leftovers.extend(leftovers);
-    }
-}
-
-fn remaining_purge_shared(
-    data: &ProviderData,
-    operation: &Operation,
-    unplanned_only: bool,
-) -> Vec<EffectResult> {
-    residue::purge_paths(&data.roots)
-        .into_iter()
-        .filter_map(|(path, format)| {
-            let planned = operation.shared_changes.iter().any(|effect| {
-                matches!(effect,
-                SharedEffect::Cleanup(edit) if edit.path == path && edit.format == format)
-            });
-            if unplanned_only && planned {
-                return None;
-            }
-            match residue::inspect(&path, format, &operation.sessions) {
-                Ok(rows) if rows.is_empty() => None,
-                Ok(rows) => {
-                    let detail = format!("{} record(s) remain in {}", rows.len(), path.display());
-                    Some(if planned {
-                        EffectResult::Failed(detail)
-                    } else {
-                        EffectResult::Kept(detail)
-                    })
-                }
-                Err(error) => {
-                    let detail = format!(
-                        "{} could not be checked for remaining data ({error})",
-                        path.display()
-                    );
-                    Some(if planned {
-                        EffectResult::Failed(detail)
-                    } else {
-                        EffectResult::Unverified(detail)
-                    })
-                }
-            }
-        })
-        .collect()
 }
 
 /// The settings entry and the prompts that a later dry run still lists.
@@ -3141,64 +3009,6 @@ fn main() {
         let run = execute_batch(retry.confirm(&[]).unwrap(), &access, Cache::default());
         assert_eq!(statuses(&run.results), [Deleted], "{:?}", run.results);
         assert!(!folder.exists());
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[ignore = "requires the disposable provider container's private process namespace"]
-    fn project_batch_retries_shared_rows_after_the_transcript_is_gone() {
-        let fixture = Fixture::new();
-        let transcript = project_session(&fixture, "work", A);
-        let neighbor = project_session(&fixture, "another", B);
-        let history = fixture.home("history.jsonl");
-        let prompt = |project: &str, id: &str| {
-            format!(
-                "{}\n",
-                serde_json::json!({
-                    "display": "synthetic prompt", "timestamp": 1, "sessionId": id, "project": fixture.path(project),
-                })
-            )
-        };
-        let survivor = prompt("another", B);
-        write(&history, &(prompt("work", A) + &survivor));
-        let selection = batch::Selection {
-            selected: ids(&[A]),
-            projects: [(fixture.path("work"), batch::Choice::DeleteSelected)].into(),
-            ..Default::default()
-        };
-        let [_, data] = fixture.collect();
-        let review = tested(
-            &data,
-            Request::PurgeBatch {
-                selection: &selection,
-                dry_runs: &batch::DryRuns::new(),
-            },
-        );
-        let held = fs::File::open(&history).unwrap();
-        let access = Access {
-            env: &fixture.env(),
-            processes: &none,
-            find: &|| {
-                Ok(Program {
-                    path: fixture.path("unused-provider"),
-                    version: Some(plan::TESTED_CLAUDE[1]),
-                })
-            },
-            folder: &fixture.path("bin"),
-            timeout: Duration::from_secs(5),
-            proceed: &|_| true,
-        };
-        let run = execute_batch(review.confirm(&[]).unwrap(), &access, Cache::default());
-        assert_eq!(statuses(&run.results), [Partial], "{:?}", run.results);
-        assert!(!transcript.exists());
-        drop(held);
-        let retry = run.remaining.unwrap().preview(&access);
-        assert_eq!(retry.operations.len(), 1, "{retry:?}");
-        assert_eq!(retry.operations[0].method, Method::FinishReviewed);
-        let run = execute_batch(retry.confirm(&[]).unwrap(), &access, Cache::default());
-        assert_eq!(statuses(&run.results), [Deleted], "{:?}", run.results);
-        assert_eq!(fs::read_to_string(history).unwrap(), survivor);
-        assert!(neighbor.exists());
     }
 
     #[test]
@@ -5195,6 +5005,79 @@ fn main() {
         assert_eq!(fs::read_to_string(protected).unwrap(), "synthetic backup");
         assert_eq!(fs::read(f.home(".claude.json")).unwrap(), settings);
         assert!(lab.log().iter().all(|line| line.ends_with("--dry-run")));
+    }
+
+    #[test]
+    fn purge_preserves_shared_bytes_the_provider_leaves_and_reports_remaining_prompts() {
+        let lab = purge_lab();
+        let f = &lab.fixture;
+        let project = f.path("my app");
+        let other = f.path("another project");
+        let key = |path: &Path| {
+            path.display()
+                .to_string()
+                .replace(std::path::MAIN_SEPARATOR, "/")
+        };
+        let survivor = format!(
+            "  {}  ",
+            serde_json::json!({ "lastSessionId": A, "unknownField": "fixture" })
+        );
+        let settings_after = format!(r#"{{"projects":{{"{}":{survivor}}}}}"#, key(&other));
+        let settings_before = format!(
+            r#"{{"projects":{{"{}":{{}},"{}":{survivor}}}}}"#,
+            key(&project),
+            key(&other)
+        );
+        let settings = f.home(".claude.json");
+        write(&settings, &settings_before);
+        write(&f.path("bin/settings"), &settings_after);
+        let history = f.home("history.jsonl");
+        let prompt = |path: &Path, display: &str| serde_json::json!({"project": path, "sessionId": A, "timestamp": 1, "display": display});
+        // The same ID appears under another path. Claude Code's path filter owns only the first line.
+        let bytes = format!(
+            "{}\r\n  {}\n",
+            prompt(&project, "own"),
+            prompt(&other, "outside")
+        );
+        write(&history, &bytes);
+        let preview_file = f.path("bin/plan");
+        write(
+            &preview_file,
+            &f.dry_run(" and memory/", &[], "")
+                .replace("0 prompt(s)", "1 prompt(s)"),
+        );
+        let remainder = f.path("bin/remainder");
+        write(
+            &remainder,
+            &format!(
+                "Purge plan for {}:\n\n  filter: {}\n           1 prompt(s)\n\nDry run: 1 item(s) would be deleted.\n",
+                project.display(),
+                history.display(),
+            ),
+        );
+        let script = f.path("bin/--yes.txt");
+        let original = fs::read_to_string(&script).unwrap();
+        let copy = format!("copy|{}|{}\n", remainder.display(), preview_file.display());
+        write(&script, &(original + &copy));
+
+        let plan = lab.purge(lab.dry_run());
+        let results = lab.execute(&plan);
+        assert_eq!(statuses(&results), [Partial], "{results:?}");
+        assert_reason(
+            &results[0],
+            "not everything was removed from the shared files",
+        );
+        assert_reason(&results[0], "claude purge");
+        assert!(
+            matches!(
+                results[0].leftovers.as_slice(),
+                [EffectResult::Failed(detail)] if detail.contains("history.jsonl")
+                    && detail.contains("still has data")
+            ),
+            "{results:?}"
+        );
+        assert_eq!(fs::read(history).unwrap(), bytes.as_bytes());
+        assert_eq!(fs::read(settings).unwrap(), settings_after.as_bytes());
     }
 
     #[test]

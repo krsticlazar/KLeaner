@@ -512,7 +512,7 @@ pub(super) fn plan(
             row.prompt_count = row
                 .operations
                 .iter()
-                .map(|&at| prompt_count(&contents.operations[at], &units[at]))
+                .map(|&at| prompt_count(&units[at]))
                 .sum();
         }
     }
@@ -562,37 +562,12 @@ pub(super) fn plan(
     Plan(contents)
 }
 
-fn prompt_count(operation: &Operation, unit: &Unit) -> Option<usize> {
-    let mut native = BTreeMap::new();
-    let mut count = 0;
-    if let Some(scope) = &unit.native {
-        if scope.incomplete_history {
-            return None;
-        }
-        for row in &scope.history {
-            *native.entry(row.bytes).or_insert(0) += 1;
-        }
-        count = scope.history.len();
+fn prompt_count(unit: &Unit) -> Option<usize> {
+    match &unit.native {
+        Some(scope) if scope.incomplete_history => None,
+        Some(scope) => Some(scope.history.len()),
+        None => Some(0),
     }
-    for edit in operation
-        .shared_changes
-        .iter()
-        .filter_map(|effect| match effect {
-            SharedEffect::Cleanup(edit) if edit.format == residue::Format::ClaudeHistory => {
-                Some(edit)
-            }
-            _ => None,
-        })
-    {
-        for row in &edit.records {
-            if let Some(overlap) = native.get_mut(&row.bytes).filter(|overlap| **overlap > 0) {
-                *overlap -= 1;
-            } else {
-                count += 1;
-            }
-        }
-    }
-    Some(count)
 }
 
 pub(crate) fn private_changed(operation: &Operation) -> bool {

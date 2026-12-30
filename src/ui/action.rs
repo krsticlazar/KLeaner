@@ -834,7 +834,7 @@ impl Action {
                 if self.request.project_review() {
                     widgets::wrapped(
                         ui,
-                        "Only the reviewed project and session effects will be attempted. Open What will happen? for the scope.",
+                        "For native Purge, Claude Code controls changes to history and settings. Shared records can stay. Open What will happen? for the scope.",
                     );
                 } else if self.request.deletes() && preview.sessions().next().is_some() {
                     widgets::wrapped(
@@ -1885,7 +1885,7 @@ fn outcome(
                 for edit in &operation.shared_changes {
                     if matches!(
                         edit,
-                        SharedEffect::Cleanup(_)
+                        SharedEffect::CodexMarker { .. }
                             | SharedEffect::ClaudePromptFilter { .. }
                             | SharedEffect::ClaudeProjectSettings { .. }
                     ) {

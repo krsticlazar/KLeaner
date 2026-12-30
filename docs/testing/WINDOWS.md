@@ -6,7 +6,7 @@
 
 Windows includes multi-project Claude review, scoped native Purge, ordinary Delete, dependency checks and a fresh review of bounded batch retries. Leftover data shows physical empty folders and protected or unassigned storage paths. These additional write paths remain Linux-only pending native ACL, sharing and interruption tests.
 
-- Reviewed Claude history and last-session edits after whole-project Purge, and removal of the Codex private capability marker.
+- Removal of the Codex private capability marker.
 - Empty storage removal, automatic parent pruning and restricted project memory removal.
 - Verified Claude task-output and debug/latest link removal, and added Claude temp and empty session-env cleanup after native Purge. Ordinary Windows Delete still covers reviewed private temp files and empty session-env directories.
 
@@ -64,7 +64,7 @@ if ($info.ProductName -cne 'KLeaner' -or $info.FileDescription -cne 'KLeaner' -o
 
 Both names must say **KLeaner** and both versions **1.0.0**. The ordinary suite uses fixtures. Its path guard resolves inherited provider folders, hence the temporary profile even for tests. The socket test needs a short temp path.
 
-The ordinary suite includes `single_delete_keeps_shared_bytes_except_for_the_native_command`. It checks disposable Claude history and settings, Codex history, the session index and databases against the expected bytes after Delete.
+The ordinary suite includes `single_delete_keeps_shared_bytes_except_for_the_native_command`. It checks disposable Claude history and settings, Codex history, the session index and databases against the expected bytes after Delete. The fixture test `purge_preserves_shared_bytes_the_provider_leaves_and_reports_remaining_prompts` checks that Purge leaves the provider’s remaining shared bytes intact and reports the prompts that remain.
 
 Seed two synthetic transcripts like [tests/dump.rs](../../tests/dump.rs). Keep PATH empty of providers because even a preview can run `--version`. Use a pipeline so PowerShell waits for the GUI executable.
 
@@ -203,7 +203,7 @@ For the synthetic checks, open `powershell.exe -NoProfile`, set `$base` below to
    - [ ] Open **Leftover data** on the Claude tab when empty storage folders are present. Verify the observed paths and the explanation for Windows. After a test batch, verify each result against the disposable files. If an operation was stopped, inspect **Retry remaining** and cancel after confirming it contains only the approved remainder.
    - [ ] In **No sessions left**, open **KL-Claude-82** by its full path. Purge just that project and verify that its memory marker and settings entry disappear.
 
-   Typed prompts and other shared records can stay after Delete. On Windows, Codex applies the native exact-ID changes to its index and databases. Claude Code applies its own history filter and updates the account settings during whole-project Purge.
+   Typed prompts and other shared records can stay after Delete or Purge. Codex applies the native exact-ID changes to its index and databases. Claude Code applies its own history filter and updates the account settings during whole-project Purge. Review the result for remaining prompts or settings entries.
 
 **Recovery.** Keep these checks inside the disposable profile. If something unexpected happens, close KLeaner and both CLIs, save the redacted result and create a fresh throwaway session for another run. For recovery limits and private backups see [Backup and restore](../GUIDE.md#backup-and-restore).
 

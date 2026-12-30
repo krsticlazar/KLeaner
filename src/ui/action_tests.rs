@@ -982,7 +982,7 @@ fn the_buttons_and_boxes_stay_in_the_smallest_window() {
         assert!(window.contains_rect(title) && title.bottom() <= sure.rect().top());
         // The way to the details stays in view above the boxes.
         let details = harness.get_by_label("What will happen?").rect();
-        let memory = harness.get_by_label("Only the reviewed project and session effects will be attempted. Open What will happen? for the scope.");
+        let memory = harness.get_by_label("For native Purge, Claude Code controls changes to history and settings. Shared records can stay. Open What will happen? for the scope.");
         let below = memory.rect().top();
         assert!(details.bottom() <= below, "{details} {below}");
         assert!(open || shows(&harness, " warnings"));

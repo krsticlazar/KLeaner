@@ -114,7 +114,7 @@ Close the window or press Ctrl+C in the launching terminal to stop. Run `tests/h
 
 Forwarding a Wayland socket gives the container a real client connection to your compositor. A client can display windows and may access clipboard data while focused, or invoke other compositor-advertised interfaces. A read-only socket mount still allows protocol messages. The container runs with SELinux labeling disabled so it can reach the socket. Run only the trusted branch and pinned binaries. Use headless mode when no window is needed.
 
-Check project details, hidden and partial selection, coupled subagents, blocked and verified effects, empty folders, consent, stops and results. After deleting a synthetic session, check that its typed prompt can still be found in the fixture history. Claude settings can stay and Codex may update its index and databases through its native command. Try Tab, Space, Enter, Escape, scrolling and the smallest window.
+Check project details, hidden and partial selection, coupled subagents, blocked and verified effects, empty folders, consent, stops and results. After deleting a synthetic session, check that its typed prompt can still be found in the fixture history. After purging Claude-Alpha, check that the fixture prompt under Claude-Settings-only and its last-session reference stay outside the native Purge scope. Claude settings can stay and Codex may update its index and databases through its native command. Try Tab, Space, Enter, Escape, scrolling and the smallest window.
 
 ### Deletion review and verification
 
@@ -122,7 +122,7 @@ The UI passes exact selected IDs, visible IDs and explicit project choices to th
 
 Single Delete removes reviewed private session files. Codex also runs its native exact-ID command, which owns all changes to its shared stores. Typed prompts and other shared records can stay after Delete. The ordinary suite checks shared files byte for byte against the expected native effects. On pinned Linux, private cleanup includes verified Codex capability markers and Claude task-output and debug links. Empty-folder operations use observed physical directories and empty-only removals.
 
-The pinned Linux whole-project Purge still uses guarded same-directory replacements for reviewed Claude history lines and matching last-session references when the native command leaves them behind. Root identity, file identity, links, mount boundaries, open processes, shared ownership and scope changes can block effects. The batch reports what it could verify and any remaining effects after provider commands. Windows supports scoped native Purge, bounded batch retry and empty-folder inspection. Guarded Purge edits and additional private cleanup, empty-folder pruning and restricted memory removal are Linux-only pending native checks.
+Claude Code controls all Purge changes to prompt history and account settings. KLeaner checks the native remainder through follow-up previews, exact project settings keys and the batch’s reviewed scope. Root identity, file identity, links, mount boundaries, open processes, shared ownership and scope changes can block effects. The batch reports remaining or unverified effects. Windows supports scoped native Purge, bounded batch retry and empty-folder inspection. Additional private cleanup, empty-folder pruning and restricted memory removal are Linux-only pending native checks.
 
 ### Linux provider runner
 
