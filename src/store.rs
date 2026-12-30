@@ -62,6 +62,8 @@ pub use linux::{checked_directory, checked_file};
 #[cfg(target_os = "linux")]
 pub(crate) use linux::{checked_file_at, physical};
 #[cfg(windows)]
+pub(crate) use windows::{FileStamp, file_stamp};
+#[cfg(windows)]
 pub use windows::{checked_directory, checked_file};
 
 #[cfg(not(any(windows, target_os = "linux")))]

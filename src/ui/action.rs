@@ -737,6 +737,9 @@ impl Action {
                     &operation.memory
                 {
                     widgets::wrapped(ui, &operation.memory.to_string());
+                    if matches!(&operation.memory, MemoryEffect::Remove(_)) {
+                        problem(ui, theme::WAITING, plan::PURGE_MEMORY_WARNING);
+                    }
                     for file in &operation.files {
                         if file.file.path.starts_with(memory) {
                             widgets::wrapped(ui, &path_text(&file.file.path));

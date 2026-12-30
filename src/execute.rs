@@ -596,10 +596,6 @@ impl Executor<'_> {
         prior: &[ItemResult],
     ) -> Done {
         let review = self.plan.batch.as_ref().expect("batch review");
-        #[cfg(windows)]
-        {
-            self.cache = Cache::default();
-        }
         let current = self.collect();
         if let Err(reason) = same_roots(self.plan, &current) {
             return Done::drift(reason);
@@ -718,10 +714,6 @@ impl Executor<'_> {
             Some(lock) => lock.clone(),
             None => cleanup::lock(&self.collect()).ok().map(std::rc::Rc::new),
         };
-        #[cfg(windows)]
-        {
-            self.cache = Cache::default();
-        }
         let data = self.collect();
         let usable = same_roots(self.plan, &data).is_ok()
             && data.running.is_empty()
@@ -971,11 +963,6 @@ impl Executor<'_> {
         program: &Program,
         request: &Request,
     ) -> Result<(ProviderData, Operation), String> {
-        #[cfg(windows)]
-        if self.plan.provider == Provider::Claude {
-            // Windows execution still requires a fresh read of surviving transcripts.
-            self.cache = Cache::default();
-        }
         let data = self.collect();
         same_roots(self.plan, &data)?;
         let fresh = plan::plan(&data, program.version, request, &check_paths);
@@ -1443,11 +1430,7 @@ impl Executor<'_> {
         {
             return Done::drift("the Claude Code program or version changed after review");
         }
-        // Reads the session files now, so that little time passes between the dry run and the purge.
-        #[cfg(windows)]
-        if unit.is_some() {
-            self.cache = Cache::default();
-        }
+        // Refresh the inventory close to the dry run and purge.
         let data = self.collect();
         #[cfg(target_os = "linux")]
         let storage = match self.coordinate(&data) {
@@ -4894,7 +4877,7 @@ fn main() {
     }
 
     #[test]
-    fn claude_rechecks_surviving_transcripts_even_with_an_unchanged_file_stamp() {
+    fn claude_rechecks_surviving_transcripts_even_with_unchanged_size_and_mtime() {
         let lab = claude();
         let f = &lab.fixture;
         let output = f.home(&format!("projects/p/{A}/tool-results/fixture.txt"));
@@ -4909,6 +4892,8 @@ fn main() {
         write(&fork, &format!("{old}\n"));
         let plan = lab.plan(Request::Delete(&ids(&[A])));
         let stamp = fs::metadata(&fork).unwrap().modified().unwrap();
+        #[cfg(windows)]
+        std::thread::sleep(std::time::Duration::from_millis(20));
         fs::write(&fork, format!("{row}\n")).unwrap();
         fs::File::options()
             .write(true)
@@ -4916,6 +4901,7 @@ fn main() {
             .unwrap()
             .set_modified(stamp)
             .unwrap();
+        assert_eq!(fs::metadata(&fork).unwrap().modified().unwrap(), stamp);
         let results = lab.execute(&plan);
         assert_eq!(statuses(&results), [Skipped], "{results:?}");
         assert_eq!(

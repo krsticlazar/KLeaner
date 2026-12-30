@@ -863,9 +863,8 @@ pub struct Transcript {
 }
 
 #[cfg(windows)]
-pub type TranscriptMemo = store::Memo<Transcript>;
+use store::FileStamp as TranscriptStamp;
 
-#[cfg(target_os = "linux")]
 pub type TranscriptMemo = HashMap<PathBuf, (TranscriptStamp, Transcript)>;
 
 #[cfg(target_os = "linux")]
@@ -904,32 +903,33 @@ impl Reader<'_> {
         metadata: Option<&Metadata>,
         read: impl FnOnce() -> Transcript,
     ) -> Transcript {
-        #[cfg(windows)]
-        return store::remembered(
-            self.transcripts,
-            path,
-            metadata.map_or(0, Metadata::len),
-            metadata.and_then(|meta| meta.modified().ok()),
-            read,
-        );
         #[cfg(target_os = "linux")]
+        let current = || {
+            store::entry_metadata(path)
+                .ok()
+                .as_ref()
+                .map(TranscriptStamp::of)
+        };
+        #[cfg(windows)]
+        let current = || store::file_stamp(self.home, path).ok();
+        #[cfg(target_os = "linux")]
+        let stamp = metadata.map(TranscriptStamp::of);
+        #[cfg(windows)]
+        let stamp = metadata.and_then(|_| current());
+        if let Some((known, value)) = self.transcripts.get(path)
+            && Some(*known) == stamp
         {
-            let stamp = metadata.map(TranscriptStamp::of);
-            if let Some((known, value)) = self.transcripts.get(path)
-                && Some(*known) == stamp
-            {
-                return value.clone();
-            }
-            let value = read();
-            if let Some(stamp) = stamp
-                && store::entry_metadata(path).is_ok_and(|meta| TranscriptStamp::of(&meta) == stamp)
-            {
-                self.transcripts.insert(path.into(), (stamp, value.clone()));
-            } else {
-                self.transcripts.remove(path);
-            }
-            value
+            return value.clone();
         }
+        let value = read();
+        if let Some(stamp) = stamp
+            && current() == Some(stamp)
+        {
+            self.transcripts.insert(path.into(), (stamp, value.clone()));
+        } else {
+            self.transcripts.remove(path);
+        }
+        value
     }
 
     fn read(
@@ -1578,7 +1578,6 @@ pub mod tests {
         assert_eq!(files, 3);
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn transcript_cache_notices_same_size_same_mtime_edits() {
         let fixture = Fixture::new();
@@ -1599,10 +1598,21 @@ pub mod tests {
                 .blocked
                 .is_empty()
         );
+        reader.remember(&path, Some(&meta()), || {
+            panic!("unchanged transcript was read again")
+        });
         let changed = initial.replace(A, B);
         assert_eq!(initial.len(), changed.len());
+        // Give the Windows file system a clock tick for the metadata change.
+        #[cfg(windows)]
+        std::thread::sleep(std::time::Duration::from_millis(20));
         fixture.write(&name, &changed);
-        fs::File::open(&path).unwrap().set_modified(stamp).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
         assert_eq!(meta().modified().unwrap(), stamp);
         assert!(
             !reader

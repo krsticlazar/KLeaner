@@ -335,6 +335,9 @@ impl DeferredResults {
     }
 }
 
+pub(crate) const PURGE_MEMORY_WARNING: &str = "Claude Code may use the listed memory files in \
+    worktrees or subfolders. If the project folder is missing, KLeaner cannot check who uses them.";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MemoryEffect {
     Kept,
@@ -354,7 +357,7 @@ impl fmt::Display for MemoryEffect {
             ),
             Self::Remove(path) => write!(
                 f,
-                "The reviewed operation will remove verified project memory in {}.",
+                "The reviewed operation will remove the listed memory files in {}.",
                 path.display()
             ),
             Self::RemoveEmpty(path) => write!(
@@ -2409,7 +2412,7 @@ fn purge(
     };
     let mut warnings = Vec::new();
     if memory_goes && !crate::claude::exclusive_memory(data, path, false) {
-        warnings.push("Review the listed memory files. Claude Code may use this memory in worktrees or subfolders, and a missing checkout cannot be checked.".into());
+        warnings.push(PURGE_MEMORY_WARNING.into());
     }
     if members
         .iter()

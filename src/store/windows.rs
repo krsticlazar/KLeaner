@@ -8,9 +8,9 @@ use std::{
 use windows_sys::Win32::{
     Foundation::GENERIC_READ,
     Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_ID_INFO, FILE_READ_ATTRIBUTES, FileIdInfo, GetFileInformationByHandle,
-        GetFileInformationByHandleEx,
+        BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FileBasicInfo,
+        FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
     },
 };
 
@@ -65,6 +65,11 @@ fn inspect(path: &Path, directory: bool) -> io::Result<(File, Identity)> {
             "the file type, identity or link count is unexpected",
         ));
     }
+    let identity = file_identity(&file)?;
+    Ok((file, identity))
+}
+
+fn file_identity(file: &File) -> io::Result<Identity> {
     // ReFS can use 128-bit file IDs. Failing to obtain the full ID is an unverified path.
     let mut id = FILE_ID_INFO::default();
     // SAFETY: the ID struct is writable and its size matches the given info class.
@@ -79,14 +84,47 @@ fn inspect(path: &Path, directory: bool) -> io::Result<(File, Identity)> {
     {
         return Err(io::Error::last_os_error());
     }
-    Ok((
-        file,
-        Identity {
-            device: id.VolumeSerialNumber,
-            file: u128::from_le_bytes(id.FileId.Identifier),
-            mount: id.VolumeSerialNumber,
-        },
-    ))
+    Ok(Identity {
+        device: id.VolumeSerialNumber,
+        file: u128::from_le_bytes(id.FileId.Identifier),
+        mount: id.VolumeSerialNumber,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FileStamp {
+    identity: Identity,
+    size: u64,
+    modified: i64,
+    changed: i64,
+}
+
+/// Metadata for reusing an inventory entry. No transcript bytes are read here.
+pub(crate) fn file_stamp(root: &Path, path: &Path) -> io::Result<FileStamp> {
+    let file = super::open(root, path)?;
+    let metadata = super::unlinked(file.metadata()?)?;
+    let mut basic = FILE_BASIC_INFO::default();
+    // SAFETY: the handle is live and the output buffer matches FileBasicInfo.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            (&raw mut basic).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if !metadata.is_file() || basic.ChangeTime <= 0 {
+        return Err(refused("the file change time is unavailable"));
+    }
+    Ok(FileStamp {
+        identity: file_identity(&file)?,
+        size: metadata.len(),
+        modified: basic.LastWriteTime,
+        changed: basic.ChangeTime,
+    })
 }
 
 pub fn checked_directory(root: &Path, path: &Path) -> io::Result<(File, Identity)> {

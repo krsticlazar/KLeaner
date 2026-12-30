@@ -601,7 +601,12 @@ fn missing_checkout_memory_is_listed_before_purge_approval() {
     wait_for(&mut harness, CONTINUE);
     click(&mut harness, CONTINUE);
     wait_for(&mut harness, ACK_PURGE);
-    assert!(harness.query_by_label_contains("MEMORY.md").is_some());
+    assert!(!shows(&harness, "Commands, files and folders"));
+    assert!(shows(&harness, "project folder is missing"));
+    let warning = harness.get_by_label_contains("worktrees or subfolders");
+    let memory = harness.get_by_label_contains("MEMORY.md");
+    assert!(warning.rect().bottom() <= memory.rect().top());
+    assert!(shows(&harness, "will remove the listed memory files"));
     wait_until_enabled_after_accepts(&mut harness, "Purge project data · 1 item");
     assert!(lab.log().iter().all(|line| line.ends_with("--dry-run")));
 }

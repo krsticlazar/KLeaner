@@ -10,7 +10,7 @@ Windows includes multi-project Claude review, scoped native Purge, ordinary Dele
 - The independent old-orphan action, new empty storage removal and automatic parent pruning, and restricted direct project memory removal.
 - Verified Claude task-output and debug/latest link removal, and added Claude temp and empty session-env cleanup after native Purge. Ordinary Windows Delete still covers reviewed private temp files and empty session-env directories.
 
-Native review on Windows protects unverified shared memory, nested or surviving-session prompts identified by the batch, nonempty MCP and tool permission fields, opaque settings, unexpected files or preview effects, and unselected dependencies. It still uses Claude's own history filter for the approved scope. The GNU target check verifies Rust types. The owner must recheck native Windows behavior below.
+After you confirm the named whole-project Purge, Claude Code removes the reviewed project entry in `.claude.json`, including nonempty MCP settings, tool permissions and opaque fields. It also removes the listed memory files even when exclusive use cannot be verified, such as when the project folder is missing or worktrees or subfolders may use the memory. Native review still blocks known storage collisions, unverified memory locations or files, nested or surviving-session prompts identified by the batch, unexpected files or preview effects, and unselected dependencies. Claude Code uses its own history filter for the approved scope. The GNU target check verifies Rust types. The owner must recheck native Windows behavior below.
 
 ## Paste into one Codex session
 
