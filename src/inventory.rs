@@ -51,6 +51,12 @@ impl ProviderData {
     pub(crate) fn leftovers(&self) -> leftovers::Leftovers {
         leftovers::Leftovers::read(self)
     }
+
+    pub(crate) fn has_other_owner(&self, id: &str) -> bool {
+        self.other_owners
+            .iter()
+            .any(|owner| !owner.is_empty() && id.starts_with(owner))
+    }
 }
 
 /// The content of session files that do not change between two inventories. Reading them, above all

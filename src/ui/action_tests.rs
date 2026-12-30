@@ -266,8 +266,8 @@ fn the_plan_holds_the_selected_sessions_after_sorting() {
 
 #[test]
 fn the_plan_sums_up_each_project_and_warns_before_it_takes_every_session() {
-    const KEEPS: &str = "This keeps the project's memory, typed prompts and settings entry. To \
-                         remove them too, go back and purge the project instead.";
+    const KEEPS: &str = "This keeps the project's memory files and settings entry. Review a project purge \
+                         to see what additional project data can be removed.";
     let lab = claude();
     let other = "eeeeeeee-0000-4000-8000-00000000000";
     for (number, project) in [(1, "large"), (2, "large"), (3, "stray"), (4, "stray")] {
@@ -579,8 +579,6 @@ fn a_large_purge_needs_two_acknowledgements_and_unknown_is_no_success() {
 #[test]
 fn a_project_without_sessions_is_purged_from_its_details() {
     let lab = bare_lab();
-    // Gone, so its memory needs its own box.
-    fs::remove_dir(lab.fixture.path("my app")).unwrap();
     let (mut harness, go) = window(&lab);
     drop(go);
     let app = harness.state_mut();
@@ -593,17 +591,11 @@ fn a_project_without_sessions_is_purged_from_its_details() {
     wait_for_plan(&mut harness);
     assert!(shows(&harness, "no sessions left"));
     assert!(!shows(&harness, "0 sessions") && !shows(&harness, "Will be deleted"));
-    assert!(shows(&harness, "Purge deletes these memory files: "));
+    assert!(shows(&harness, "Also deletes project memory and prompts."));
     let purge = "Purge Claude Code data of my app";
     click(
         &mut harness,
         "I accept that a purge removes more than sessions. See \"What will happen?\".",
-    );
-    click_confirm(&mut harness, purge);
-    assert!(shows(&harness, "Cancel"), "the memory was not accepted");
-    click(
-        &mut harness,
-        "I accept that a Git worktree elsewhere may still use the deleted memory.",
     );
     click_confirm(&mut harness, purge);
     wait_for(&mut harness, "Everything was done");
@@ -616,8 +608,7 @@ fn a_project_without_sessions_is_purged_from_its_details() {
 }
 
 #[test]
-fn unchecked_memory_cannot_be_accepted_before_its_warning_was_in_view() {
-    const ACCEPT: &str = "I accept that a Git worktree elsewhere may still use the deleted memory.";
+fn unchecked_memory_cannot_be_approved_for_native_purge() {
     let lab = bare_lab();
     fs::remove_dir(lab.fixture.path("my app")).unwrap();
     let (mut harness, _go) = window(&lab);
@@ -625,30 +616,10 @@ fn unchecked_memory_cannot_be_accepted_before_its_warning_was_in_view() {
     let ctx = harness.ctx.clone();
     let request = Request::Purge(lab.fixture.path("my app"));
     harness.state_mut().request(request, &ctx);
-    wait_for(&mut harness, ACCEPT);
-    let click = |harness: &mut Harness<App>| {
-        harness.get_by_label_contains(ACCEPT).click();
-        harness.run_steps(3);
-        let toggled = harness.get_by_label_contains(ACCEPT);
-        toggled.accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)
-    };
-    let hint = "(Read \"What will happen?\" first.)";
-    assert!(!click(&mut harness));
-    assert!(shows(&harness, hint));
-    super::action_tests::click(&mut harness, "What will happen?");
-    assert!(!click(&mut harness), "the warning is below the window");
-    // Past the warning, which is never drawn.
-    harness.key_press(Key::End);
-    harness.run_steps(3);
-    assert!(!click(&mut harness));
-    harness.key_press(Key::Home);
-    harness.run_steps(3);
-    for _ in 0..3 {
-        harness.key_press(Key::PageDown);
-        harness.run_steps(3);
-    }
-    assert!(click(&mut harness));
-    assert!(!shows(&harness, hint));
+    wait_for(&mut harness, "Nothing can be purged");
+    assert!(shows(&harness, "that memory stays"));
+    assert!(!shows(&harness, "I accept that a Git worktree"));
+    assert!(lab.log().iter().all(|line| line.ends_with("--dry-run")));
 }
 
 #[test]
@@ -831,7 +802,7 @@ fn stop_waits_for_the_current_item_and_skips_the_rest() {
     assert!(shows(&harness, "you stopped the batch"));
     assert_eq!(lab.log(), [A]);
     assert!(lab.fixture.rollout(B).exists());
-    wait_for(&mut harness, "2 sessions are still selected.");
+    wait_for(&mut harness, "still selected.");
 }
 
 #[test]
@@ -924,6 +895,9 @@ fn a_partial_result_shows_its_reason_and_leftovers() {
     ));
     // The rest is in the details.
     assert!(!shows(&harness, "Left: "));
+    // The result starts a background refresh. Its selected-count line moves the
+    // Details button when the refresh finishes, including between press and release.
+    wait_for(&mut harness, "2 sessions are still selected.");
     click(&mut harness, "Details");
     assert!(shows(&harness, "Left: 1 row(s) of"));
     harness.get_by_label("Copy results").click();
@@ -1019,7 +993,6 @@ fn the_buttons_and_boxes_stay_in_the_smallest_window() {
         let id = format!("eeeeeeee-0000-4000-8000-0000000000{number}");
         lab.fixture.claude("my app", &id);
     }
-    fs::remove_dir_all(lab.fixture.path("my app")).unwrap();
     lab.version.set(Version(2, 2, 0));
     let (mut harness, _go) = window(&lab);
     let size = egui::vec2(680.0, 400.0);
@@ -1034,21 +1007,21 @@ fn the_buttons_and_boxes_stay_in_the_smallest_window() {
             click(&mut harness, "What will happen?");
         }
         let boxes: Vec<_> = harness.get_all_by_role(Role::CheckBox).collect();
-        assert_eq!(boxes.len(), 4);
+        assert_eq!(boxes.len(), 3);
         let confirm = harness.get_all_by_label("Purge Claude Code data of my app");
         for rect in boxes.iter().map(|node| node.rect()) {
             assert!(window.contains_rect(rect), "{rect}");
         }
         for node in [harness.get_by_label("Cancel"), confirm.last().unwrap()] {
             assert!(window.contains_rect(node.rect()), "{}", node.rect());
-            assert!(boxes[3].rect().bottom() <= node.rect().top());
+            assert!(boxes[2].rect().bottom() <= node.rect().top());
         }
         // Also while the details scroll.
         let title = harness.get_all_by_label("Purge Claude Code data of my app");
         let title = title.map(|node| node.rect()).next().unwrap();
         let sure = harness.get_by_label("Are you sure? This cannot be undone.");
         assert!(window.contains_rect(title) && title.bottom() <= sure.rect().top());
-        // One of the boxes needs the details, so the way to them is in view above the boxes.
+        // The way to the details stays in view above the boxes.
         let details = harness.get_by_label("What will happen?").rect();
         let memory = harness.get_by_label("Also deletes project memory and prompts.");
         let below = memory.rect().top();

@@ -62,6 +62,10 @@ pub enum Request<'a> {
     Delete(&'a [String]),
     /// Explicit IDs in this provider home, without a surviving session.
     CleanOrphans(&'a [String]),
+    /// Explicit selection of a physical storage directory discovered empty.
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code)] // The confirmation UI for the physical directory is a later step.
+    PruneStorage(&'a Path),
     /// Every session of the project. Its memory stays.
     DeleteProject(&'a Path),
     /// `claude purge`, with the result of a dry run for the same project.
@@ -178,6 +182,9 @@ pub struct Operation {
     pub files: Vec<PlannedFile>,
     /// Each before its parent. A folder may go only once it is empty.
     pub folders: Vec<PlannedFolder>,
+    /// Additional, guarded Linux removals, independently rechecked after the session goes.
+    #[cfg(target_os = "linux")]
+    pub(crate) claude_cleanup: Vec<crate::claude::cleanup::Leaf>,
     /// An estimate, 0 if nothing is deleted.
     pub reclaimed: u64,
     pub memory: MemoryEffect,
@@ -291,6 +298,10 @@ pub enum Method {
     DeleteFiles,
     /// Only the independently reviewed shared records of an explicitly selected orphan.
     CleanOrphan,
+    #[cfg(target_os = "linux")]
+    PruneStorage,
+    #[cfg(target_os = "linux")]
+    RestrictedMemory,
     /// The provider's program does the work, and `files` are what it is expected to change. Each
     /// command is an argument list that starts with the program's name. The first failure ends the
     /// operation, so a session is kept if one of its side chats could not be deleted.
@@ -332,7 +343,7 @@ pub struct PlannedFolder {
 }
 
 /// The names below the root, if each is an ordinary name and none can be the user's own file.
-fn names<'a>(root: &Path, path: &'a Path) -> Result<Vec<&'a str>, String> {
+pub(crate) fn names<'a>(root: &Path, path: &'a Path) -> Result<Vec<&'a str>, String> {
     let names = ordinary_names(root, path)?;
     let own = names.iter().any(|name| {
         let lower = name.to_lowercase();
@@ -472,6 +483,11 @@ impl<'a> Graph<'a> {
                     graph.forks.entry(source).or_default().push(id);
                 }
             }
+            if data.provider == Provider::Claude {
+                for source in &session.tool_result_sources {
+                    graph.forks.entry(source).or_default().push(id);
+                }
+            }
         }
         for thread in &data.codex_state.threads {
             graph.threads.entry(&thread.id).or_default().push(thread);
@@ -565,7 +581,13 @@ impl<'a> Graph<'a> {
             for reason in self.differences.get(member).into_iter().flatten() {
                 add(reason.clone());
             }
-            for &fork in self.forks.get(member).into_iter().flatten() {
+            for &fork in self
+                .forks
+                .get(member)
+                .into_iter()
+                .flatten()
+                .filter(|_| self.provider == Provider::Codex)
+            {
                 // Codex deletes its own subagents too, also one that started with its history.
                 let mut children = self.children.get(member).into_iter().flatten();
                 if !planned_first.contains(fork)
@@ -789,6 +811,38 @@ pub fn plan(
 
     let (action, selected): (_, Vec<&str>) = match request {
         Request::Delete(ids) => (Action::Delete, ids.iter().map(String::as_str).collect()),
+        #[cfg(target_os = "linux")]
+        Request::PruneStorage(path) => {
+            match crate::claude::cleanup::old_storage(data, path) {
+                Ok(claude_cleanup) => plan.operations.push(Operation {
+                    subject: data
+                        .empty_storage
+                        .iter()
+                        .find(|entry| entry.path == *path)
+                        .expect("reviewed storage entry")
+                        .subject(),
+                    sessions: Vec::new(),
+                    method: Method::PruneStorage,
+                    files: Vec::new(),
+                    folders: Vec::new(),
+                    claude_cleanup,
+                    reclaimed: 0,
+                    memory: MemoryEffect::Unchanged,
+                    shared_changes: Vec::new(),
+                    kept: Vec::new(),
+                    exclusions: Vec::new(),
+                }),
+                Err(reason) => block(
+                    Subject::StorageDirectory {
+                        root: path.parent().unwrap_or(path).into(),
+                        path: path.to_path_buf(),
+                    },
+                    BlockKind::Storage,
+                    vec![reason],
+                ),
+            }
+            return Plan(plan);
+        }
         Request::CleanOrphans(ids) => {
             let mut seen = HashSet::new();
             for id in ids.iter().filter(|id| seen.insert(id.as_str())) {
@@ -809,6 +863,8 @@ pub fn plan(
                             method: Method::CleanOrphan,
                             files: Vec::new(),
                             folders: Vec::new(),
+                            #[cfg(target_os = "linux")]
+                            claude_cleanup: Vec::new(),
                             reclaimed: 0,
                             memory: MemoryEffect::Unchanged,
                             shared_changes,
@@ -843,9 +899,15 @@ pub fn plan(
                 others.find(|p| p.path.as_deref().is_some_and(|p| key(p) == key(project)))
             });
             let result = match (obstacle, found, dry_run) {
-                (Some((kind, reason)), ..) => Err((kind, vec![reason])),
-                (None, None, _) => Err((BlockKind::Selection, vec![NO_PROJECT.into()])),
-                (None, _, Err(reason)) => Err((BlockKind::Scope, vec![reason.clone()])),
+                (Some((kind, reason)), ..) => Err((kind, PurgeFailure::blocked(vec![reason]))),
+                (None, None, _) => Err((
+                    BlockKind::Selection,
+                    PurgeFailure::blocked(vec![NO_PROJECT.into()]),
+                )),
+                (None, _, Err(reason)) => Err((
+                    BlockKind::Scope,
+                    PurgeFailure::blocked(vec![reason.clone()]),
+                )),
                 (None, Some(found), Ok(dry_run)) => {
                     purge(data, &graph, project, found, dry_run, check_paths, version)
                         .map_err(|reasons| (BlockKind::Scope, reasons))
@@ -867,8 +929,46 @@ pub fn plan(
                     plan.warnings.extend(warnings.others);
                     plan.operations.push(operation);
                 }
-                Err((kind, reasons)) => {
-                    block(Subject::Project(project.to_path_buf()), kind, reasons)
+                Err((kind, failure)) => {
+                    block(
+                        Subject::Project(project.to_path_buf()),
+                        kind,
+                        failure.reasons,
+                    );
+                    #[cfg(target_os = "linux")]
+                    if failure.too_broad
+                        && residue::tested(data.provider, version)
+                        && crate::claude::cleanup::closed_inventory(data).is_ok()
+                    {
+                        let direct = self::plan(
+                            data,
+                            version,
+                            &Request::DeleteProject(project),
+                            check_paths,
+                        );
+                        plan.operations.extend(direct.operations.iter().cloned());
+                        plan.blocked.extend(
+                            direct
+                                .blocked
+                                .iter()
+                                .filter(|b| b.subject.primary_id().is_some())
+                                .cloned(),
+                        );
+                        if let Some(operation) = crate::claude::cleanup::restricted_memory(
+                            data,
+                            project,
+                            &plan.operations,
+                        ) && dry_run
+                            .as_ref()
+                            .is_ok_and(|preview| owns_memory_in_dry_run(&operation, preview))
+                        {
+                            plan.operations.push(operation);
+                        }
+                        if !plan.operations.is_empty() {
+                            plan.acknowledgements.push(Acknowledgement::ProjectPurge);
+                            plan.warnings.push("Native purge is blocked. This plan removes only the listed data. The project settings entry and any prompts without a verified session ID stay.".into());
+                        }
+                    }
                 }
             }
             return Plan(plan);
@@ -883,7 +983,7 @@ pub fn plan(
 
     let mut set = HashSet::new();
     let mut selected: Vec<_> = selected.into_iter().filter(|id| set.insert(*id)).collect();
-    if data.provider == Provider::Codex && action == Action::Delete {
+    if action == Action::Delete {
         let (mut queue, covered): (Vec<_>, Vec<_>) = selected
             .into_iter()
             .partition(|id| graph.covered_by(id, &set).is_none());
@@ -938,12 +1038,12 @@ pub fn plan(
                         ],
                     ));
                 }
-                session_operation(data, action, &members, check_paths, version)
+                session_operation(data, action, &members, check_paths, version, &planned_first)
                     .map_err(|e| (BlockKind::Scope, vec![e]))
             });
         match result {
             Ok(operation) => {
-                if data.provider == Provider::Codex && action == Action::Delete {
+                if action == Action::Delete {
                     planned_first.extend(operation.sessions.iter().filter_map(|member| {
                         graph
                             .sessions
@@ -982,6 +1082,13 @@ pub fn plan(
                 vec![format!("it goes with {owner}, which is blocked")],
             );
         }
+    }
+    #[cfg(target_os = "linux")]
+    if data.provider == Provider::Claude
+        && action == Action::Delete
+        && residue::tested(data.provider, version)
+    {
+        crate::claude::cleanup::prune_after_delete(data, &mut plan.operations);
     }
     Plan(plan)
 }
@@ -1090,6 +1197,72 @@ fn owned(
     Ok((files, folders))
 }
 
+fn protected_claude(
+    data: &ProviderData,
+    members: &[Member],
+    already_planned: &HashSet<&str>,
+) -> Vec<Kept> {
+    let selected: HashSet<_> = members.iter().map(|m| m.session.id.as_str()).collect();
+    let outside = |session: &&Session| {
+        !selected.contains(session.id.as_str()) && !already_planned.contains(session.id.as_str())
+    };
+    let survivors = || {
+        data.projects
+            .iter()
+            .flat_map(|p| &p.sessions)
+            .filter(outside)
+    };
+    let unclear = data
+        .notes
+        .iter()
+        .any(|note| note.contains("project folder") || note.contains("projects folder"))
+        || survivors().any(|s| s.tool_result_scan_incomplete);
+    let home = ready_root(&data.roots, RootKind::ClaudeHome);
+    let mut kept = Vec::new();
+    for member in members.iter().filter(|m| m.role == Role::Session) {
+        let s = member.session;
+        if (unclear || survivors().any(|other| other.tool_result_sources.contains(&s.id)))
+            && let Some((_, folder)) = transcript(s)
+        {
+            let owned = folder.join(&s.id);
+            for entry in s.folders.iter().filter(|p| {
+                p.starts_with(&owned) && p.file_name().is_some_and(|n| n == "tool-results")
+            }) {
+                kept.push(Kept {
+                    path: entry.clone(),
+                    size: None,
+                    reason: crate::claude::TOOL_RESULTS_SHARED,
+                });
+            }
+        }
+        if s.task_list_shared
+            && let Some(home) = home
+        {
+            let tasks = home.join("tasks").join(&s.id);
+            if s.folders.contains(&tasks) {
+                kept.push(Kept {
+                    path: tasks,
+                    size: None,
+                    reason: "a task-list override can share this list with another session",
+                });
+            }
+        }
+    }
+    kept
+}
+
+fn exclude_protected(
+    kept: &[Kept],
+    files: &mut Vec<PlannedFile>,
+    folders: &mut Vec<PlannedFolder>,
+) {
+    let under = |path: &Path| kept.iter().any(|k| path.starts_with(&k.path));
+    files.retain(|file| !under(&file.file.path));
+    folders.retain(|folder| {
+        !under(&folder.path) && !kept.iter().any(|k| k.path.starts_with(&folder.path))
+    });
+}
+
 fn planned(members: &[Member]) -> Vec<PlannedSession> {
     let session = |member: &Member| PlannedSession {
         id: member.session.id.clone(),
@@ -1124,10 +1297,11 @@ fn session_operation(
     members: &[Member],
     check_paths: PathCheck,
     version: Option<Version>,
+    already_planned: &HashSet<&str>,
 ) -> Result<Operation, String> {
     let first = members.first().ok_or("there is no selected session")?;
     let main = first.session;
-    let (mut files, folders) = owned(data, members)?;
+    let (mut files, mut folders) = owned(data, members)?;
     let mut kept: Vec<_> = members
         .iter()
         .flat_map(|member| member.session.kept.iter().cloned())
@@ -1139,6 +1313,9 @@ fn session_operation(
             let (path, folder) = transcript(main).ok_or("its transcript was not found")?;
             // Until the transcript is gone, a failed session stays visible and can be retried.
             files.sort_by_key(|planned| planned.file.path == path);
+            let protected = protected_claude(data, members, already_planned);
+            exclude_protected(&protected, &mut files, &mut folders);
+            kept.extend(protected);
             let beside = data.unassigned.iter();
             kept.extend(beside.filter(|k| k.path.starts_with(folder)).cloned());
             method = Method::DeleteFiles;
@@ -1200,6 +1377,12 @@ fn session_operation(
     }
     check_paths(&files, &folders)?;
     let sessions = planned(members);
+    #[cfg(target_os = "linux")]
+    let claude_cleanup = if data.provider == Provider::Claude {
+        crate::claude::cleanup::session_extras(data, &sessions, &mut kept, &mut exclusions, version)
+    } else {
+        Vec::new()
+    };
     if action == Action::Delete {
         let (edits, kept) = residue::plan(data, version, &sessions);
         shared_changes.extend(edits);
@@ -1216,6 +1399,8 @@ fn session_operation(
         },
         files,
         folders,
+        #[cfg(target_os = "linux")]
+        claude_cleanup,
         memory,
         shared_changes,
         kept,
@@ -1235,13 +1420,11 @@ fn claude_leftovers(data: &ProviderData, id: &str) -> Vec<Exclusion> {
              and after a crash in sessions until Claude Code starts again"
         )),
         Shared(
-            "a fork of this session, if there is one, keeps its own copy of the conversation, but \
-         loses the full text of large tool results"
+            "pasted text, plans, shell snapshots and numbered scratch folders are shared and stay"
                 .into(),
         ),
         Shared(
-            "pasted text, plans, shell snapshots and numbered scratch folders are shared and stay"
-                .into(),
+            "a fork keeps its own copy of the conversation. KLeaner keeps tool results that another session can still use".into(),
         ),
         Unverified(CLAUDE_OTHER_PLACES.into()),
         ProviderManaged(
@@ -1440,6 +1623,47 @@ struct PurgeWarnings {
     others: Vec<String>,
 }
 
+struct PurgeFailure {
+    reasons: Vec<String>,
+    #[cfg(target_os = "linux")]
+    too_broad: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn owns_memory_in_dry_run(operation: &Operation, preview: &DryRun) -> bool {
+    let (MemoryEffect::Remove(path) | MemoryEffect::RemoveEmpty(path)) = &operation.memory else {
+        return false;
+    };
+    preview.similar.is_empty()
+        && !preview
+            .notes
+            .iter()
+            .any(|note| note.starts_with("Transcripts stay"))
+        && preview.items.iter().any(|item| {
+            item.kind == ItemKind::Folder
+                && item.description == "project transcripts (.jsonl) and memory/"
+                && Some(Path::new(&item.value)) == path.parent()
+        })
+}
+
+impl PurgeFailure {
+    fn blocked(reasons: Vec<String>) -> Self {
+        Self {
+            reasons,
+            #[cfg(target_os = "linux")]
+            too_broad: false,
+        }
+    }
+
+    fn broad(reasons: Vec<String>) -> Self {
+        Self {
+            reasons,
+            #[cfg(target_os = "linux")]
+            too_broad: true,
+        }
+    }
+}
+
 /// The scope comes from the dry run. The inventory is only used to check and describe it.
 fn purge(
     data: &ProviderData,
@@ -1449,7 +1673,7 @@ fn purge(
     dry_run: &DryRun,
     check_paths: PathCheck,
     version: Option<Version>,
-) -> Result<(Operation, PurgeWarnings), Vec<String>> {
+) -> Result<(Operation, PurgeWarnings), PurgeFailure> {
     let mut members = Vec::new();
     // Each reason once, with the sessions that have it.
     let mut found: Vec<(String, Vec<&str>)> = Vec::new();
@@ -1482,7 +1706,10 @@ fn purge(
         reasons.extend(data.blocked.iter().cloned());
         reasons.dedup();
     }
-    let one = |reason: String| vec![reason];
+    let one = |reason: String| PurgeFailure::blocked(vec![reason]);
+    if !reasons.is_empty() {
+        return Err(PurgeFailure::blocked(reasons));
+    }
     // Its data would go too.
     let inside = key(path) + std::path::MAIN_SEPARATOR_STR;
     let below = |other: &Path| key(other).starts_with(&inside);
@@ -1494,7 +1721,7 @@ fn purge(
         )
     }));
     if !reasons.is_empty() {
-        return Err(reasons);
+        return Err(PurgeFailure::broad(reasons));
     }
     let argument = purge_path(path);
     let argument = argument
@@ -1507,6 +1734,12 @@ fn purge(
     let home = ready_root(&data.roots, RootKind::ClaudeHome)
         .ok_or_else(|| one("the Claude home cannot be read".into()))?;
     let (mut files, mut folders) = owned(data, &members).map_err(one)?;
+    let protected = protected_claude(data, &members, &HashSet::new());
+    reasons.extend(
+        protected
+            .iter()
+            .map(|k| format!("{} stays because {}", k.path.display(), k.reason)),
+    );
     let is = |a: &Path, b: &Path| key(a) == key(b);
     let entries = data.entries.iter().flatten().map(Path::new);
     let two_spellings = |a: &str, b: &str| {
@@ -1540,6 +1773,7 @@ fn purge(
     let mut listed: Vec<&Path> = Vec::new();
     let mut transcripts: Vec<(&Path, bool)> = Vec::new();
     let mut shared_changes = Vec::new();
+    let mut too_broad = !protected.is_empty();
     #[cfg(target_os = "linux")]
     if dry_run
         .items
@@ -1570,6 +1804,7 @@ fn purge(
                     }
                     (Some(_), description) => {
                         if description.ends_with("; any memory kept elsewhere stays") {
+                            too_broad = true;
                             reasons.push(
                                 "a folder below this one has memory of its own; purge that one first"
                                     .into(),
@@ -1598,6 +1833,7 @@ fn purge(
                         !is(Path::new(name), path)
                     }
                 }) {
+                    too_broad = true;
                     // The main repository's, if this is a subfolder or a worktree of it.
                     reasons.push(format!(
                         "the purge would also remove the settings entry of {other}"
@@ -1631,6 +1867,11 @@ fn purge(
             };
             reasons.push(two_spellings(&path(other), &path(item)));
         } else if !expected || twice {
+            too_broad |= !expected
+                && matches!(
+                    item.kind,
+                    ItemKind::Folder | ItemKind::File | ItemKind::Filter
+                );
             reasons.push(format!(
                 "the dry run has an unexpected item: {}",
                 item.value
@@ -1731,6 +1972,7 @@ fn purge(
                     )),
                 }
             } else if entry.path.starts_with(folder) && stays.is_none() {
+                too_broad = true;
                 reasons.push(format!(
                     "{} is in the project's folder, and it is not known what a purge does with it",
                     entry.path.display()
@@ -1777,18 +2019,36 @@ fn purge(
             "the dry run and the inventory disagree on which projects share the folder".into(),
         );
     }
-    if !reasons.is_empty() {
-        return Err(reasons);
+    if memory_goes && !crate::claude::exclusive_memory(data, path) {
+        too_broad = true;
+        reasons.push(format!(
+            "KLeaner cannot verify that the memory for {} is exclusive; that memory stays",
+            path.display()
+        ));
     }
-    check_paths(&files, &folders).map_err(one)?;
     #[cfg(target_os = "linux")]
     let history_warning = {
         let ids: Vec<_> = members
             .iter()
             .map(|member| member.session.id.as_str())
             .collect();
-        residue::purge(data, Path::new(argument), &ids).map_err(one)?
+        match residue::purge(data, Path::new(argument), &ids) {
+            Ok(warning) => warning,
+            Err(reason) => {
+                too_broad = true;
+                reasons.push(reason);
+                None
+            }
+        }
     };
+    if !reasons.is_empty() {
+        return Err(if too_broad {
+            PurgeFailure::broad(reasons)
+        } else {
+            PurgeFailure::blocked(reasons)
+        });
+    }
+    check_paths(&files, &folders).map_err(one)?;
 
     // The rest was not mentioned, such as the temp folder.
     let covered = |path: &Path| {
@@ -1803,18 +2063,10 @@ fn purge(
     let (files, remaining): (Vec<_>, Vec<_>) = files
         .into_iter()
         .partition(|planned| covered(&planned.file.path));
-    let mut exclusions: Vec<_> = remaining
+    let (purged_folders, remaining_folders): (Vec<_>, Vec<_>) = folders
         .into_iter()
-        .map(|planned| Exclusion::Path(planned.file.path))
-        .collect();
-    let mut purged_folders = Vec::new();
-    for folder in folders {
-        if covered(&folder.path) {
-            purged_folders.push(folder);
-        } else {
-            exclusions.push(Exclusion::Path(folder.path));
-        }
-    }
+        .partition(|folder| covered(&folder.path));
+    let mut exclusions = Vec::new();
     use Exclusion::{OutsideScope, ProviderManaged, Shared, Unverified};
     exclusions.extend([
         ProviderManaged(format!(
@@ -1875,9 +2127,37 @@ fn purge(
     #[cfg(target_os = "linux")]
     exclusions.extend(history_warning.map(Exclusion::Unverified));
     let sessions = planned(&members);
+    #[cfg(target_os = "linux")]
+    let claude_cleanup = crate::claude::cleanup::purge_extras(
+        data,
+        &sessions,
+        remaining,
+        remaining_folders,
+        &mut kept,
+        &mut exclusions,
+        version,
+    );
+    #[cfg(windows)]
+    exclusions.extend(
+        remaining
+            .into_iter()
+            .map(|file| Exclusion::Path(file.file.path))
+            .chain(
+                remaining_folders
+                    .into_iter()
+                    .map(|folder| Exclusion::Path(folder.path)),
+            ),
+    );
     let (edits, unverified) = residue::plan(data, version, &sessions);
     shared_changes.extend(edits);
     exclusions.extend(unverified);
+    let reclaimed = total(&files);
+    #[cfg(target_os = "linux")]
+    let reclaimed = reclaimed
+        + claude_cleanup
+            .iter()
+            .map(crate::claude::cleanup::Leaf::size)
+            .sum::<u64>();
     let operation = Operation {
         subject: Subject::Project(PathBuf::from(argument)),
         sessions,
@@ -1887,9 +2167,11 @@ fn purge(
                 .into(),
             dry_run: dry_run.clone(),
         },
-        reclaimed: total(&files),
+        reclaimed,
         files,
         folders: purged_folders,
+        #[cfg(target_os = "linux")]
+        claude_cleanup,
         memory,
         shared_changes,
         kept,
@@ -2193,6 +2475,8 @@ pub mod tests {
                 Method::Run(commands) => commands.clone(),
                 Method::Purge { command, .. } => vec![command.clone()],
                 Method::DeleteFiles | Method::CleanOrphan => Vec::new(),
+                #[cfg(target_os = "linux")]
+                Method::PruneStorage | Method::RestrictedMemory => Vec::new(),
             })
             .collect()
     }
@@ -3032,13 +3316,18 @@ pub mod tests {
                 && operation.memory.to_string().contains("worktrees")
         );
         let files: u64 = operation.files.iter().map(|f| f.file.size).sum();
+        #[cfg(target_os = "linux")]
+        let files = files
+            + operation
+                .claude_cleanup
+                .iter()
+                .map(crate::claude::cleanup::Leaf::size)
+                .sum::<u64>();
         assert_eq!(plan.reclaimed(), files);
         // The dry run does not mention these.
         for stays in [
-            "x.output",
             "deleted-transcripts",
             "two empty files per session",
-            "session-env",
             "pasted text, plans and shell snapshots can stay",
             "usage-data",
             "child-logs",
@@ -3053,6 +3342,24 @@ pub mod tests {
                 "{stays}"
             );
         }
+        #[cfg(target_os = "linux")]
+        for suffix in ["x.output", A] {
+            assert!(
+                operation
+                    .claude_cleanup
+                    .iter()
+                    .any(|leaf| leaf.path.ends_with(suffix))
+            );
+        }
+        #[cfg(windows)]
+        for suffix in ["x.output", "session-env"] {
+            assert!(
+                operation
+                    .exclusions
+                    .iter()
+                    .any(|item| item.to_string().contains(suffix))
+            );
+        }
         assert!(plan.confirm(&[]).is_none());
         assert!(plan.confirm(&[Acknowledgement::ProjectPurge]).is_some());
         assert_blocked(
@@ -3064,7 +3371,12 @@ pub mod tests {
         let shown = |name: &str| fixture.home(name).display().to_string();
         let blocked = |text: &str, reason: &str| {
             let plan = purge(&data, TESTED_CLAUDE[1], text);
-            assert!(plan.operations.is_empty(), "{reason}");
+            assert!(
+                plan.operations
+                    .iter()
+                    .all(|o| !matches!(o.method, Method::Purge { .. })),
+                "{reason}"
+            );
             assert_blocked(&plan, path, reason);
         };
         for item in [
@@ -3335,19 +3647,19 @@ pub mod tests {
         fixture.settings(&[&settings_path(project.to_str().unwrap())]);
         fs::remove_dir(project).unwrap();
         let [_, mut data] = fixture.collect();
-        let both = [
-            Acknowledgement::ProjectPurge,
-            Acknowledgement::MemoryUnchecked,
-        ];
-        for (missing, text) in [(Some(true), "no longer exists"), (None, "not checked")] {
+        for missing in [Some(true), None] {
             data.projects[0].folder_missing = missing;
             let plan = purge(&data, " and memory/");
-            assert_eq!(plan.acknowledgements, both);
-            assert!(plan.confirm(&both[..1]).is_none() && plan.confirm(&both).is_some());
-            assert!(plan.warnings[1].contains(text));
-            assert!(plan.warnings[1].ends_with("MEMORY.md"));
-            // The memory stays.
-            assert_eq!(purge(&data, "").acknowledgements, both[..1]);
+            assert_blocked(
+                &plan,
+                project.to_str().unwrap(),
+                "cannot verify that the memory",
+            );
+            assert!(plan.operations.is_empty());
+            assert_eq!(
+                purge(&data, "").acknowledgements,
+                [Acknowledgement::ProjectPurge]
+            );
         }
     }
 
@@ -3456,17 +3768,23 @@ pub mod tests {
                 "  {kind}:    {}\n           x",
                 fixture.home(place).display()
             );
-            blocked_by(
-                &purge(&data, Some(ALL), &[&more], ""),
-                item,
-                "unexpected item",
+            let fallback = purge(&data, Some(ALL), &[&more], "");
+            assert_blocked(&fallback, item, "unexpected item");
+            assert!(
+                fallback
+                    .operations
+                    .iter()
+                    .all(|o| !matches!(o.method, Method::Purge { .. }))
             );
         }
         let main = "  config: projects[\"D:/other\"]\n           project entry";
-        blocked_by(
-            &purge(&data, Some(ALL), &[main], ""),
-            item,
-            "settings entry of D:/other",
+        let fallback = purge(&data, Some(ALL), &[main], "");
+        assert_blocked(&fallback, item, "settings entry of D:/other");
+        assert!(
+            fallback
+                .operations
+                .iter()
+                .all(|o| !matches!(o.method, Method::Purge { .. }))
         );
 
         // A worktree with sessions uses the memory. Without a folder that goes, this is only a note.
@@ -3490,7 +3808,12 @@ pub mod tests {
         let extra = folder.join("extra.txt");
         write(&extra, "x");
         let [_, data] = fixture.collect();
-        assert!(purge(&data, Some(ALL), &[], "").operations.is_empty());
+        let fallback = purge(&data, Some(ALL), &[], "");
+        assert_blocked(&fallback, item, "not known what a purge does with it");
+        #[cfg(target_os = "linux")]
+        assert_eq!(fallback.operations[0].method, Method::RestrictedMemory);
+        #[cfg(windows)]
+        assert!(fallback.operations.is_empty());
         fs::remove_file(extra).unwrap();
 
         fs::remove_file(folder.join("memory/MEMORY.md")).unwrap();
@@ -3540,12 +3863,7 @@ pub mod tests {
         fs::remove_dir(project).unwrap();
         let [_, mut data] = fixture.collect();
         let plan = purge(&data, Some(ALL), "");
-        let both = [
-            Acknowledgement::ProjectPurge,
-            Acknowledgement::MemoryUnchecked,
-        ];
-        assert_eq!(plan.acknowledgements, both);
-        assert!(plan.warnings[1].ends_with("MEMORY.md"));
+        blocked_by(&plan, item, "cannot verify that the memory");
         data.without_sessions[0].folder_missing = None;
         blocked_by(
             &purge(&data, Some(ALL), ""),

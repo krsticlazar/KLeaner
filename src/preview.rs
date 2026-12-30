@@ -117,6 +117,10 @@ fn describe(plan: &Plan, _program: Option<Program>) -> String {
         }
         match &operation.method {
             Method::CleanOrphan => line("  Separate cleanup of the reviewed orphan records".into()),
+            #[cfg(target_os = "linux")]
+            Method::PruneStorage | Method::RestrictedMemory => {
+                line("  Remove only the reviewed storage entries".into())
+            }
             Method::DeleteFiles => {
                 line("  KLeaner deletes these files, then the empty folders".into());
             }
@@ -137,6 +141,10 @@ fn describe(plan: &Plan, _program: Option<Program>) -> String {
         }
         for folder in &operation.folders {
             line(format!("  folder: {}", folder.path.display()));
+        }
+        #[cfg(target_os = "linux")]
+        for entry in &operation.claude_cleanup {
+            line(format!("  exact cleanup: {}", entry.path.display()));
         }
         line(format!("  memory: {}", operation.memory));
         for change in &operation.shared_changes {

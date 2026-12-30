@@ -322,10 +322,7 @@ pub(super) fn gone(
     };
     let depends = |s: &crate::model::Session| s.forked_from.as_deref() == Some(id);
     let sessions = data.projects.iter().flat_map(|p| &p.sessions);
-    let known = data
-        .other_owners
-        .iter()
-        .any(|owner| owner == id || (!owner.is_empty() && id.starts_with(owner)));
+    let known = data.has_other_owner(id);
     let restore_source = data
         .unassigned
         .iter()
@@ -342,7 +339,16 @@ pub(super) fn gone(
                 entry.reason == "a state database of an older Codex version"
                     || crate::codex::thread_id(name) == Some(id)
             } else {
-                entry.path.components().any(|c| c.as_os_str() == "projects") && name.starts_with(id)
+                entry.path.components().any(|c| c.as_os_str() == "projects")
+                    && name.starts_with(id)
+                    && !(name == id
+                        && ready_root(&data.roots, RootKind::ClaudeHome).is_some_and(|home| {
+                            crate::claude::cleanup::only_retained_results(
+                                home,
+                                &entry.path,
+                                &operation.kept,
+                            )
+                        }))
             }
         });
     let linked = data

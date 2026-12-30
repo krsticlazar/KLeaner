@@ -78,9 +78,7 @@ pub(super) fn keep_task_links(
         return false;
     }
     let session = &mut out.sessions[index];
-    session
-        .kept
-        .push(tasks.kept("links to subagent transcripts stay in the temp folder"));
+    session.kept.push(tasks.kept(super::TASK_OUTPUT_LINKS));
     for item in items.iter().filter(|e| e.name != "tasks") {
         super::add(session, item);
     }

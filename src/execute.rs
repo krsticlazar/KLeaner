@@ -7,10 +7,12 @@ mod cleanup;
 #[path = "execute/mutation.rs"]
 pub(crate) mod mutation;
 
+#[cfg(target_os = "linux")]
+use crate::plan::PlannedSession;
 use crate::{
     claude, codex,
     inventory::{self, Cache, ProviderData, key},
-    model::{Root, RootKind, RootState, Session, Subject, ready_root},
+    model::{Provider, Root, RootKind, RootState, Session, Subject, ready_root},
     plan::{
         self, Acknowledgement, ConfirmedPlan, Contents, DryRun, Method, Operation, PlannedFile,
         PlannedFolder, Request, SAFE_PURGE, SharedEffect, check_paths, explain_blocks, purge_path,
@@ -21,8 +23,6 @@ use crate::{
     run::{self, Outcome, Program},
     store::Env,
 };
-#[cfg(target_os = "linux")]
-use crate::{model::Provider, plan::PlannedSession};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     ffi::OsStr,
@@ -501,6 +501,11 @@ impl Executor<'_> {
                 }
             }
             (Subject::Orphan(id), Method::CleanOrphan) => self.clean_orphan(operation, id),
+            #[cfg(target_os = "linux")]
+            (Subject::StorageDirectory { path, .. }, Method::PruneStorage)
+            | (Subject::Project(path), Method::RestrictedMemory) => {
+                self.claude_storage(operation, path)
+            }
             (Subject::Project(project), Method::Purge { command, .. }) => {
                 self.purge(operation, project, command)
             }
@@ -509,6 +514,58 @@ impl Executor<'_> {
                 "this subject has no supported operation",
             ),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn claude_storage(&mut self, operation: &Operation, path: &Path) -> Done {
+        use claude::cleanup::{closed_inventory, old_storage, restricted_memory};
+        let checked = (|| -> Result<_, String> {
+            if operation.method == Method::RestrictedMemory
+                && !residue::tested(Provider::Claude, self.find()?.version)
+            {
+                return Err(residue::disabled().into());
+            }
+            let data = self.collect();
+            same_roots(self.plan, &data)?;
+            closed_inventory(&data)?;
+            let lock = cleanup::lock(&data).map_err(|e| e.to_string())?;
+            let fresh = if operation.method == Method::PruneStorage {
+                old_storage(&data, path)?
+            } else {
+                restricted_memory(&data, path, &[])
+                    .ok_or("this project's memory can no longer be verified as exclusive")?
+                    .claude_cleanup
+            };
+            if fresh != operation.claude_cleanup {
+                return Err("the storage entries changed after the preview".into());
+            }
+            Ok(lock)
+        })();
+        let _lock = match checked {
+            Ok(lock) => lock,
+            Err(reason) => return Done::untouched(Status::Skipped, reason),
+        };
+        let mut removed = 0;
+        let mut failure = None;
+        for leaf in &operation.claude_cleanup {
+            if let Err(e) = leaf.remove(self.access.processes) {
+                failure = Some((Status::Failed, format!("{}: {e}", leaf.path.display())));
+                break;
+            }
+            removed += 1;
+        }
+        let remaining = operation
+            .claude_cleanup
+            .iter()
+            .filter_map(|leaf| file_remaining(&leaf.path))
+            .collect();
+        judge(
+            removed,
+            operation.claude_cleanup.len(),
+            failure,
+            remaining,
+            Vec::new(),
+        )
     }
 
     fn clean_orphan(&mut self, operation: &Operation, id: &str) -> Done {
@@ -605,6 +662,10 @@ impl Executor<'_> {
         program: &Program,
         request: &Request,
     ) -> Result<(ProviderData, Operation), String> {
+        if self.plan.provider == Provider::Claude {
+            // A surviving transcript can add a dependency without changing a target file.
+            self.cache = Cache::default();
+        }
         let data = self.collect();
         same_roots(self.plan, &data)?;
         let fresh = plan::plan(&data, program.version, request, &check_paths);
@@ -898,8 +959,8 @@ impl Executor<'_> {
     fn delete_files(&mut self, operation: &Operation) -> Done {
         let checked = self
             .find()
-            .and_then(|program| Ok((self.recheck(&program, operation, 0)?.0, program)));
-        let (before, program) = match checked {
+            .and_then(|program| Ok((self.recheck(&program, operation, 0)?, program)));
+        let ((before, fresh), program) = match checked {
             Ok(value) => value,
             Err(reason) => return Done::untouched(Status::Skipped, reason),
         };
@@ -909,10 +970,14 @@ impl Executor<'_> {
             Err(reason) => return Done::untouched(Status::Skipped, reason),
         };
         #[cfg(target_os = "linux")]
-        let prepared = residue::tested(before.provider, program.version)
-            .then(|| cleanup::Prepared::new(operation, &operation.sessions));
+        let prepared = residue::tested(before.provider, program.version).then(|| {
+            cleanup::Prepared::new(
+                operation,
+                &residue::claude_members(&before, &operation.sessions),
+            )
+        });
         #[cfg(windows)]
-        let _ = program;
+        let _ = (program, fresh);
         let failure = remove(&operation.files, &operation.folders, self.access.processes)
             .err()
             .map(|reason| (Status::Failed, reason));
@@ -924,11 +989,14 @@ impl Executor<'_> {
             judge(gone, total, failure, left, lost(operation, &before)),
         );
         #[cfg(target_os = "linux")]
-        if let (Some(prepared), Some(storage)) = (prepared, storage) {
-            self.finish_claude(operation, &before, &mut done, &storage, prepared);
-        } else if done.status == Status::Deleted {
-            add_cleanup(&mut done, remaining_shared(&before, operation, false));
-        }
+        self.finish_claude(
+            operation,
+            &fresh,
+            &before,
+            &mut done,
+            storage.as_ref(),
+            prepared,
+        );
         #[cfg(windows)]
         if done.status == Status::Deleted {
             add_cleanup(&mut done, remaining_shared(&before, operation, false));
@@ -940,26 +1008,36 @@ impl Executor<'_> {
     fn finish_claude(
         &mut self,
         operation: &Operation,
+        fresh: &Operation,
         before: &ProviderData,
         done: &mut Done,
-        storage: &mutation::StorageLock,
-        prepared: cleanup::Prepared,
+        storage: Option<&mutation::StorageLock>,
+        prepared: Option<cleanup::Prepared>,
     ) {
-        self.cache = Cache::default();
-        let after = self.collect();
-        if !lost(operation, before).is_empty() {
+        let original_status = done.status;
+        if (storage.is_none() || prepared.is_none()) && operation.claude_cleanup.is_empty() {
+            if done.status == Status::Deleted {
+                add_cleanup(done, remaining_shared(before, operation, false));
+            }
             return;
         }
+        self.cache = Cache::default();
+        let after = self.collect();
+        let changed_elsewhere = !lost(operation, before).is_empty();
         let gone: Vec<_> = operation
             .sessions
             .iter()
             .filter(|member| {
-                crate::model::is_session_id(&member.id)
+                !changed_elsewhere
+                    && !before.has_other_owner(&member.id)
+                    && crate::model::is_session_id(&member.id)
                     && cleanup::gone(self.plan, &after, member, operation)
             })
             .cloned()
             .collect();
-        if !gone.is_empty() {
+        if let (Some(storage), Some(prepared)) = (storage, prepared)
+            && !gone.is_empty()
+        {
             let mut results = prepared.finish(storage, Provider::Claude, operation, &gone, || {
                 self.verify_cleanup(operation, &gone)
             });
@@ -968,6 +1046,48 @@ impl Executor<'_> {
         } else if done.status == Status::Deleted && !operation.sessions.is_empty() {
             add_cleanup(done, remaining_shared(before, operation, false));
         }
+        let temp = ready_root(&before.roots, RootKind::ClaudeTemp);
+        let temp_lock = temp
+            .filter(|root| {
+                operation
+                    .claude_cleanup
+                    .iter()
+                    .any(|leaf| leaf.root == *root)
+            })
+            .and_then(|root| mutation::StorageLock::acquire(&[root]).ok());
+        let mut left = Vec::new();
+        for leaf in &operation.claude_cleanup {
+            if leaf.absent() {
+                continue;
+            }
+            let eligible = storage.is_some()
+                && !changed_elsewhere
+                && (Some(leaf.root.as_path()) != temp || temp_lock.is_some())
+                && claude::cleanup::closed_inventory(&after).is_ok()
+                && same_roots(self.plan, &after).is_ok()
+                && leaf
+                    .owner
+                    .as_ref()
+                    .map_or(original_status == Status::Deleted, |id| {
+                        gone.iter().any(|s| s.id == *id)
+                    });
+            if !eligible || !fresh.claude_cleanup.contains(leaf) {
+                left.push(EffectResult::Kept(format!(
+                    "{} stays because cleanup could not be reverified",
+                    leaf.path.display()
+                )));
+            } else if let Err(error) = leaf.remove(self.access.processes) {
+                left.push(EffectResult::Failed(format!(
+                    "{}: {error}",
+                    leaf.path.display()
+                )));
+            }
+        }
+        if !left.is_empty() && done.status == Status::Deleted && !done.surprise {
+            done.status = Status::Partial;
+            add_reason(&mut done.reason, "some reviewed private cleanup remains");
+        }
+        done.leftovers.extend(left);
     }
 
     fn purge(&mut self, operation: &Operation, project: &Path, command: &[String]) -> Done {
@@ -999,14 +1119,14 @@ impl Executor<'_> {
             project,
             dry_run: dry_run_locked(&program, &data, project, access.folder, access.timeout),
         };
-        let before = match self.plan_again(&program, &request) {
+        let (before, fresh) = match self.plan_again(&program, &request) {
             // Everything, also the notes of the dry run and the files of the memory.
             Ok((data, fresh))
                 if is_rest(operation, &fresh, 0)
                     && fresh.memory == operation.memory
-                    && fresh.kept == operation.kept =>
+                    && same_purge_kept(operation, &fresh) =>
             {
-                data
+                (data, fresh)
             }
             Ok((_, fresh)) if fresh.method != operation.method => {
                 return skipped("the dry run has changed since the preview".into());
@@ -1024,8 +1144,12 @@ impl Executor<'_> {
             return skipped(reason.into());
         }
         #[cfg(target_os = "linux")]
-        let prepared = residue::tested(before.provider, program.version)
-            .then(|| cleanup::Prepared::new(operation, &operation.sessions));
+        let prepared = residue::tested(before.provider, program.version).then(|| {
+            cleanup::Prepared::new(
+                operation,
+                &residue::claude_members(&before, &operation.sessions),
+            )
+        });
         let output = run::run(
             &program.path,
             &command[1..],
@@ -1051,13 +1175,19 @@ impl Executor<'_> {
 
         let failure = problem(&output);
         let mut done = judge(gone, total, failure, left, lost(operation, &before));
+        let native_status = done.status;
 
         #[cfg(target_os = "linux")]
-        if let (Some(prepared), Some(storage)) = (prepared, storage) {
-            self.finish_claude(operation, &before, &mut done, &storage, prepared);
-        } else if done.status == Status::Deleted && !operation.sessions.is_empty() {
-            add_cleanup(&mut done, remaining_shared(&before, operation, false));
-        }
+        self.finish_claude(
+            operation,
+            &fresh,
+            &before,
+            &mut done,
+            storage.as_ref(),
+            prepared,
+        );
+        #[cfg(windows)]
+        let _ = fresh;
         #[cfg(windows)]
         if done.status == Status::Deleted && !operation.sessions.is_empty() {
             add_cleanup(&mut done, remaining_shared(&before, operation, false));
@@ -1077,7 +1207,7 @@ impl Executor<'_> {
             run_dry_run(&program, path, access.folder, access.timeout)
         };
         let started = !matches!(output.outcome, Outcome::NotStarted(_));
-        if matches!(done.status, Status::Failed | Status::Partial) && started {
+        if matches!(native_status, Status::Failed | Status::Partial) && started {
             // The purge can have removed only what the inventory does not list.
             let now = again(project).and_then(|output| parse_dry_run(&output));
             let same = matches!((&operation.method, &now),
@@ -1092,7 +1222,7 @@ impl Executor<'_> {
                 done.leftovers.extend(still_there(&now, project));
                 add_reason(&mut done.reason, &how_to_finish(project));
             }
-        } else if done.status == Status::Deleted {
+        } else if native_status == Status::Deleted {
             // Claude Code can leave the entry and the prompts of another spelling of the path, and
             // its dry run then says that nothing is left.
             let mut spellings = vec![purge_path(project)];
@@ -1299,6 +1429,13 @@ fn space(operation: &Operation) -> Option<u64> {
         .files
         .iter()
         .map(|planned| size(&planned.file.path));
+    #[cfg(target_os = "linux")]
+    let files = files.chain(
+        operation
+            .claude_cleanup
+            .iter()
+            .map(claude::cleanup::Leaf::current_size),
+    );
     files.sum::<io::Result<u64>>().ok()
 }
 
@@ -1338,6 +1475,22 @@ fn is_rest(planned: &Operation, fresh: &Operation, done: usize) -> bool {
         && fresh.sessions.iter().all(|s| planned.sessions.contains(s))
         && fresh.files.iter().all(|file| planned.files.contains(file))
         && fresh.folders.iter().all(|f| planned.folders.contains(f))
+}
+
+fn same_purge_kept(planned: &Operation, fresh: &Operation) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let legacy = |entry: &&crate::model::Kept| entry.reason != claude::TASK_OUTPUT_LINKS;
+        planned
+            .kept
+            .iter()
+            .filter(legacy)
+            .eq(fresh.kept.iter().filter(legacy))
+    }
+    #[cfg(windows)]
+    {
+        planned.kept == fresh.kept
+    }
 }
 
 /// Deletes the files one by one, then the empty folders, and stops at the first problem.
@@ -3316,6 +3469,280 @@ fn main() {
         assert_eq!(statuses(&results), [Deleted], "{results:?}");
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn claude_private_cleanup_unlinks_only_reviewed_leaves() {
+        use std::os::unix::fs::symlink;
+        for purge in [false, true] {
+            let lab = purge_lab();
+            nothing_after(&lab);
+            let f = &lab.fixture;
+            let temp = f.path(&format!(
+                "tmp/{}/2fee/{A}",
+                crate::claude::tests::temp_name()
+            ));
+            let task = temp.join("tasks/a1.output");
+            fs::create_dir(task.parent().unwrap()).unwrap();
+            symlink(
+                f.home(&format!("projects/p/{A}/subagents/agent-a1.jsonl")),
+                &task,
+            )
+            .unwrap();
+            let log = f.home(&format!("debug/{A}.txt"));
+            let latest = f.home("debug/latest");
+            symlink(&log, &latest).unwrap();
+            let kept = f.home(&format!("session-env/{B}/sessionstart-hook-0.sh"));
+            write(&kept, "synthetic hook");
+            let unrelated = f.path("control");
+            write(&unrelated, "survivor");
+            let untouched = temp.parent().unwrap().join("other");
+            symlink(&unrelated, &untouched).unwrap();
+            let plan = if purge {
+                lab.purge(lab.dry_run())
+            } else {
+                lab.plan(Request::Delete(&ids(&[A])))
+            };
+            let results = lab.execute(&plan);
+            assert_eq!(statuses(&results), [Deleted], "{results:?}");
+            for path in [&temp, &latest, &log, &f.home(&format!("session-env/{A}"))] {
+                assert!(is_gone(path), "{path:?}");
+            }
+            assert_eq!(fs::read_link(untouched).unwrap(), unrelated);
+            assert_eq!(fs::read_to_string(unrelated).unwrap(), "survivor");
+            assert_eq!(fs::read_to_string(kept).unwrap(), "synthetic hook");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_changed_latest_link_keeps_the_link_and_allows_the_original_delete() {
+        use std::os::unix::fs::symlink;
+        let lab = claude();
+        let f = &lab.fixture;
+        let latest = f.home("debug/latest");
+        symlink(f.home(&format!("debug/{A}.txt")), &latest).unwrap();
+        let plan = lab.plan(Request::Delete(&ids(&[A])));
+        let other = f.home(&format!("debug/{B}.txt"));
+        write(&other, "surviving log");
+        let replacement = f.home("debug/replacement");
+        symlink(&other, &replacement).unwrap();
+        fs::rename(replacement, &latest).unwrap();
+        let results = lab.execute(&plan);
+        assert_eq!(statuses(&results), [Partial], "{results:?}");
+        assert!(!f.home(&format!("projects/p/{A}.jsonl")).exists());
+        assert_eq!(fs::read_link(&latest).unwrap(), other);
+        assert_eq!(fs::read_to_string(other).unwrap(), "surviving log");
+        assert!(
+            results[0]
+                .leftovers
+                .iter()
+                .any(|left| left.to_string().contains("debug/latest stays"))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn old_empty_storage_is_selected_by_its_literal_path_and_rechecked() {
+        let lab = claude();
+        let f = &lab.fixture;
+        let path = f.home("projects/-old-project");
+        fs::create_dir_all(path.join("memory")).unwrap();
+        let plan = lab.plan(Request::PruneStorage(&path));
+        let hidden = path.join("memory/.hidden");
+        write(&hidden, "");
+        assert_eq!(statuses(&lab.execute(&plan)), [Skipped]);
+        assert!(hidden.exists());
+        fs::remove_file(hidden).unwrap();
+        assert_eq!(statuses(&lab.execute(&plan)), [Deleted]);
+        assert!(!path.exists());
+        assert!(lab.log().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn delete_prunes_only_after_the_last_session_and_empty_memory() {
+        let lab = claude();
+        let f = &lab.fixture;
+        let folder = f.home("projects/p");
+        fs::remove_file(folder.join("memory/MEMORY.md")).unwrap();
+        assert_eq!(statuses(&lab.delete(&[A, B])), [Deleted, Deleted]);
+        assert!(!folder.exists());
+    }
+
+    #[test]
+    fn claude_fork_results_are_kept_until_the_referring_session_is_deleted() {
+        for select_fork in [false, true] {
+            let lab = claude();
+            let f = &lab.fixture;
+            let output = f.home(&format!("projects/p/{A}/tool-results/fixture.txt"));
+            write(&output, "large synthetic result");
+            let fork = f.home(&format!("projects/p/{B}.jsonl"));
+            let row = serde_json::json!({
+                "type": "user", "sessionId": B, "cwd": f.path("my app"),
+                "message": {"content": format!("<persisted-output>{}</persisted-output>", output.display())}
+            });
+            write(&fork, &format!("{row}\n"));
+            let targets: &[_] = if select_fork { &[A, B] } else { &[A] };
+            let results = lab.delete(targets);
+            assert!(results.iter().all(|r| r.status == Deleted), "{results:?}");
+            assert!(!f.home(&format!("projects/p/{A}.jsonl")).exists());
+            if select_fork {
+                assert_eq!(results[0].subject, Subject::session(B));
+                assert!(!output.exists());
+            } else {
+                assert_eq!(
+                    fs::read_to_string(&output).unwrap(),
+                    "large synthetic result"
+                );
+                assert_eq!(fs::read_to_string(&fork).unwrap(), format!("{row}\n"));
+            }
+        }
+    }
+
+    #[test]
+    fn claude_rechecks_surviving_transcripts_even_with_an_unchanged_file_stamp() {
+        let lab = claude();
+        let f = &lab.fixture;
+        let output = f.home(&format!("projects/p/{A}/tool-results/fixture.txt"));
+        write(&output, "large synthetic result");
+        let fork = f.home(&format!("projects/p/{B}.jsonl"));
+        let row = serde_json::json!({
+            "type": "user", "sessionId": B, "cwd": f.path("my app"), "message": output
+        })
+        .to_string();
+        let old = row.replace(A, C);
+        assert_eq!(row.len(), old.len());
+        write(&fork, &format!("{old}\n"));
+        let plan = lab.plan(Request::Delete(&ids(&[A])));
+        let stamp = fs::metadata(&fork).unwrap().modified().unwrap();
+        fs::write(&fork, format!("{row}\n")).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&fork)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        let results = lab.execute(&plan);
+        assert_eq!(statuses(&results), [Skipped], "{results:?}");
+        assert_eq!(
+            fs::read_to_string(output).unwrap(),
+            "large synthetic result"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unverified_temp_file_does_not_block_native_purge() {
+        let lab = purge_lab();
+        nothing_after(&lab);
+        let f = &lab.fixture;
+        let temp = f.path(&format!(
+            "tmp/{}/2fee/{A}/x.output",
+            crate::claude::tests::temp_name()
+        ));
+        let control = f.path("hard-link-control");
+        fs::hard_link(&temp, &control).unwrap();
+        let plan = lab.purge(lab.dry_run());
+        assert!(
+            plan.operations[0]
+                .exclusions
+                .iter()
+                .any(|e| e.to_string().contains("x.output stays"))
+        );
+        let results = lab.execute(&plan);
+        assert!(
+            matches!(results[0].status, Deleted | Partial),
+            "{results:?}"
+        );
+        assert!(lab.log().iter().any(|line| line.ends_with("--yes")));
+        assert_eq!(fs::read(&temp).unwrap(), fs::read(&control).unwrap());
+        assert!(!f.home(&format!("projects/p/{A}.jsonl")).exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn purge_fallback_preserves_surviving_subfolder_history_and_shared_tasks() {
+        let lab = purge_lab();
+        let f = &lab.fixture;
+        let project = f.path("my app");
+        let child = project.join("child");
+        f.settings(&[project.to_str().unwrap(), child.to_str().unwrap()]);
+        let config = f.home(".claude.json");
+        let settings_before = fs::read(&config).unwrap();
+        let tasks = f.home(&format!("tasks/{A}/1.json"));
+        write(
+            &f.home("settings.json"),
+            &format!(r#"{{"env":{{"CLAUDE_CODE_TASK_LIST_ID":"{A}"}}}}"#),
+        );
+        let history = f.home("history.jsonl");
+        let row = |path: &Path, id: &str| {
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "project": path, "sessionId": id, "timestamp": 1, "display": "fixture"
+                })
+            )
+        };
+        let survivor = row(&child, C);
+        write(&history, &survivor);
+        let [_, data] = f.collect();
+        let plan = tested(
+            &data,
+            Request::Purge {
+                project: &project,
+                dry_run: lab.dry_run(),
+            },
+        );
+        assert_eq!(
+            plan.operations
+                .iter()
+                .filter(|o| o.method == Method::DeleteFiles)
+                .count(),
+            2
+        );
+        let reasons = explain_blocks(&plan.blocked[0].reasons);
+        assert!(
+            reasons.contains(child.to_str().unwrap()) && reasons.contains("Delete or purge"),
+            "{reasons}"
+        );
+        let results = lab.execute(&plan);
+        assert_eq!(&statuses(&results)[..2], [Deleted, Deleted], "{results:?}");
+        assert_eq!(fs::read(&config).unwrap(), settings_before);
+        // The restricted action never applies Claude's broader history prefix filter.
+        assert_eq!(fs::read_to_string(history).unwrap(), survivor);
+        assert_eq!(fs::read_to_string(tasks).unwrap(), "12345");
+        assert!(lab.log().iter().all(|line| line.ends_with("--dry-run")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn restricted_purge_removes_only_reviewed_auto_memory() {
+        let lab = bare_lab();
+        let f = &lab.fixture;
+        let folder = f.bare_folder();
+        let private = folder.join("memory/MEMORY.md");
+        let protected = folder.join("unknown.jsonl.bak");
+        write(&protected, "synthetic backup");
+        let project = f.path("my app");
+        let [_, data] = f.collect();
+        let plan = tested(
+            &data,
+            Request::Purge {
+                project: &project,
+                dry_run: lab.dry_run(),
+            },
+        );
+        assert_eq!(plan.operations[0].method, Method::RestrictedMemory);
+        let settings = fs::read(f.home(".claude.json")).unwrap();
+        let results = lab.execute(&plan);
+        assert_eq!(statuses(&results), [Deleted, Skipped], "{results:?}");
+        assert!(!private.exists());
+        assert!(folder.is_dir());
+        assert_eq!(fs::read_to_string(protected).unwrap(), "synthetic backup");
+        assert_eq!(fs::read(f.home(".claude.json")).unwrap(), settings);
+        assert!(lab.log().iter().all(|line| line.ends_with("--dry-run")));
+    }
+
     #[test]
     fn a_purge_repeats_its_dry_run() {
         let lab = purge_lab();
@@ -3341,12 +3768,12 @@ fn main() {
             results[0].leftovers,
             [EffectResult::Unverified(unchecked.into())]
         );
-        // The dry run did not list it.
+        // It is outside the native command and the Linux exact cleanup handles it separately.
         let temp = lab.fixture.path(&format!(
             "tmp/{}/2fee/{A}/x.output",
             crate::claude::tests::temp_name()
         ));
-        assert!(temp.exists());
+        assert_eq!(temp.exists(), cfg!(windows));
     }
 
     #[test]
@@ -3575,11 +4002,20 @@ Check that each path belongs to this project, then run `claude purge <path>`.
         lab.script("--yes", &lines);
         let results = lab.execute(&plan);
         assert_eq!(statuses(&results), [Partial], "{results:?}");
-        assert_eq!(results[0].leftovers.len(), 2, "{results:?}");
+        assert_eq!(
+            results[0]
+                .leftovers
+                .iter()
+                .filter(|left| matches!(left, EffectResult::Failed(_)))
+                .count(),
+            2,
+            "{results:?}"
+        );
         assert!(
-            results[0].leftovers[1]
-                .to_string()
-                .contains("history.jsonl")
+            results[0]
+                .leftovers
+                .iter()
+                .any(|left| left.to_string().contains("history.jsonl"))
         );
         // Both problems are said.
         assert_reason(&results[0], &format!("{C}.jsonl is gone too"));
@@ -3815,7 +4251,14 @@ Check that each path belongs to this project, then run `claude purge <path>`.
         assert_eq!(statuses(&results), [Partial], "{results:?}");
         let left = [memory.clone(), memory_folder.to_path_buf()]
             .map(|path| EffectResult::Failed(format!("{} is still there", path.display())));
-        assert_eq!(results[0].leftovers, left);
+        assert_eq!(
+            results[0]
+                .leftovers
+                .iter()
+                .filter(|item| matches!(item, EffectResult::Failed(_)))
+                .collect::<Vec<_>>(),
+            left.iter().collect::<Vec<_>>()
+        );
         assert_reason(&results[0], &format!("{C}.jsonl is gone too"));
     }
 }

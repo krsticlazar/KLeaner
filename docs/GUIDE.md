@@ -8,7 +8,7 @@ Download KLeaner only from the [Releases page of this repository](https://github
 
 - Transcripts of the sessions that you select, with their subagents.
 - Other local data that tests showed to belong to exactly those sessions, such as task lists, file history and debug logs.
-- With a purge of a Claude Code project: also its memory, its typed prompts and its settings entry.
+- A Claude Code project purge can also remove verified memory, typed prompts and the project's settings entry.
 
 KLeaner does not delete:
 
@@ -33,7 +33,7 @@ While a program runs that can have sessions open, a line above the list says so.
 | --- | --- | --- |
 | Delete | Yes, with subagents. Works for archived sessions too, and archiving first is not needed. | Yes, with subagents. Project memory stays. |
 | Delete all sessions, in the details of a project | Yes. The same as selecting every session of the project. | Yes. The same as selecting every session of the project. Project memory stays. |
-| Purge (one project) | No such command. | Yes. Deletes all sessions and also project memory, typed prompts and the project's settings entry. Shared memory can stay, and the plan says so. Needs its own confirmation. |
+| Purge (one project) | No such command. | Yes. A native purge can also delete project memory, typed prompts and the project's settings entry. On Linux, a restricted plan can remove verified data when native purge is too broad. The plan lists what will go and what stays. |
 | Delete on server, behind the "?" button at the top | Shows the steps and opens the provider's page. You delete there yourself, before you delete in KLeaner. | Shows the steps and opens the provider's page. You delete there yourself, before you delete in KLeaner. |
 | Archive and Unarchive | Yes. Archiving only hides a session. It moves the session to Codex's archive, deletes nothing and frees no space. Unarchive moves it back. | No. KLeaner found no command that archives a local session. |
 
@@ -90,7 +90,7 @@ Codex may keep memories that it made from a session. Whether it removes them was
 
 ## Claude Code
 
-Claude Code has no documented command that deletes one local session. `claude rm` only removes a background session from a list and keeps the transcript, so KLeaner never uses it. For single sessions KLeaner deletes the files itself: only files from the plan, one by one, then their folders once they are empty. For a purge it runs Claude Code's own command:
+Claude Code has no documented command that deletes one local session. `claude rm` only removes a background session from a list and keeps the transcript, so KLeaner never uses it. For single sessions KLeaner removes the reviewed files one by one, then removes their empty folders. For a native purge it uses Claude Code's own commands.
 
 - Preview: `claude purge PROJECT-FOLDER --dry-run`
 - Purge: `claude purge PROJECT-FOLDER --yes`
@@ -106,22 +106,26 @@ The Claude folder defaults to `%USERPROFILE%\.claude` on Windows and `~/.claude`
 ### What deleting a session removes
 
 - `projects\PROJECT\SESSION-ID.jsonl`, the transcript.
-- `projects\PROJECT\SESSION-ID`, with subagents and large tool results.
-- `file-history\SESSION-ID` and `tasks\SESSION-ID`.
+- `projects\PROJECT\SESSION-ID`, with subagents and private tool results. Results that a surviving session can still use stay. If both sessions are selected, KLeaner processes the one using the results first.
+- `file-history\SESSION-ID` and private `tasks\SESSION-ID` lists. A task-list override can make a list shared, and KLeaner keeps that list.
 - `debug\SESSION-ID.txt`.
 - `session-env\SESSION-ID`, if it is empty.
 - `HASH\SESSION-ID` in Claude Code's temporary folder, if KLeaner can safely remove its contents.
+- On Linux with Claude Code 2.1.358, the verified `tasks/AGENT.output` symbolic links in that temporary folder and a verified `debug/latest` link after their session-owned targets are gone. KLeaner checks the literal targets and removes only the links. It also prunes a project storage folder after its last files are removed if it contains only empty storage, including an empty `memory` folder.
 
 ### What a purge removes
 
 - The transcripts, task lists, file history and debug logs of every session of the project.
-- The project's memory. In a Git repository, subfolders and worktrees use the same memory and lose it too.
-- The prompts typed in this folder and in every folder below it, from `history.jsonl`. These can be prompts of other projects. The plan names the ones that KLeaner knows.
+- The project's memory when KLeaner can verify exclusive ownership. A missing or unchecked checkout can hide a Git worktree that still uses it.
+- Project prompts from `history.jsonl`. Claude Code's native filter includes subfolders. On Linux KLeaner blocks the native purge when it would remove the history of a surviving session or of a known project in a subfolder. The block names the session or subfolder. Delete or purge that session or subfolder project first to make the broader purge eligible. On Windows the native purge still removes subfolder prompts as it did in KLeaner 1.0.0.
 - The project's entry in `.claude.json`: trust, history and MCP servers.
+- After the native command on tested Linux, KLeaner also removes reviewed private temp files and empty `session-env` folders for sessions it verifies are gone. The same rules for task-output and `debug/latest` links apply.
 
 If another project shares the folder with the transcripts, its sessions and the shared memory stay. The plan says which case applies.
 
-If the project folder is gone, nobody can see whether a Git worktree elsewhere still uses the memory. The plan then lists the memory files under "What will happen?" and needs its own confirmation for them, which you can give only after that list was in view.
+On tested Linux, a restricted purge can delete the project's sessions individually and remove reviewed auto-memory files when their ownership is verified. The project settings entry stays, as do prompts without a verified session ID. Shared task lists, referenced tool results and unverified memory also stay. Read the native purge block and the listed effects before confirming the restricted plan.
+
+The verified link cleanup, the additional temp and empty session-env cleanup after Purge, the restricted project fallback and the new project-directory pruning are disabled on Windows pending native checks. Windows Delete still removes private temp files and empty session-env folders covered by its existing deletion plan.
 
 The preview starts Claude Code, which can write a backup of its settings or change them. KLeaner itself changes nothing before you confirm.
 
@@ -131,14 +135,13 @@ Subagents are deleted with their session. They cannot be deleted alone.
 
 ### Project memory
 
-Deleting sessions keeps project memory. If a deletion takes all sessions of a project, the plan reminds you that a purge would also remove the memory, the typed prompts and the settings entry. Afterwards you find the project under "No sessions left", if `.claude.json` has an entry for it. Only "Purge" can remove it. The confirmation says above its buttons whether memory is kept or deleted.
+Deleting sessions keeps project memory files. After deleting all sessions of a project, you can find it under "No sessions left" if `.claude.json` has an entry for it. The Purge confirmation shows whether the project's memory is kept or deleted.
 
 ### What stays after deleting a session
 
-- `history.jsonl` keeps the full text of the prompts that you typed. Only a purge removes them.
-- The session ID can stay in `.claude.json`, `debug\latest` and `plugins\store`, and after a crash in `sessions` until Claude Code starts again.
-- A fork has its own copy of the conversation, which stays. It can lose the full text of large tool results, because only the source has those files.
-- On Linux, sessions with subagents leave symbolic links and the folder containing them in Claude Code's temporary folder. KLeaner leaves the links in place.
+- Prompts and a last-session pointer can stay when KLeaner cannot verify the exact shared-file edit. On Windows these direct edits are disabled pending native checks.
+- The session ID can stay in `plugins\store` and in an unverified `debug\latest` link. A crash record in `sessions` can also keep additional cleanup from proceeding until Claude Code clears the record.
+- A fork keeps its copy of the conversation and any retained tool results. Unverified task-output links and the folders they occupy stay.
 - Pasted text, plans, shell snapshots and numbered scratch folders. KLeaner cannot tell which session made them.
 - Files with the session's ID in `uploads`, `image-cache` and `dev-mods`, and transcripts that Claude Code set aside, because no test proved whose they are.
 - A `session-env\SESSION-ID` folder that is not empty.
@@ -146,8 +149,7 @@ Deleting sessions keeps project memory. If a deletion takes all sessions of a pr
 
 ### What stays after a purge
 
-- The session's folder in Claude Code's temporary folder, with its scratch files and pasted images.
-- `session-env\SESSION-ID`.
+- Unverified temp data and every nonempty `session-env\SESSION-ID` folder. On Windows, native Purge can also leave the session's verified temp files and empty session-env folders.
 - The session IDs in `plugins\store`.
 - Shell snapshots, pasted text and plans can stay.
 - Usage reports and their data in `usage-data`, remote control logs in `child-logs` and feedback archives in `feedback-bundles` can stay. No test checked these places.
@@ -287,7 +289,7 @@ Linux provider tests on 2026-12-29 used disposable sessions in rootless Podman w
 - Linux needs access to `/proc` to check for open sessions. If `hidepid` on that mount prevents the process check, all session changes stay blocked.
 - On Linux, process names can miss Electron apps started as `electron app.asar` and versioned Node.js executables such as `node22`. Close these programs before changing sessions.
 - A Node.js or Bun program blocks them too if it may be Claude Code: it has "claude" in its arguments, or they cannot be read. Close that program.
-- After you delete single sessions, `history.jsonl` still has their prompts, for both programs.
+- Session prompts can stay in `history.jsonl` after an individual deletion if the exact edit is unavailable or cannot be verified.
 - A folder that has only memory or only prompts, without an entry in `.claude.json`, is not listed. If that file cannot be read, or if `.config.json` is in the Claude folder, KLeaner lists no project without sessions and says why. Projects on network paths are not listed there either.
 - KLeaner knows a project with a similar name, which can share the memory, only from its sessions or its settings entry.
 - A project without sessions cannot be purged if its path is too long for KLeaner to find its data folder, about 200 characters.

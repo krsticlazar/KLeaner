@@ -391,10 +391,13 @@ fn claude_leftover_missing_folder() {
             home.memory(&folder);
         }
         fs::remove_dir(&folder).unwrap();
-        let data = home.with_memory(&folder);
-        let answer = home.purges(&folder, if memory { &data } else { &[] });
-        let unchecked = answer.accept.iter().any(|a| a == "MemoryUnchecked");
-        assert_eq!(unchecked, memory);
+        if memory {
+            home.refuses(&folder, "cannot verify that the memory");
+            assert!(home.data(&folder).join("memory/MEMORY.md").is_file());
+        } else {
+            let answer = home.purges(&folder, &[]);
+            assert_eq!(answer.accept, ["ProjectPurge"]);
+        }
         assert!(!Path::new(&folder).exists());
     }
     home.end();
@@ -462,16 +465,10 @@ fn claude_leftover_git() {
             // Moved aside, not deleted, so Git's files need no cleanup here.
             fs::rename(main, home.root().join("temp/repo")).unwrap();
             #[cfg(target_os = "linux")]
-            home.refuses(&repo, "another project below this folder");
+            home.refuses(&repo, &format!("another project in subfolder {sub}"));
             #[cfg(windows)]
-            {
-                let (answer, gone) = home.purge(&repo);
-                answer.assert_deleted(1);
-                assert!(answer.accept.iter().any(|a| a == "MemoryUnchecked"));
-                assert_eq!(gone.entries, [slashes(&repo)]);
-                assert_eq!(gone.prompts, [repo.clone(), sub]);
-                assert_eq!(gone.data, home.with_memory(&repo));
-            }
+            home.refuses(&repo, "cannot verify that the memory");
+            assert!(home.data(&repo).join("memory/MEMORY.md").is_file());
         } else if real {
             home.refuses(&repo, "Transcripts stay for sessions in");
         } else {
@@ -504,7 +501,7 @@ fn claude_leftover_parent_folder() {
             home.refuses(&parent, "is below this folder and has sessions");
         } else {
             #[cfg(target_os = "linux")]
-            home.refuses(&parent, "another project below this folder");
+            home.refuses(&parent, &format!("another project in subfolder {below}"));
             #[cfg(windows)]
             {
                 let (answer, gone) = home.purge(&parent);
@@ -615,7 +612,7 @@ fn claude_leftover_files_in_use() {
     }
 }
 
-/// Purges with sessions whose last dry run adds notes to "No data found".
+/// A similar project can use the native purge. A worktree can require the restricted plan.
 #[test]
 #[ignore]
 fn claude_executor_purges_beside_a_similar_project_and_a_worktree() {
@@ -628,6 +625,9 @@ fn claude_executor_purges_beside_a_similar_project_and_a_worktree() {
         let url = case.mock.url();
         let mut env = crate::claude_env(&url);
         env.retain(|(key, _)| *key != "CLAUDE_CODE_DISABLE_AUTO_MEMORY");
+        let root = case.sandbox.root();
+        let memory = root.join(case.projects[0].data()).join("memory/MEMORY.md");
+        let memory_before = fs::read(&memory).unwrap();
         let answer = executor::run(
             &case.sandbox,
             Driver::Executor,
@@ -636,17 +636,46 @@ fn claude_executor_purges_beside_a_similar_project_and_a_worktree() {
             Mode::Execute,
             &env,
         );
-        answer.assert_deleted(1);
-        let mut said = answer.leftovers.iter();
-        assert!(
-            said.any(|line| line.starts_with("Claude Code says: ") && line.contains(note)),
-            "{answer:?}"
-        );
+        let removed = if worktree && (cfg!(target_os = "linux") || !answer.blocked.is_empty()) {
+            assert!(
+                answer
+                    .blocked
+                    .iter()
+                    .any(|line| line.contains("cannot verify that the memory")),
+                "{answer:?}"
+            );
+            if cfg!(target_os = "linux") {
+                assert_eq!(
+                    answer
+                        .results
+                        .iter()
+                        .map(|row| row[1].as_str())
+                        .collect::<Vec<_>>(),
+                    ["Deleted", "Skipped"],
+                    "{answer:?}"
+                );
+                true
+            } else {
+                assert!(answer.results.is_empty(), "{answer:?}");
+                false
+            }
+        } else {
+            answer.assert_deleted(1);
+            assert!(
+                answer
+                    .leftovers
+                    .iter()
+                    .any(|line| line.starts_with("Claude Code says: ") && line.contains(note)),
+                "{answer:?}"
+            );
+            true
+        };
+        assert_eq!(fs::read(&memory).unwrap(), memory_before);
         let there = case.projects.each_ref().map(|project| {
             let transcript = project.session.transcript();
             case.sandbox.root().join(transcript).exists()
         });
-        assert_eq!(there, [false, true, true]);
+        assert_eq!(there, [!removed, true, true]);
         let ids = case.projects.each_ref().map(|p| p.session.id.as_str());
         crate::assert_isolated(&case.sandbox, &settled(case.sandbox.root()), &ids);
     }
@@ -821,10 +850,9 @@ fn claude_delete_last_session_and_probe_missing_project() {
             .assert_deleted(1);
             assert!(!home.root().join(session.transcript()).exists());
             assert!(
-                data.is_dir(),
-                "today deleting the last session leaves its storage directory"
+                !data.exists(),
+                "the last deletion prunes empty project storage"
             );
-            assert_eq!(data.join("memory").is_dir(), has_memory);
             assert_eq!(home.shared(), before);
         }
         // Reset the fixture with an explicit native purge of this known disposable path.

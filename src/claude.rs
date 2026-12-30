@@ -24,6 +24,13 @@ use std::{
 mod linux;
 #[cfg(target_os = "linux")]
 use linux::temp_root;
+#[cfg(target_os = "linux")]
+#[path = "claude/cleanup.rs"]
+pub(crate) mod cleanup;
+
+#[cfg(target_os = "linux")]
+pub(crate) const TASK_OUTPUT_LINKS: &str = "links to subagent transcripts stay in the temp folder";
+pub(crate) const TOOL_RESULTS_SHARED: &str = "another session can still use these tool results";
 
 #[cfg(not(target_os = "linux"))]
 #[path = "claude/windows.rs"]
@@ -317,6 +324,8 @@ pub fn inventory(env: Env, roots: &[Root], transcripts: &mut Memo<Transcript>) -
         }
     }
 
+    protect_task_lists(env, home, &mut out.sessions);
+
     for kind in [
         "file-history",
         "tasks",
@@ -416,7 +425,61 @@ pub fn inventory(env: Env, roots: &[Root], transcripts: &mut Memo<Transcript>) -
     out
 }
 
-fn empty_storage(home: &Path, path: &Path) -> io::Result<Option<EmptyStorage>> {
+fn protect_task_lists(env: Env, home: &Path, sessions: &mut [Session]) {
+    use std::collections::HashSet;
+    const TASK_LIST: &str = "CLAUDE_CODE_TASK_LIST_ID";
+    let mut shared = HashSet::new();
+    let mut unclear = false;
+    if let Some(id) = env(TASK_LIST).and_then(|id| id.into_string().ok()) {
+        shared.insert(id);
+    }
+    let mut inspect = |root: &Path, name: &str, guarded: bool| {
+        let id = (|| -> Option<Option<String>> {
+            let text = if guarded {
+                match store::inspect(root, &root.join(name), |file| {
+                    crate::shared::config_bytes(file)
+                }) {
+                    Ok(text) => Some(text),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                    Err(_) => return None,
+                }
+            } else {
+                store::read_settings(root, name).ok()?
+            };
+            let Some(text) = text else {
+                return Some(None);
+            };
+            let settings: Map<String, Value> = serde_json::from_str(&text).ok()?;
+            match settings.get("env") {
+                None => Some(None),
+                Some(env) => match env.as_object()?.get(TASK_LIST) {
+                    None => Some(None),
+                    Some(value) => Some(Some(value.as_str()?.into())),
+                },
+            }
+        })();
+        match id {
+            Some(Some(id)) => {
+                shared.insert(id);
+            }
+            Some(None) => (),
+            None => unclear = true,
+        }
+    };
+    inspect(home, "settings.json", false);
+    let projects: HashSet<_> = sessions.iter().filter_map(|s| s.cwd.as_deref()).collect();
+    for root in projects.into_iter().filter(|p| store::on_local_drive(p)) {
+        inspect(root, ".claude/settings.json", true);
+        inspect(root, ".claude/settings.local.json", true);
+    }
+    for session in sessions {
+        session.task_list_shared = unclear
+            || shared.contains(&session.id)
+            || (cfg!(windows) && shared.iter().any(|id| id.eq_ignore_ascii_case(&session.id)));
+    }
+}
+
+pub(crate) fn empty_storage(home: &Path, path: &Path) -> io::Result<Option<EmptyStorage>> {
     let invalid = || io::Error::other("the project storage is not an isolated empty directory");
     let root = home.join("projects");
     let name = path
@@ -454,6 +517,72 @@ fn empty_storage(home: &Path, path: &Path) -> io::Result<Option<EmptyStorage>> {
         identity,
         memory_identity,
     }))
+}
+
+/// Positive evidence for removing a nonempty auto-memory directory. A missing
+/// checkout cannot establish whether another checkout or worktree still uses it.
+pub(crate) fn exclusive_memory(data: &crate::inventory::ProviderData, path: &Path) -> bool {
+    use crate::plan::purge_path;
+    let path = purge_path(path);
+    if !store::on_local_drive(&path) || store::checked_directory(&path, &path).is_err() {
+        return false;
+    }
+    let name = folder_name(&path);
+    let entries = data.entries.as_ref().ok().map(Vec::as_slice).or_else(|| {
+        let account = account_file(&data.roots).ok()?;
+        fs::symlink_metadata(account)
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            .then_some(&[][..])
+    });
+    let Some(entries) = entries else { return false };
+    let home = ready_root(&data.roots, RootKind::ClaudeHome);
+    let default_memory = |root: &Path, file: &str| match store::read_settings(root, file) {
+        Ok(None) => true,
+        Ok(Some(text)) => serde_json::from_str::<Map<String, Value>>(&text)
+            .is_ok_and(|settings| !settings.contains_key("autoMemoryDirectory")),
+        Err(_) => false,
+    };
+    if !home.is_some_and(|home| default_memory(home, "settings.json"))
+        || ![".claude/settings.json", ".claude/settings.local.json"]
+            .iter()
+            .all(|name| default_memory(&path, name))
+    {
+        return false;
+    }
+    let aliases = || {
+        entries
+            .iter()
+            .map(Path::new)
+            .chain(data.projects.iter().filter_map(|p| p.path.as_deref()))
+            .filter(|other| key(other) != key(&path))
+    };
+    if aliases()
+        .any(|other| same_folder_name(&name, &folder_name(other), data.case_sensitive_projects))
+        || data.projects.iter().any(|p| p.path.is_none())
+        || data
+            .notes
+            .iter()
+            .any(|n| n.contains("project folder") || n.contains("projects folder"))
+    {
+        return false;
+    }
+    for ancestor in path.ancestors() {
+        let git = ancestor.join(".git");
+        match fs::symlink_metadata(&git) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Ok(meta) if ancestor == path && meta.is_dir() => {
+                if aliases().any(|other| other.starts_with(&path)) {
+                    return false;
+                }
+                match store::checked_entries(&git, &git.join("worktrees")) {
+                    Ok((_, names)) => return names.is_empty(),
+                    Err(e) => return e.kind() == io::ErrorKind::NotFound,
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// A Linux directory can ignore case. Check an existing name without creating a probe file.
@@ -507,6 +636,8 @@ fn scan_project(
         let mut session = Session::new(id.clone());
         session.name = transcript.name;
         session.created = transcript.created;
+        session.tool_result_scan_incomplete = !transcript.blocked.is_empty();
+        session.tool_result_sources = transcript.tool_result_sources;
         session.blocked = transcript.blocked;
         match project(&transcript.cwds, folder, out.case_sensitive_projects) {
             Ok(cwd) => session.cwd = Some(cwd),
@@ -575,6 +706,8 @@ fn take_subagents(reader: &mut Reader, session: &mut Session, folder: &Path) -> 
             // It is listed with its session, even if it worked in another folder.
             child.cwd = session.cwd.clone();
             child.created = transcript.created;
+            child.tool_result_scan_incomplete = !transcript.blocked.is_empty();
+            child.tool_result_sources = transcript.tool_result_sources;
             child.blocked = transcript.blocked;
             child.files.push(file);
             if let Some(at) = session.files.iter().position(|file| file.path == meta) {
@@ -710,6 +843,7 @@ pub struct Transcript {
     /// Every different working folder, in order.
     cwds: Vec<PathBuf>,
     blocked: Vec<String>,
+    tool_result_sources: Vec<String>,
 }
 
 struct Reader<'a> {
@@ -755,6 +889,29 @@ impl Transcript {
                     unknown = true;
                     return true;
                 };
+                // Both the provider's persisted-output message and a JSON-encoded copy
+                // can contain the path. Preserve a result even if the mention is incidental.
+                let text = line.unwrap_or_default();
+                for (prefix, tail) in text.match_indices("tool-results") {
+                    let before = &text[..prefix];
+                    if !before.ends_with(['/', '\\'])
+                        || !text[prefix + tail.len()..].starts_with(['/', '\\'])
+                    {
+                        continue;
+                    }
+                    let Some(source) = before
+                        .trim_end_matches(['/', '\\'])
+                        .rsplit(['/', '\\'])
+                        .filter(|part| !part.is_empty())
+                        .take(5)
+                        .find(|s| is_session_id(s))
+                    else {
+                        continue;
+                    };
+                    if source != id && !found.tool_result_sources.iter().any(|s| s == source) {
+                        found.tool_result_sources.push(source.to_owned());
+                    }
+                }
                 if let Some(session) = row.session_id {
                     named = true;
                     foreign |= session != id;

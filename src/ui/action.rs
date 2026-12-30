@@ -805,9 +805,9 @@ fn memory(ui: &mut Ui, request: &Request, preview: &Preview) {
     };
     let operations = preview.plan.operations.iter();
     let purges = matches!(request, Request::Purge(_));
-    let short = |o: &'_ Operation| match purges {
-        true => purged_memory(&o.memory).to_owned(),
-        false => o.memory.to_string(),
+    let short = |o: &'_ Operation| match (&o.method, purges) {
+        (Method::Purge { .. }, true) => purged_memory(&o.memory).to_owned(),
+        _ => o.memory.to_string(),
     };
     let mut texts: Vec<_> = operations.map(short).collect();
     // All sessions of a provider say the same.
@@ -1110,6 +1110,10 @@ fn describe(request: &Request, preview: &Preview) -> Vec<Line> {
         lines.push(Line::item(preview.subject_label(&operation.subject)));
         match &operation.method {
             Method::CleanOrphan => lines.push(Line::text("Cleanup of the reviewed orphan records")),
+            #[cfg(target_os = "linux")]
+            Method::PruneStorage | Method::RestrictedMemory => {
+                lines.push(Line::text("Remove only the reviewed storage entries"))
+            }
             Method::DeleteFiles => lines.push(Line::text(
                 "KLeaner deletes these files, then these folders once they are empty:",
             )),
@@ -1129,6 +1133,13 @@ fn describe(request: &Request, preview: &Preview) -> Vec<Line> {
         }
         let folders = operation.folders.iter();
         lines.extend(folders.map(|f| Line::text(format!("Folder: {}", path_text(&f.path)))));
+        #[cfg(target_os = "linux")]
+        lines.extend(
+            operation
+                .claude_cleanup
+                .iter()
+                .map(|entry| Line::text(format!("Exact cleanup: {}", path_text(&entry.path)))),
+        );
     }
     lines.push(Line::heading("Program"));
     lines.push(Line::text(&preview.program));
@@ -1182,8 +1193,8 @@ fn projects(lines: &mut Vec<Line>, request: &Request, preview: &Preview) {
             && preview.totals.get(&key) == Some(&sessions.len())
         {
             lines.push(Line::warning(
-                "This keeps the project's memory, typed prompts and settings entry. To remove them \
-                 too, go back and purge the project instead.",
+                "This keeps the project's memory files and settings entry. Review a project purge \
+                 to see what additional project data can be removed.",
             ));
         }
     }

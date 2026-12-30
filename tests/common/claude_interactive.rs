@@ -604,6 +604,11 @@ fn claude_executor_cleans_interactive_history_and_settings() {
         .unwrap()
         .remove("lastSessionId");
     let transcript = fs::read(root.join(survivor.transcript())).unwrap();
+    let debug = root.join("claude/debug");
+    assert_eq!(
+        fs::read_link(debug.join("latest")).unwrap(),
+        debug.join(format!("{}.txt", session.id))
+    );
 
     let env = crate::claude_env(&url);
     let answer = executor::run(
@@ -632,6 +637,11 @@ fn claude_executor_cleans_interactive_history_and_settings() {
         transcript
     );
     assert!(!root.join(session.transcript()).exists());
+    assert!(
+        fs::symlink_metadata(debug.join("latest"))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    );
+    assert!(!root.join(session.transcript().parent().unwrap()).exists());
 }
 
 /// An interactive Claude Code is killed while it waits for an answer. KLeaner deletes its session.
@@ -707,7 +717,7 @@ fn claude_executor_deletes_a_crashed_interactive_session() {
     print_diff("crash A", &files, &killed);
     let a = new_session("A", root, &files, &killed);
     print_end(&root.join(a.transcript()));
-    let after = execute_delete(&sandbox, &url, &a, [&b, &b]);
+    let after = execute_delete(&sandbox, &url, &a, [&b, &b], false);
     for needle in [&a.id, &crashed] {
         print_list(
             &format!("paths that mention {needle} after the delete"),

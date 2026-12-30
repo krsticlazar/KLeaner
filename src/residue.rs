@@ -249,6 +249,19 @@ pub(crate) fn plan(
     {
         exclusions.push(Exclusion::Unverified(reason.into()));
     }
+    let eligible;
+    let members = if data.provider == Provider::Claude {
+        eligible = claude_members(data, members);
+        for session in members.iter().filter(|s| data.has_other_owner(&s.id)) {
+            exclusions.push(Exclusion::Unverified(format!(
+                "a job or crash record for {} still exists; its prompt history and last-session pointer can stay",
+                session.id
+            )));
+        }
+        eligible.as_slice()
+    } else {
+        members
+    };
     for (path, format) in paths {
         if format == Format::Marker {
             let home =
@@ -294,6 +307,17 @@ pub(crate) fn plan(
         }
     }
     (edits, exclusions)
+}
+
+pub(crate) fn claude_members(
+    data: &ProviderData,
+    members: &[PlannedSession],
+) -> Vec<PlannedSession> {
+    members
+        .iter()
+        .filter(|s| !data.has_other_owner(&s.id))
+        .cloned()
+        .collect()
 }
 
 /// Delete only an explicitly selected orphan whose independent on-disk evidence agrees.
@@ -402,7 +426,7 @@ pub(crate) fn purge(
         .chain(data.other_owners.iter().map(String::as_str))
         .filter(|id| !ids.contains(id))
         .collect();
-    let mut conflicting = false;
+    let mut conflicting = std::collections::BTreeSet::new();
     let mut unclear = false;
     let observed = optional(store::open(home, &path).and_then(|file| {
         store::inspect_records(std::io::BufReader::new(file), |line| {
@@ -439,18 +463,29 @@ pub(crate) fn purge(
                                 .iter()
                                 .any(|owner| !owner.is_empty() && id.starts_with(owner)))
                 });
-                conflicting |= owned_elsewhere
-                    || owned_subfolders.iter().any(|subfolder| {
-                        cwd == *subfolder
-                            || cwd
-                                .strip_prefix(subfolder)
-                                .is_some_and(|s| s.starts_with('/'))
-                    });
+                if owned_elsewhere
+                    && let Some(id) = row.session_id.filter(|id| crate::model::is_session_id(id))
+                {
+                    conflicting.insert(format!("surviving session {id}"));
+                } else if owned_elsewhere {
+                    conflicting.insert("a surviving session with an unrecognized ID".into());
+                }
+                for subfolder in owned_subfolders.iter().filter(|subfolder| {
+                    cwd == **subfolder
+                        || cwd
+                            .strip_prefix(**subfolder)
+                            .is_some_and(|s| s.starts_with('/'))
+                }) {
+                    conflicting.insert(format!("another project in subfolder {subfolder}"));
+                }
             }
         })
     }));
-    if conflicting {
-        return Err("Claude Code would remove history that belongs to a surviving session or another project below this folder".into());
+    if !conflicting.is_empty() {
+        return Err(format!(
+            "Claude Code would remove prompt history for {}. Delete or purge each named session or project first",
+            conflicting.into_iter().collect::<Vec<_>>().join(", ")
+        ));
     }
     Ok((unclear || observed.is_err()).then(|| {
         "Some history could not be checked independently. Claude Code applies its own path filter.".into()

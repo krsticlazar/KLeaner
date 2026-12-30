@@ -231,6 +231,10 @@ pub struct Session {
     pub created: Option<String>,
     pub archived: bool,
     pub forked_from: Option<String>,
+    /// Claude transcripts can reuse tool results from a different session.
+    pub tool_result_sources: Vec<String>,
+    pub tool_result_scan_incomplete: bool,
+    pub task_list_shared: bool,
     /// All rollout headers identify a Codex review or guardian.
     pub codex_internal: bool,
     /// Empty if only Codex's database knows the session.
@@ -252,6 +256,9 @@ impl Session {
             created: None,
             archived: false,
             forked_from: None,
+            tool_result_sources: Vec::new(),
+            tool_result_scan_incomplete: false,
+            task_list_shared: false,
             codex_internal: false,
             files: Vec::new(),
             folders: Vec::new(),
