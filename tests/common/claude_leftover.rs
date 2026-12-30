@@ -663,3 +663,143 @@ fn claude_leftover_files_in_use() {
     home.purges(&folder, &home.with_memory(&folder));
     home.end();
 }
+
+/// E6. An independently known path lets the CLI name storage that KLeaner can't discover.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "pinned Claude Code in the disposable provider container"]
+fn claude_purge_without_sessions_characterization() {
+    let home = Home::new(false);
+    crate::pinned_provider_version(&home.sandbox, "claude", "2.1.358 (Claude Code)");
+    let neighbour = snapshot(&home.data(&home.other)).unwrap();
+    let url = "http://127.0.0.1:1";
+    for kind in [
+        "empty",
+        "empty-memory",
+        "memory",
+        "history",
+        "settings",
+        "arbitrary",
+        "backup",
+    ] {
+        let project = home.folder(kind);
+        fs::remove_dir(&project).unwrap();
+        let data = home.data(&project);
+        match kind {
+            "empty" => fs::create_dir_all(&data).unwrap(),
+            "empty-memory" => fs::create_dir_all(data.join("memory")).unwrap(),
+            "memory" => home.memory(&project),
+            "history" => home.prompt(&project),
+            "settings" => home.entry(&project),
+            "arbitrary" | "backup" => {
+                fs::create_dir_all(&data).unwrap();
+                let leaf = if kind == "backup" {
+                    "00000000-0000-4000-8000-00000000000a.jsonl.bak"
+                } else {
+                    "outside-the-manifest.txt"
+                };
+                fs::write(data.join(leaf), b"disposable bytes").unwrap();
+            }
+            _ => unreachable!(),
+        }
+        if kind != "settings" {
+            // Today there is no KLeaner project without a transcript or settings entry.
+            home.refuses(&project, "the project is not in the list");
+        }
+        let dry = run_purge(&home.sandbox, &project, "--dry-run", url);
+        assert!(dry.status.success(), "{kind}");
+        let preview = String::from_utf8(dry.stdout).unwrap();
+        if matches!(kind, "empty" | "empty-memory" | "arbitrary" | "backup") {
+            assert!(preview.contains("project transcripts (.jsonl)"), "{kind}");
+            assert!(!preview.contains("outside-the-manifest.txt"));
+            assert!(!preview.contains(".jsonl.bak"));
+            assert!(data.is_dir(), "the preview removed the directory");
+        }
+        assert!(
+            run_purge(&home.sandbox, &project, "--yes", url)
+                .status
+                .success()
+        );
+        assert!(!data.exists(), "{kind}");
+        let (entries, prompts) = home.shared();
+        assert_eq!(entries, std::slice::from_ref(&home.other));
+        assert_eq!(prompts, std::slice::from_ref(&home.other));
+        assert_eq!(snapshot(&home.data(&home.other)).unwrap(), neighbour);
+        assert!(!Path::new(&project).exists());
+    }
+    home.end();
+}
+
+/// Eight missing-checkout combinations. Deleting every session is still session deletion.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "pinned Claude Code in the disposable provider container"]
+fn claude_delete_last_session_and_probe_missing_project() {
+    let home = Home::new(false);
+    crate::pinned_provider_version(&home.sandbox, "claude", "2.1.358 (Claude Code)");
+    let mock = Mock::start().unwrap();
+    let url = mock.url();
+    let neighbour = snapshot(&home.data(&home.other)).unwrap();
+    for (has_session, has_settings, has_memory) in
+        (0..8).map(|bits| (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0))
+    {
+        let project = home.folder(&format!(
+            "missing-{has_session}-{has_settings}-{has_memory}"
+        ));
+        let session = has_session.then(|| home.session(&mock, &project));
+        let mut config: Value = serde_json::from_slice(&fs::read(home.config()).unwrap()).unwrap();
+        config["projects"].as_object_mut().unwrap().remove(&project);
+        fs::write(home.config(), config.to_string()).unwrap();
+        if has_settings {
+            home.entry(&project);
+        }
+        home.prompt(&project);
+        let data = home.data(&project);
+        fs::create_dir_all(&data).unwrap();
+        if has_memory {
+            fs::create_dir(data.join("memory")).unwrap();
+        }
+        fs::remove_dir(&project).unwrap();
+        let before = home.shared();
+        if !has_session && !has_settings {
+            home.refuses(&project, "the project is not in the list");
+        } else {
+            let mut env = crate::claude_env(&url);
+            env.retain(|(key, _)| *key != "CLAUDE_CODE_DISABLE_AUTO_MEMORY");
+            let answer = executor::run(
+                &home.sandbox,
+                Driver::Executor,
+                "claude",
+                &[&project],
+                Mode::Preview,
+                &env,
+            );
+            assert!(answer.blocked.is_empty(), "{answer:?}");
+            assert!(answer.accept.iter().any(|item| item == "ProjectPurge"));
+        }
+        if let Some(session) = session {
+            executor::run(
+                &home.sandbox,
+                Driver::Executor,
+                "claude",
+                &[&session.id],
+                Mode::Execute,
+                &crate::claude_env(&url),
+            )
+            .assert_deleted(1);
+            assert!(!home.root().join(session.transcript()).exists());
+            assert!(
+                data.is_dir(),
+                "today deleting the last session leaves its storage directory"
+            );
+            assert_eq!(data.join("memory").is_dir(), has_memory);
+            assert_eq!(home.shared(), before);
+        }
+        // Reset the fixture with an explicit native purge of this known disposable path.
+        let output = run_purge(&home.sandbox, &project, "--yes", &url);
+        assert!(output.status.success());
+        assert_eq!(snapshot(&home.data(&home.other)).unwrap(), neighbour);
+        assert!(!data.exists());
+    }
+    home.end();
+}

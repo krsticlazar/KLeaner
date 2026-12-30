@@ -438,6 +438,22 @@ fn version(name: &str) {
     assert!(!output.stdout.is_empty() || !output.stderr.is_empty());
 }
 
+#[cfg(target_os = "linux")]
+fn pinned_provider_version(sandbox: &Sandbox, provider: &str, expected: &str) {
+    let output = common::process::run(
+        sandbox,
+        provider,
+        &["--version"],
+        std::time::Duration::from_secs(30),
+    )
+    .unwrap();
+    assert!(!output.timed_out && output.status.success());
+    assert_eq!(
+        std::str::from_utf8(&output.stdout).unwrap().trim(),
+        expected
+    );
+}
+
 #[test]
 #[ignore]
 fn codex_version() {

@@ -28,9 +28,10 @@ use super::{
 use crate::{
     execute::{self, Access, ItemResult, Status, TIMEOUT},
     inventory::{self, Cache, key},
-    model::{Provider, Session},
+    model::{Provider, Session, Subject},
     plan::{
-        self, Acknowledgement, Contents, Method, Operation, Plan, PlannedSession, Role, check_paths,
+        self, Acknowledgement, BlockReason, Contents, MemoryEffect, Method, Operation, Plan,
+        PlannedSession, Role, check_paths, explain_blocks,
     },
 };
 
@@ -82,19 +83,24 @@ impl Preview {
         }
     }
 
-    /// What an operation is about, as `ItemResult::item` names it.
-    fn item(operation: &Operation) -> &str {
-        match &operation.method {
-            Method::Purge { command, .. } => &command[2],
-            _ => &operation.sessions[0].id,
+    fn subject_label(&self, subject: &Subject) -> String {
+        match subject.primary_id() {
+            Some(id) => self.label(id),
+            None => subject.to_string(),
         }
     }
 
     /// The name of the only item, or how many there are.
-    fn short_label(&self, items: &[&str]) -> String {
+    fn short_label(&self, items: &[&Subject]) -> String {
         match items {
-            [item] => self.names.get(*item).map_or(*item, String::as_str).into(),
-            _ => count_text(items.len(), "session"),
+            [item] => match item.primary_id() {
+                Some(id) => self.names.get(id).map_or(id, String::as_str).into(),
+                None => item.to_string(),
+            },
+            _ if items.iter().all(|item| item.primary_id().is_some()) => {
+                count_text(items.len(), "session")
+            }
+            _ => count_text(items.len(), "item"),
         }
     }
 
@@ -298,7 +304,7 @@ impl Action {
                             let rest = &preview.plan.operations[results.len()..];
                             results.extend(rest.iter().map(|operation| {
                                 ItemResult {
-                                    item: Preview::item(operation).to_owned(),
+                                    subject: operation.subject.clone(),
                                     status: Status::Unknown,
                                     reason:
                                         "KLeaner stopped unexpectedly before this item was checked"
@@ -600,7 +606,7 @@ impl Action {
                 let operations = &preview.plan.operations;
                 let at = results.len().min(operations.len() - 1);
                 // The list's "Working" line can be scrolled out of view.
-                let item = preview.label(Preview::item(&operations[at]));
+                let item = preview.subject_label(&operations[at].subject);
                 ui.add(egui::Label::new(super::view::one_line(&item)).truncate());
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -801,7 +807,7 @@ fn memory(ui: &mut Ui, request: &Request, preview: &Preview) {
     let purges = matches!(request, Request::Purge(_));
     let short = |o: &'_ Operation| match purges {
         true => purged_memory(&o.memory).to_owned(),
-        false => o.memory.clone(),
+        false => o.memory.to_string(),
     };
     let mut texts: Vec<_> = operations.map(short).collect();
     // All sessions of a provider say the same.
@@ -815,9 +821,9 @@ fn memory(ui: &mut Ui, request: &Request, preview: &Preview) {
     }
 }
 
-/// The details have the rest. Only a clear "KEPT" may say that memory stays.
-fn purged_memory(memory: &str) -> &'static str {
-    if memory.starts_with("Project memory is KEPT") {
+/// A short summary of the planned memory effect for Claude purge.
+fn purged_memory(memory: &MemoryEffect) -> &'static str {
+    if matches!(memory, MemoryEffect::Kept | MemoryEffect::Shared) {
         "Also deletes prompts. Project memory is KEPT."
     } else {
         "Also deletes project memory and prompts."
@@ -932,10 +938,22 @@ fn summary(request: &Request, preview: &Preview) -> String {
     let (sessions, subagents) = preview.counts();
     let mut parts = vec![provider.to_owned()];
     if sessions == 0 {
-        parts.push("no sessions left".into());
+        if plan
+            .operations
+            .iter()
+            .all(|o| matches!(o.subject, Subject::Project(_)))
+        {
+            parts.push("no sessions left".into());
+        } else {
+            parts.push(count_text(plan.operations.len(), "item"));
+        }
     } else {
         let projects = preview.sessions().map(|s| project(s.project.as_deref()));
-        let projects = projects.collect::<HashSet<_>>().len();
+        let targets = plan.operations.iter().filter_map(|o| match &o.subject {
+            Subject::Project(path) => Some(project(Some(path))),
+            _ => None,
+        });
+        let projects = projects.chain(targets).collect::<HashSet<_>>().len();
         parts.push(count_text(projects, "project"));
         parts.push(count_text(sessions, "session"));
     }
@@ -952,13 +970,13 @@ fn summary(request: &Request, preview: &Preview) -> String {
 }
 
 /// The blocked items with the same reasons, together.
-fn blocked(preview: &Preview) -> Vec<(&[String], Vec<&str>)> {
-    let mut groups: Vec<(&[String], Vec<&str>)> = Vec::new();
+fn blocked(preview: &Preview) -> Vec<(&[BlockReason], Vec<&Subject>)> {
+    let mut groups: Vec<(&[BlockReason], Vec<&Subject>)> = Vec::new();
     for blocked in &preview.plan.blocked {
         let same = groups.iter_mut().find(|(r, _)| *r == blocked.reasons);
         match same {
-            Some((_, items)) => items.push(&blocked.item),
-            None => groups.push((&blocked.reasons, vec![&blocked.item])),
+            Some((_, items)) => items.push(&blocked.subject),
+            None => groups.push((&blocked.reasons, vec![&blocked.subject])),
         }
     }
     groups
@@ -970,14 +988,21 @@ fn left_out(lines: &mut Vec<Line>, preview: &Preview) {
     }
     for (reasons, items) in blocked(preview) {
         if let [item] = items.as_slice() {
-            lines.push(Line::item(preview.label(item)));
-            lines.extend(reasons.iter().map(Line::text));
+            lines.push(Line::item(preview.subject_label(item)));
+            lines.extend(reasons.iter().map(|reason| Line::text(&reason.detail)));
         } else {
-            let count = count_text(items.len(), "session");
+            let count = preview.short_label(&items);
             lines.push(Line::item(format!("{count} for the same reason")));
-            lines.extend(reasons.iter().map(Line::text));
-            let labels = items.iter().map(|item| preview.label(item));
-            lines.extend(labels.map(|label| Line::text(format!("Session: {label}"))));
+            lines.extend(reasons.iter().map(|reason| Line::text(&reason.detail)));
+            lines.extend(items.into_iter().map(|item| {
+                let label = preview.subject_label(item);
+                let kind = if item.primary_id().is_some() {
+                    "Session"
+                } else {
+                    "Item"
+                };
+                Line::text(format!("{kind}: {label}"))
+            }));
         }
     }
 }
@@ -991,7 +1016,7 @@ fn lists_blocked(preview: &Preview, results: &[ItemResult]) -> bool {
 fn left_out_short(preview: &Preview) -> impl Iterator<Item = Line> {
     blocked(preview).into_iter().map(|(reasons, items)| {
         let what = preview.short_label(&items);
-        let text = format!("Left out: {what} · {}", reasons.join("; "));
+        let text = format!("Left out: {what} · {}", explain_blocks(reasons));
         Line::short(icons::ALERT, theme::WAITING, text)
     })
 }
@@ -1045,9 +1070,11 @@ fn describe(request: &Request, preview: &Preview) -> Vec<Line> {
     // Before the sessions, which can be many.
     // For a deletion, it is beside the buttons.
     if !request.deletes() {
-        section(&mut lines, "Memory", |o| vec![o.memory.clone()]);
+        section(&mut lines, "Memory", |o| vec![o.memory.to_string()]);
     }
-    section(&mut lines, "Also changes", |o| o.shared_changes.clone());
+    section(&mut lines, "Also changes", |o| {
+        o.shared_changes.iter().map(ToString::to_string).collect()
+    });
     // The memory files of a project without sessions are listed below.
     if preview.sessions().next().is_some() {
         lines.push(Line::heading(match request {
@@ -1070,7 +1097,9 @@ fn describe(request: &Request, preview: &Preview) -> Vec<Line> {
             project.map_or("unknown".into(), path_text)
         )));
     }
-    section(&mut lines, "Can stay behind", |o| o.leftovers.clone());
+    section(&mut lines, "Can stay behind", |o| {
+        o.exclusions.iter().map(ToString::to_string).collect()
+    });
     section(&mut lines, "Is kept", |o| {
         o.kept.iter().map(kept_text).collect()
     });
@@ -1078,7 +1107,7 @@ fn describe(request: &Request, preview: &Preview) -> Vec<Line> {
         lines.push(Line::heading("Commands, files and folders"));
     }
     for operation in &plan.operations {
-        lines.push(Line::item(preview.label(Preview::item(operation))));
+        lines.push(Line::item(preview.subject_label(&operation.subject)));
         match &operation.method {
             Method::DeleteFiles => lines.push(Line::text(
                 "KLeaner deletes these files, then these folders once they are empty:",
@@ -1107,25 +1136,34 @@ fn describe(request: &Request, preview: &Preview) -> Vec<Line> {
 
 /// One line for each project, so that a session that was selected by mistake stands out.
 fn projects(lines: &mut Vec<Line>, request: &Request, preview: &Preview) {
-    let mut projects = BTreeMap::<String, Vec<&PlannedSession>>::new();
+    let mut projects = BTreeMap::<String, (Option<&Path>, Vec<&PlannedSession>)>::new();
     for session in preview.sessions() {
-        let key = project(session.project.as_deref());
-        projects.entry(key).or_default().push(session);
+        let path = session.project.as_deref();
+        let (_, members) = projects.entry(project(path)).or_insert((path, Vec::new()));
+        members.push(session);
+    }
+    for operation in &preview.plan.operations {
+        if let Subject::Project(path) = &operation.subject {
+            projects
+                .entry(project(Some(path)))
+                .or_insert((Some(path), Vec::new()));
+        }
     }
     if projects.is_empty() {
         return;
     }
     let size = |sessions: &[&PlannedSession]| sessions.iter().map(|s| s.size).sum::<u64>();
     let mut projects: Vec<_> = projects.into_iter().collect();
-    projects.sort_by_key(|(_, sessions)| Reverse(size(sessions)));
+    projects.sort_by_key(|(_, (_, sessions))| Reverse(size(sessions)));
     lines.push(Line::heading("Projects"));
-    for (key, sessions) in projects {
-        let path = sessions[0].project.as_deref();
+    for (key, (path, sessions)) in projects {
+        let label = path.map_or("Unknown project".into(), path_text);
+        if sessions.is_empty() {
+            lines.push(Line::item(label));
+            continue;
+        }
         let (count, subagents) = counts(sessions.iter().copied());
-        let mut parts = vec![
-            path.map_or("Unknown project".into(), path_text),
-            count_text(count, "session"),
-        ];
+        let mut parts = vec![label, count_text(count, "session")];
         if subagents > 0 {
             parts.push(count_text(subagents, "subagent"));
         }
@@ -1153,7 +1191,7 @@ fn projects(lines: &mut Vec<Line>, request: &Request, preview: &Preview) {
 fn progress(preview: &Preview, results: &[ItemResult]) -> Vec<Line> {
     let mut lines = Vec::new();
     for (at, operation) in preview.plan.operations.iter().enumerate() {
-        let label = preview.label(Preview::item(operation));
+        let label = preview.subject_label(&operation.subject);
         lines.push(match results.get(at) {
             Some(result) => result_line(result, &label),
             None if at == results.len() => {
@@ -1200,16 +1238,16 @@ fn look(result: &ItemResult) -> (&'static str, Color32) {
 
 /// What did not end as planned: one line for each status and reason.
 fn problems(preview: &Preview, results: &[ItemResult]) -> Vec<Line> {
-    let mut groups: Vec<(&ItemResult, Vec<&str>)> = Vec::new();
+    let mut groups: Vec<(&ItemResult, Vec<&Subject>)> = Vec::new();
     for result in results.iter().filter(|r| !is_clean(r)) {
         let same = |r: &ItemResult| (r.status, &r.reason) == (result.status, &result.reason);
         match groups.iter_mut().find(|(first, _)| same(first)) {
-            Some((_, items)) => items.push(&result.item),
-            None => groups.push((result, vec![&result.item])),
+            Some((_, items)) => items.push(&result.subject),
+            None => groups.push((result, vec![&result.subject])),
         }
     }
     groups.sort_by_key(|(r, _)| r.status == Status::Skipped);
-    let line = |(result, items): (&ItemResult, Vec<&str>)| {
+    let line = |(result, items): (&ItemResult, Vec<&Subject>)| {
         let (icon, color) = look(result);
         let status = status_text(result.status);
         let mut text = format!("{status}: {}", preview.short_label(&items));
@@ -1261,10 +1299,25 @@ fn affected(request: &Request, preview: &Preview, results: &[ItemResult]) -> Str
     };
     let operations = preview.plan.operations.iter().zip(results);
     let operations = operations.filter(|(_, result)| result.status == done);
-    let (sessions, _) = counts(operations.flat_map(|(operation, _)| &operation.sessions));
+    let (sessions, _) = counts(
+        operations
+            .clone()
+            .flat_map(|(operation, _)| &operation.sessions),
+    );
     let mut parts = Vec::new();
     if sessions > 0 {
         parts.push(format!("{} {verb}", count_text(sessions, "session")));
+    }
+    let bare_projects = operations
+        .filter(|(operation, _)| {
+            matches!(operation.subject, Subject::Project(_)) && operation.sessions.is_empty()
+        })
+        .count();
+    if bare_projects > 0 {
+        parts.push(format!(
+            "Purged data for {}",
+            count_text(bare_projects, "project")
+        ));
     }
     if request.deletes() {
         let freed = results.iter().filter_map(ItemResult::reclaimed).sum();
@@ -1333,7 +1386,7 @@ fn outcome(request: &Request, preview: &Preview, results: &[ItemResult]) -> Vec<
     let mut ordered: Vec<_> = results.iter().collect();
     ordered.sort_by_key(|r| (is_clean(r), r.status == Status::Skipped));
     for result in ordered {
-        lines.push(result_line(result, &preview.label(&result.item)));
+        lines.push(result_line(result, &preview.subject_label(&result.subject)));
         if !result.reason.is_empty() {
             lines.push(Line::text(&result.reason));
         }
@@ -1350,12 +1403,16 @@ fn outcome(request: &Request, preview: &Preview, results: &[ItemResult]) -> Vec<
     let operations = preview.plan.operations.iter().zip(results);
     let done = operations.filter(|(_, result)| result.status != Status::Skipped);
     let unchecked: Vec<_> = done
-        .flat_map(|(operation, _)| &operation.leftovers)
+        .flat_map(|(operation, _)| &operation.exclusions)
         .filter(|line| seen.insert(*line))
         .collect();
     if !unchecked.is_empty() {
         lines.push(Line::heading("Can stay behind, was not checked"));
-        lines.extend(unchecked.into_iter().map(Line::text));
+        lines.extend(
+            unchecked
+                .into_iter()
+                .map(|exclusion| Line::text(exclusion.to_string())),
+        );
     }
     if !lists_blocked(preview, results) {
         left_out(&mut lines, preview);
@@ -1525,11 +1582,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_clear_text_says_that_a_purge_keeps_memory() {
+    fn purge_memory_summary_uses_the_planned_effect() {
         let kept = "Also deletes prompts. Project memory is KEPT.";
-        assert_eq!(purged_memory("Project memory is KEPT. If this"), kept);
-        for text in ["Project memory is DELETED. It is in", "Something new", ""] {
-            assert!(!purged_memory(text).contains("KEPT"), "{text}");
+        assert_eq!(purged_memory(&MemoryEffect::Shared), kept);
+        for effect in [
+            MemoryEffect::Remove("memory".into()),
+            MemoryEffect::RemoveEmpty("memory".into()),
+        ] {
+            assert_eq!(
+                purged_memory(&effect),
+                "Also deletes project memory and prompts."
+            );
         }
     }
 

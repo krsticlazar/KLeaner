@@ -607,6 +607,7 @@ fn a_project_without_sessions_is_purged_from_its_details() {
     );
     click_confirm(&mut harness, purge);
     wait_for(&mut harness, "Everything was done");
+    assert!(shows(&harness, "Purged data for 1 project"));
     click(&mut harness, "Back to sessions");
     assert!(shows(
         &harness,

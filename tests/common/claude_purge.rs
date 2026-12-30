@@ -420,7 +420,12 @@ fn print_temp(title: &str, files: &Snapshot) {
     print_list(&format!("{title}: temp/claude"), paths);
 }
 
-fn run_purge(sandbox: &Sandbox, path: &str, mode: &str, url: &str) -> process::RunOutput {
+pub(super) fn run_purge(
+    sandbox: &Sandbox,
+    path: &str,
+    mode: &str,
+    url: &str,
+) -> process::RunOutput {
     let args = ["purge", path, mode];
     println!("\ncommand: claude {args:?}");
     let mut env = crate::claude_env(url);

@@ -231,7 +231,11 @@ fn executor_process() {
     };
     let plan = plan::plan(&data, program.version, &request_for_plan, &check_paths);
     println!("{plan:#?}");
-    let blocked: Vec<_> = plan.blocked.iter().map(|b| b.reasons.join("; ")).collect();
+    let blocked: Vec<_> = plan
+        .blocked
+        .iter()
+        .map(|b| plan::explain_blocks(&b.reasons))
+        .collect();
 
     if request["wait"] == true {
         fs::write(root.join(PLANNED_FILE), "").unwrap();
@@ -269,12 +273,17 @@ fn executor_process() {
         if project.is_absolute() {
             // The last dry run was understood.
             let mut leftovers = found.iter().flat_map(|r| &r.leftovers);
-            assert!(!leftovers.any(|line| line.contains("not checked")));
+            assert!(!leftovers.any(|line| line.to_string().contains("not checked")));
         }
         for result in found {
-            left.extend(result.leftovers);
+            left.extend(
+                result
+                    .leftovers
+                    .into_iter()
+                    .map(|effect| effect.to_string()),
+            );
             let status = format!("{:?}", result.status);
-            results.push([result.item, status, result.reason]);
+            results.push([result.subject.to_string(), status, result.reason]);
         }
     }
     let accept = plan.acknowledgements.iter().map(|a| format!("{a:?}"));

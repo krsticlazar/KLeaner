@@ -101,7 +101,7 @@ fn describe(plan: &Plan, _program: Option<Program>) -> String {
     }
     for operation in &plan.operations {
         line(String::new());
-        line(format!("operation: {}", operation.sessions[0].id));
+        line(format!("operation: {}", operation.subject));
         for session in &operation.sessions {
             let role = match session.role {
                 Role::Session => "session",
@@ -142,7 +142,7 @@ fn describe(plan: &Plan, _program: Option<Program>) -> String {
         for kept in &operation.kept {
             line(format!("  kept: {}, {}", kept.path.display(), kept.reason));
         }
-        for leftover in &operation.leftovers {
+        for leftover in &operation.exclusions {
             line(format!("  leftover: {leftover}"));
         }
         line(format!("  space: {} bytes", operation.reclaimed));
@@ -151,8 +151,8 @@ fn describe(plan: &Plan, _program: Option<Program>) -> String {
     for blocked in &plan.blocked {
         line(format!(
             "blocked: {}: {}",
-            blocked.item,
-            blocked.reasons.join("; ")
+            blocked.subject,
+            crate::plan::explain_blocks(&blocked.reasons)
         ));
     }
     line(format!(

@@ -1003,3 +1003,66 @@ fn information_and_delete_on_server_open_links_only_on_a_click_and_lead_back() {
     assert!(harness.query_by_label("Back to sessions").is_none());
     harness.get_by_label("Refresh");
 }
+
+#[test]
+fn purge_requires_one_complete_project_even_for_seventeen_missing_project_sessions() {
+    let fixture = Fixture::new();
+    let projects = ["missing-primary", "missing-neighbour", "missing-third"];
+    let ids: Vec<_> = (1..=17)
+        .map(|n| format!("00000000-0000-4000-8000-{n:012x}"))
+        .collect();
+    for (project, range) in projects.into_iter().zip([0..8, 8..14, 14..17]) {
+        for id in &ids[range] {
+            let row = serde_json::json!({
+                "type": "user", "sessionId": id, "cwd": fixture.path(project),
+            });
+            write(
+                &fixture.home(&format!("projects/{project}/{id}.jsonl")),
+                &format!("{row}\n"),
+            );
+        }
+    }
+    let bare = fixture.path("missing-bare");
+    fixture.settings(&[bare.to_str().unwrap()]);
+    let [codex, claude] = fixture.collect();
+    assert_eq!(
+        claude
+            .projects
+            .iter()
+            .map(|project| project.sessions.len())
+            .sum::<usize>(),
+        17
+    );
+    assert!(
+        claude
+            .projects
+            .iter()
+            .all(|project| project.folder_missing == Some(true))
+    );
+    assert_eq!(claude.without_sessions.len(), 1);
+
+    let mut app = app([codex, claude]);
+    app.current = 1;
+    for selection in [&ids[..1], &ids[..7], &ids[..9], &ids[..]] {
+        app.tabs[1].selected = selection.iter().cloned().collect();
+        // Current footer gate. A later task will allow independently reviewed whole projects.
+        assert_eq!(
+            app.purge_target(),
+            Err("To purge, select all sessions of one project.")
+        );
+    }
+    app.tabs[1].selected = ids[..8].iter().cloned().collect();
+    assert_eq!(app.purge_target(), Ok(fixture.path(projects[0])));
+    let loaded = app.loaded[1].as_ref().unwrap();
+    let tab = &mut app.tabs[1];
+    tab.filter.text = "cannot match any session".into();
+    tab.arrange(loaded);
+    assert!(tab.matching.is_empty());
+    assert_eq!(tab.hidden, 8);
+    assert_eq!(app.purge_target(), Ok(fixture.path(projects[0])));
+    app.tabs[1].filter.status = view::Status::NoSessions;
+    assert_eq!(
+        app.purge_target(),
+        Err("To purge, open the details of a project.")
+    );
+}

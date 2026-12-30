@@ -4,10 +4,10 @@
 use crate::{
     claude, codex,
     inventory::{self, Cache, ProviderData, key},
-    model::{Root, RootKind, RootState, Session, ready_root},
+    model::{Root, RootKind, RootState, Session, Subject, ready_root},
     plan::{
         self, Acknowledgement, ConfirmedPlan, Contents, DryRun, Method, Operation, PlannedFile,
-        PlannedFolder, Request, SAFE_PURGE, check_paths, purge_path, unpacked,
+        PlannedFolder, Request, SAFE_PURGE, check_paths, explain_blocks, purge_path, unpacked,
     },
     proc::Processes,
     run::{self, Outcome, Program},
@@ -16,7 +16,7 @@ use crate::{
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     ffi::OsStr,
-    fs, io,
+    fmt, fs, io,
     path::{Path, PathBuf},
     slice,
     time::Duration,
@@ -73,17 +73,35 @@ pub enum Status {
 /// What happened to one operation of the plan, or to one blocked item.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ItemResult {
-    /// The ID of the main session, or the project path for a purge.
-    pub item: String,
+    pub subject: Subject,
     pub status: Status,
     /// Empty if there is nothing to explain.
     pub reason: String,
-    /// What was found afterwards. `Operation::leftovers` has the traces that are not looked for.
-    pub leftovers: Vec<String>,
+    /// Observed or unchecked effects that are outside the completed part of the operation.
+    pub leftovers: Vec<EffectResult>,
     /// The measured length of its files before and after. `None` if it could not be measured, and
     /// for a blocked item. Space inside Codex's databases does not count: it is not given back.
     pub before: Option<u64>,
     pub after: Option<u64>,
+}
+
+/// The detailed result for data still present or whose state could not be verified.
+/// The operation's status records removal, partial removal and moves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EffectResult {
+    Kept(String),
+    Failed(String),
+    Unverified(String),
+}
+
+impl fmt::Display for EffectResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Kept(detail) | Self::Failed(detail) | Self::Unverified(detail) => {
+                f.write_str(detail)
+            }
+        }
+    }
 }
 
 impl ItemResult {
@@ -96,7 +114,7 @@ impl ItemResult {
 struct Done {
     status: Status,
     reason: String,
-    leftovers: Vec<String>,
+    leftovers: Vec<EffectResult>,
     surprise: bool,
 }
 
@@ -122,16 +140,12 @@ pub fn execute(plan: ConfirmedPlan, access: &Access, cache: Cache) -> Vec<ItemRe
         next: None,
     };
     let mut results: Vec<ItemResult> = Vec::new();
-    let item_name = |operation: &Operation| match &operation.method {
-        Method::Purge { command, .. } => command.get(2).cloned().unwrap_or_default(),
-        _ => operation.sessions[0].id.clone(),
-    };
     #[cfg(target_os = "linux")]
     let _lock = match crate::update::lock_job() {
         Ok(lock) => lock,
         Err(reason) => {
             results.extend(plan.operations.iter().map(|operation| ItemResult {
-                item: item_name(operation),
+                subject: operation.subject.clone(),
                 status: Status::Skipped,
                 reason: reason.clone(),
                 leftovers: vec![],
@@ -143,7 +157,6 @@ pub fn execute(plan: ConfirmedPlan, access: &Access, cache: Cache) -> Vec<ItemRe
     };
     let mut stopped: Option<String> = None;
     for (at, operation) in plan.operations.iter().enumerate() {
-        let item = item_name(operation);
         if stopped.is_none() && !(access.proceed)(&results) {
             stopped = Some("you stopped the batch before this item".into());
         }
@@ -153,7 +166,10 @@ pub fn execute(plan: ConfirmedPlan, access: &Access, cache: Cache) -> Vec<ItemRe
             None => executor.operation(operation, plan.operations.get(at + 1)),
         };
         if done.surprise {
-            stopped = Some(format!("the batch stopped after {item}: {}", done.reason));
+            stopped = Some(format!(
+                "the batch stopped after {}: {}",
+                operation.subject, done.reason
+            ));
         }
         // Never label an unexpected loss elsewhere as a successful job.
         let status = match done.status {
@@ -164,7 +180,7 @@ pub fn execute(plan: ConfirmedPlan, access: &Access, cache: Cache) -> Vec<ItemRe
             status => status,
         };
         results.push(ItemResult {
-            item,
+            subject: operation.subject.clone(),
             status,
             reason: done.reason,
             leftovers: done.leftovers,
@@ -184,19 +200,23 @@ pub fn execute(plan: ConfirmedPlan, access: &Access, cache: Cache) -> Vec<ItemRe
     // In another place, a session that is not listed proves nothing.
     let certain = unseen.is_none() && same_roots(&plan, &data).is_ok();
     for (result, operation) in results.iter_mut().zip(&plan.operations) {
-        if archives(&operation.method).is_some() {
+        if archives(&operation.method).is_some()
+            && let Some(id) = operation.subject.primary_id()
+        {
             // Its files have moved, so they are measured where they are now.
             let sessions = data.projects.iter().flat_map(|project| &project.sessions);
-            let own = sessions.filter(|session| session.id == result.item);
+            let own = sessions.filter(|session| session.id == id);
             // None if it is not listed at all.
             result.after = own.map(Session::size).reduce(|a, b| a + b);
         }
         let mut sessions = operation.sessions.iter();
         // A project without sessions is known only from its settings entry.
-        if operation.sessions.is_empty()
+        if let Subject::Project(path) = &operation.subject
+            && matches!(operation.method, Method::Purge { .. })
+            && operation.sessions.is_empty()
             && let Ok(entries) = &data.entries
         {
-            let project = key(Path::new(&result.item));
+            let project = key(path);
             let there = entries.iter().any(|entry| key(Path::new(entry)) == project);
             if result.status == Status::Skipped && certain && !there {
                 result.status = Status::Unknown;
@@ -240,9 +260,9 @@ pub fn execute(plan: ConfirmedPlan, access: &Access, cache: Cache) -> Vec<ItemRe
 
 fn with_blocked(mut results: Vec<ItemResult>, plan: &Contents) -> Vec<ItemResult> {
     results.extend(plan.blocked.iter().map(|blocked| ItemResult {
-        item: blocked.item.clone(),
+        subject: blocked.subject.clone(),
         status: Status::Skipped,
-        reason: blocked.reasons.join("; "),
+        reason: explain_blocks(&blocked.reasons),
         leftovers: Vec::new(),
         before: None,
         after: None,
@@ -438,16 +458,16 @@ struct Executor<'a> {
 impl Executor<'_> {
     /// `next` is the operation that follows in the plan.
     fn operation(&mut self, operation: &Operation, next: Option<&Operation>) -> Done {
-        match &operation.method {
-            Method::DeleteFiles => self.delete_files(operation),
-            Method::Run(commands) => {
+        match (&operation.subject, &operation.method) {
+            (Subject::SessionGroup { .. }, Method::DeleteFiles) => self.delete_files(operation),
+            (Subject::SessionGroup { primary_id }, Method::Run(commands)) => {
                 let delete = |command: &Vec<String>| command.get(3).is_some_and(|c| c == "delete");
                 if commands.iter().all(delete) {
                     self.delete_with_codex(operation, commands, next)
                 } else if let (Some(archived), [command]) =
                     (archives(&operation.method), commands.as_slice())
                 {
-                    self.archive(operation, command, archived)
+                    self.archive(operation, primary_id, command, archived)
                 } else {
                     Done::untouched(
                         Status::Unsupported,
@@ -455,7 +475,13 @@ impl Executor<'_> {
                     )
                 }
             }
-            Method::Purge { command, .. } => self.purge(operation, command),
+            (Subject::Project(project), Method::Purge { command, .. }) => {
+                self.purge(operation, project, command)
+            }
+            _ => Done::untouched(
+                Status::Unsupported,
+                "this subject has no supported operation",
+            ),
         }
     }
 
@@ -484,7 +510,7 @@ impl Executor<'_> {
         same_roots(self.plan, &data)?;
         let fresh = plan::plan(&data, program.version, request, &check_paths);
         if let Some(blocked) = fresh.blocked.first() {
-            return Err(blocked.reasons.join("; "));
+            return Err(explain_blocks(&blocked.reasons));
         }
         let mut needed = fresh.acknowledgements.iter();
         if let Some(new) = needed.find(|new| !self.plan.acknowledgements.contains(new)) {
@@ -510,7 +536,11 @@ impl Executor<'_> {
         planned: &Operation,
         done: usize,
     ) -> Result<(ProviderData, Operation), String> {
-        let id = [planned.sessions[0].id.clone()];
+        let id = [planned
+            .subject
+            .primary_id()
+            .ok_or("the plan names no session")?
+            .to_owned()];
         let (data, fresh) = self.plan_again(program, &Request::Delete(&id))?;
         if is_rest(planned, &fresh, done) {
             Ok((data, fresh))
@@ -634,12 +664,18 @@ impl Executor<'_> {
     }
 
     /// Moves one session into the archive, or back if `archived` is false.
-    fn archive(&mut self, operation: &Operation, command: &[String], archived: bool) -> Done {
-        let id = [operation.sessions[0].id.clone()];
+    fn archive(
+        &mut self,
+        operation: &Operation,
+        id: &str,
+        command: &[String],
+        archived: bool,
+    ) -> Done {
+        let selected = [id.to_owned()];
         let request = if archived {
-            Request::Archive(&id)
+            Request::Archive(&selected)
         } else {
-            Request::Unarchive(&id)
+            Request::Unarchive(&selected)
         };
         let checked = self
             .find()
@@ -664,7 +700,7 @@ impl Executor<'_> {
             OUTPUT_LIMIT,
         );
         let after = self.collect();
-        verify_archive(operation, &before, &after, archived, problem(&output))
+        verify_archive(operation, id, &before, &after, archived, problem(&output))
     }
 
     fn delete_files(&mut self, operation: &Operation) -> Done {
@@ -683,12 +719,12 @@ impl Executor<'_> {
         checked_roots(operation, judge(gone, total, failure, left, Vec::new()))
     }
 
-    fn purge(&mut self, operation: &Operation, command: &[String]) -> Done {
+    fn purge(&mut self, operation: &Operation, project: &Path, command: &[String]) -> Done {
         let skipped = |reason: String| Done::untouched(Status::Skipped, reason);
         let access = self.access;
-        let Some(project) = command.get(2).map(Path::new) else {
-            return skipped("the plan names no project".into());
-        };
+        if command.get(2).map(Path::new) != Some(project) {
+            return skipped("the plan names a different project".into());
+        }
         // Even a dry run can replace the settings file. Check the shared
         // files before that happens and check again just before --yes.
         #[cfg(target_os = "linux")]
@@ -789,7 +825,10 @@ impl Executor<'_> {
                 let output = again(path);
                 let notes = output.as_ref().ok();
                 if let Some(notes) = notes.and_then(|o| nothing_left(o, path, &before.roots)) {
-                    for note in notes.iter().map(|note| format!("Claude Code says: {note}")) {
+                    for note in notes
+                        .iter()
+                        .map(|note| EffectResult::Unverified(format!("Claude Code says: {note}")))
+                    {
                         if !done.leftovers.contains(&note) {
                             done.leftovers.push(note);
                         }
@@ -808,8 +847,10 @@ impl Executor<'_> {
                 (Ok(_), Ok(now)) => {
                     let own = now.iter().filter(|k| key(Path::new(k)) == key(project));
                     for entry in own {
-                        if !still.iter().any(|line: &String| line.contains(entry)) {
-                            still.push(format!("projects[\"{entry}\"] is still in .claude.json"));
+                        if !still.iter().any(|line| line.to_string().contains(entry)) {
+                            still.push(EffectResult::Failed(format!(
+                                "projects[\"{entry}\"] is still in .claude.json"
+                            )));
                         }
                     }
                 }
@@ -831,7 +872,8 @@ impl Executor<'_> {
                     add_reason(&mut done.reason, &copies);
                 }
                 let unchecked = "the prompts and the settings entry were not checked";
-                done.leftovers.push(unchecked.into());
+                done.leftovers
+                    .push(EffectResult::Unverified(unchecked.into()));
             }
         }
         checked_roots(operation, done)
@@ -839,8 +881,8 @@ impl Executor<'_> {
 }
 
 /// The settings entry and the prompts that a later dry run still lists.
-fn still_there(now: &DryRun, path: &Path) -> Vec<String> {
-    let line = |item| format!("{item} still has data of {}", path.display());
+fn still_there(now: &DryRun, path: &Path) -> Vec<EffectResult> {
+    let line = |item| EffectResult::Failed(format!("{item} still has data of {}", path.display()));
     now.shared().map(line).collect()
 }
 
@@ -907,7 +949,8 @@ fn is_rest(planned: &Operation, fresh: &Operation, done: usize) -> bool {
             planned.files.len(),
             planned.folders.len(),
         ) == (fresh.sessions.len(), fresh.files.len(), fresh.folders.len());
-    same_method
+    planned.subject == fresh.subject
+        && same_method
         && complete
         && fresh.sessions.iter().all(|s| planned.sessions.contains(s))
         && fresh.files.iter().all(|file| planned.files.contains(file))
@@ -983,16 +1026,26 @@ fn is_gone(path: &Path) -> bool {
     fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
 }
 
-fn shown(path: PathBuf) -> String {
-    format!("{} is still there", path.display())
+fn file_remaining(path: &Path) -> Option<EffectResult> {
+    let detail = || format!("{} is still there", path.display());
+    match fs::symlink_metadata(path) {
+        Ok(_) => Some(EffectResult::Failed(detail())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => Some(EffectResult::Unverified(format!(
+            "{} cannot be checked",
+            path.display()
+        ))),
+    }
 }
 
 /// The planned files and folders that still exist.
-fn remaining(operation: &Operation) -> Vec<String> {
+fn remaining(operation: &Operation) -> Vec<EffectResult> {
     let files = operation.files.iter().map(|planned| &planned.file.path);
     let folders = operation.folders.iter().map(|planned| &planned.path);
-    let paths = files.chain(folders).filter(|path| !is_gone(path));
-    paths.map(|path| shown(path.clone())).collect()
+    files
+        .chain(folders)
+        .filter_map(|path| file_remaining(path))
+        .collect()
 }
 
 /// What the plan did not name and is gone too.
@@ -1037,7 +1090,7 @@ fn judge(
     gone: usize,
     total: usize,
     failure: Option<(Status, String)>,
-    left: Vec<String>,
+    left: Vec<EffectResult>,
     lost: Vec<String>,
 ) -> Done {
     // Without files, only the program says that something failed.
@@ -1076,12 +1129,12 @@ fn judge(
 /// Compares the session in both inventories. Both the files and the database must have moved it.
 fn verify_archive(
     operation: &Operation,
+    id: &str,
     before: &ProviderData,
     after: &ProviderData,
     archived: bool,
     failure: Option<(Status, String)>,
 ) -> Done {
-    let id = operation.sessions[0].id.as_str();
     // Only this session in the list, in one place, with the planned files.
     let place = |data: &ProviderData| {
         let sessions = data.projects.iter().flat_map(|project| &project.sessions);
@@ -1199,7 +1252,7 @@ fn known_database(path: &Path) -> Option<(&str, u32, u32, bool)> {
 struct Found {
     /// The ID and the description of rows that say the session is still there.
     unexpected: Vec<(String, String)>,
-    leftovers: Vec<String>,
+    leftovers: Vec<EffectResult>,
     /// By database, table and ID, only where Codex does not remove rows by itself.
     counts: HashMap<(PathBuf, String, String), usize>,
 }
@@ -1220,7 +1273,7 @@ fn found(operation: &Operation, databases: &[codex::Database]) -> Result<Found, 
         let rows = match &database.rows {
             Ok(rows) => rows,
             Err(reason) if known_database(&database.path).is_none() => {
-                leftovers.push(reason.clone());
+                leftovers.push(EffectResult::Unverified(reason.clone()));
                 continue;
             }
             Err(reason) => return Err(reason.clone()),
@@ -1232,7 +1285,7 @@ fn found(operation: &Operation, databases: &[codex::Database]) -> Result<Found, 
             let file = database.path.display();
             let line = format!("{count} row(s) of {id} in {file}, table {table}");
             if can_stay(&database.path, *count) {
-                leftovers.push(line);
+                leftovers.push(EffectResult::Kept(line));
             } else {
                 unexpected.push((id.clone(), line));
             }
@@ -1292,19 +1345,24 @@ fn verify_codex(
             name.and_then(codex::thread_id) == Some(id)
         };
         let files = operation.files.iter().map(|planned| &planned.file.path);
-        let (missing, present): (Vec<_>, Vec<_>) = files
-            .filter(|path| own(path))
-            .partition(|path| is_gone(path));
+        let files: Vec<_> = files.filter(|path| own(path)).collect();
+        let present: Vec<_> = files
+            .iter()
+            .filter_map(|path| file_remaining(path))
+            .collect();
         let rows: Vec<_> = unexpected.iter().filter(|(of, _)| of == id).collect();
         if present.is_empty() && rows.is_empty() {
             gone.insert(id);
         } else {
             // It was refused as a whole, or something of it is gone.
-            torn |= !missing.is_empty() || !known.contains(id);
+            torn |= present.len() < files.len() || !known.contains(id);
             denied |= reported.contains(&id);
         }
-        left.extend(present.into_iter().map(|path| shown(path.clone())));
-        left.extend(rows.into_iter().map(|(_, line)| line.clone()));
+        left.extend(present);
+        left.extend(
+            rows.into_iter()
+                .map(|(_, line)| EffectResult::Failed(line.clone())),
+        );
     }
 
     let fewer = rows.counts.iter().any(|(place, count)| {
@@ -1335,12 +1393,13 @@ fn verify_codex(
             Ok(names) => {
                 let ids = operation.sessions.iter().map(|s| &s.id);
                 let listed = ids.filter(|id| names.contains_key(*id));
-                let lines = listed.map(|id| format!("{index} still has an entry for {id}"));
+                let lines = listed
+                    .map(|id| EffectResult::Failed(format!("{index} still has an entry for {id}")));
                 done.leftovers.extend(lines);
             }
-            Err(error) => done
-                .leftovers
-                .push(format!("{index} cannot be read: {error}")),
+            Err(error) => done.leftovers.push(EffectResult::Unverified(format!(
+                "{index} cannot be read: {error}"
+            ))),
         }
     }
     checked_roots(operation, done)
@@ -1780,9 +1839,16 @@ fn main() {
         assert_eq!(statuses(&results), [Deleted, Partial], "{results:?}");
         assert_reason(&results[1], "rows in Codex's databases are gone");
         assert_eq!(results[0].leftovers.len(), 1, "{results:?}");
-        assert!(results[0].leftovers[0].starts_with(&format!("1 row(s) of {A}")));
+        assert!(
+            results[0].leftovers[0]
+                .to_string()
+                .starts_with(&format!("1 row(s) of {A}"))
+        );
         let mut lines = results[1].leftovers.iter();
-        assert!(!lines.any(|line| line.contains(A)), "{results:?}");
+        assert!(
+            !lines.any(|line| line.to_string().contains(A)),
+            "{results:?}"
+        );
     }
 
     #[test]
@@ -1858,7 +1924,7 @@ fn main() {
         let results = lab.delete(&[A]);
         assert_eq!(statuses(&results), [Deleted], "{results:?}");
         let entry = format!("{} still has an entry for {A}", index.display());
-        assert_eq!(results[0].leftovers, [entry]);
+        assert_eq!(results[0].leftovers, [EffectResult::Failed(entry)]);
 
         // Codex leaves something that is not a file.
         let lab = Lab::codex(&[A]);
@@ -1875,7 +1941,11 @@ fn main() {
         assert_eq!(statuses(&results), [Unknown], "{results:?}");
         assert_reason(&results[0], "the last check is incomplete");
         assert_eq!(results[0].leftovers.len(), 1, "{results:?}");
-        assert!(results[0].leftovers[0].contains("session_index.jsonl cannot be read"));
+        assert!(
+            results[0].leftovers[0]
+                .to_string()
+                .contains("session_index.jsonl cannot be read")
+        );
     }
 
     #[test]
@@ -2009,7 +2079,12 @@ fn main() {
         lab.deletes(C, &[C], &[]);
         let results = lab.delete(&[A]);
         assert_eq!(statuses(&results), [Partial]);
-        assert!(results[0].leftovers.iter().any(|line| line.contains(C)));
+        assert!(
+            results[0]
+                .leftovers
+                .iter()
+                .any(|line| line.to_string().contains(C))
+        );
         assert_eq!(lab.log(), [C]);
     }
 
@@ -2368,7 +2443,7 @@ fn main() {
         assert_eq!(results[0].before, Some(planned));
         assert_eq!(results[0].after, Some(transcript.file.size));
         assert_eq!(results[1].reclaimed(), Some(plan.operations[1].reclaimed));
-        assert_eq!(results[2].item, C);
+        assert_eq!(results[2].subject, Subject::session(C));
         assert_eq!(results[2].reclaimed(), None);
         drop(held);
 
@@ -2490,7 +2565,10 @@ fn main() {
         let results = lab.execute(&plan);
         assert_eq!(statuses(&results), [Partial, Deleted], "{results:?}");
         assert_reason(&results[0], locked.to_str().unwrap());
-        assert!(results[0].leftovers.contains(&shown(transcript.clone())));
+        assert!(results[0].leftovers.contains(&EffectResult::Failed(format!(
+            "{} is still there",
+            transcript.display()
+        ))));
         assert!(transcript.exists());
         drop(held);
         // It is still listed, so it can be tried again.
@@ -2601,6 +2679,48 @@ fn main() {
     }
 
     #[test]
+    fn storage_and_residual_subjects_cannot_run_a_session_command() {
+        use crate::model::{ResidualLocation, VerifiedResidual};
+        let lab = claude();
+        let plan = lab.plan(Request::Delete(&ids(&[A])));
+        let mut operation = plan.operations[0].clone();
+        operation.sessions.clear();
+        let path = operation.files[0].file.path.clone();
+        let access = Access {
+            env: &|_| panic!("a reserved subject must not read inventory"),
+            processes: &none,
+            find: &|| panic!("a reserved subject must not run a provider"),
+            folder: Path::new(""),
+            timeout: Duration::ZERO,
+            proceed: &|_| true,
+        };
+        let mut executor = Executor {
+            access: &access,
+            plan: &plan,
+            cache: Cache::default(),
+            next: None,
+        };
+        let subjects = [
+            Subject::StorageDirectory {
+                root: lab.fixture.home("projects"),
+                path: lab.fixture.home("projects/p"),
+            },
+            Subject::Residual(VerifiedResidual {
+                session_id: A.into(),
+                location: ResidualLocation::Jsonl(lab.fixture.home("history.jsonl")),
+                count: 1.try_into().unwrap(),
+            }),
+        ];
+        for subject in subjects {
+            assert!(subject.primary_id().is_none());
+            operation.subject = subject;
+            let result = executor.operation(&operation, None);
+            assert_eq!(result.status, Unsupported);
+            assert!(path.exists());
+        }
+    }
+
+    #[test]
     fn a_project_without_sessions_is_purged_and_checked() {
         let edit = |lab: &Lab, change: &dyn Fn(String) -> String| {
             let script = lab.fixture.path("bin/--yes.txt");
@@ -2609,6 +2729,10 @@ fn main() {
         let lab = bare_lab();
         let results = lab.execute(&lab.purge(lab.dry_run()));
         assert_eq!(statuses(&results), [Deleted], "{results:?}");
+        assert_eq!(
+            results[0].subject,
+            Subject::Project(purge_path(&lab.fixture.path("my app")))
+        );
         assert!(!lab.fixture.bare_folder().exists());
 
         // The program says that all went well, but the entry is still there.
@@ -2711,7 +2835,7 @@ fn main() {
         let operation = &plan.operations[0];
         assert!(operation.folders.iter().any(|folder| folder.path == memory));
         assert!(!operation.kept.iter().any(|entry| entry.path == memory));
-        assert!(operation.memory.contains(memory.to_str().unwrap()));
+        assert!(operation.memory == plan::MemoryEffect::RemoveEmpty(memory.clone()));
 
         // Even if the dry run stays the same, a new file invalidates the preview.
         let file = memory.join("topic.md");
@@ -2734,14 +2858,20 @@ fn main() {
         assert_reason(&results[0], "the result cannot be checked: the dry run");
         assert_reason(&results[0], "can hold the whole conversation");
         let project = lab.fixture.path("my app").display().to_string();
-        assert_eq!(results[0].item, project);
+        assert_eq!(
+            results[0].subject,
+            Subject::Project(PathBuf::from(&project))
+        );
         assert_eq!(
             lab.log(),
             ["--dry-run", "--dry-run", "--yes", "--dry-run"]
                 .map(|mode| format!("purge {project} {mode}"))
         );
         let unchecked = "the prompts and the settings entry were not checked";
-        assert_eq!(results[0].leftovers, [unchecked]);
+        assert_eq!(
+            results[0].leftovers,
+            [EffectResult::Unverified(unchecked.into())]
+        );
         // The dry run did not list it.
         let temp = lab.fixture.path(&format!(
             "tmp/{}/2fee/{A}/x.output",
@@ -2763,7 +2893,7 @@ fn main() {
         let results = lab.execute(&lab.purge(lab.dry_run()));
         assert_eq!(statuses(&results), [Deleted], "{results:?}");
         assert_eq!(results[0].reason, "");
-        assert_eq!(results[0].leftovers, [""; 0]);
+        assert!(results[0].leftovers.is_empty());
 
         let [_, data] = lab.fixture.collect();
         let check = |code, stdout: &str, stderr: &str, truncated| {
@@ -2977,7 +3107,11 @@ Check that each path belongs to this project, then run `claude purge <path>`.
         let results = lab.execute(&plan);
         assert_eq!(statuses(&results), [Partial], "{results:?}");
         assert_eq!(results[0].leftovers.len(), 2, "{results:?}");
-        assert!(results[0].leftovers[1].contains("history.jsonl"));
+        assert!(
+            results[0].leftovers[1]
+                .to_string()
+                .contains("history.jsonl")
+        );
         // Both problems are said.
         assert_reason(&results[0], &format!("{C}.jsonl is gone too"));
         assert_reason(&results[0], "removed from the shared files");
@@ -3064,7 +3198,7 @@ Check that each path belongs to this project, then run `claude purge <path>`.
         // It names what is still there and how to finish.
         assert_reason(&results[0], "remove the rest, run `claude purge ");
         let mut left = results[0].leftovers.iter();
-        assert!(left.any(|line| line.contains("history.jsonl still has data of")));
+        assert!(left.any(|line| line.to_string().contains("history.jsonl still has data of")));
     }
 
     #[test]
@@ -3128,11 +3262,15 @@ Check that each path belongs to this project, then run `claude purge <path>`.
         assert_eq!(statuses(&results), [Deleted], "{results:?}");
         let leftovers = &results[0].leftovers;
         assert_eq!(leftovers.len(), 2, "{results:?}");
-        assert!(leftovers.iter().any(|line| line.starts_with("1 row(s) of")));
         assert!(
             leftovers
                 .iter()
-                .any(|l| l.contains("other_1.sqlite cannot"))
+                .any(|line| line.to_string().starts_with("1 row(s) of"))
+        );
+        assert!(
+            leftovers
+                .iter()
+                .any(|l| l.to_string().contains("other_1.sqlite cannot"))
         );
 
         // One that decides must be readable before the first command.
@@ -3202,7 +3340,8 @@ Check that each path belongs to this project, then run `claude purge <path>`.
         fs::write(&script, text + &more).unwrap();
         let results = lab.execute(&lab.purge(lab.dry_run()));
         assert_eq!(statuses(&results), [Partial], "{results:?}");
-        let left = [memory.clone(), memory_folder.to_path_buf()].map(shown);
+        let left = [memory.clone(), memory_folder.to_path_buf()]
+            .map(|path| EffectResult::Failed(format!("{} is still there", path.display())));
         assert_eq!(results[0].leftovers, left);
         assert_reason(&results[0], &format!("{C}.jsonl is gone too"));
     }

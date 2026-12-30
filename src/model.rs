@@ -1,4 +1,6 @@
 use std::{
+    fmt,
+    num::NonZeroUsize,
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -7,6 +9,80 @@ use std::{
 pub enum Provider {
     Claude,
     Codex,
+}
+
+/// The identity the user reviews, independent of the files or sessions in scope.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Subject {
+    SessionGroup {
+        primary_id: String,
+    },
+    Project(PathBuf),
+    /// An immediate child of the provider's storage root.
+    /// Discovery and execution of these subjects are gated separately.
+    #[allow(dead_code)]
+    StorageDirectory {
+        root: PathBuf,
+        path: PathBuf,
+    },
+    #[allow(dead_code)]
+    Residual(VerifiedResidual),
+}
+
+impl Subject {
+    pub fn session(id: impl Into<String>) -> Self {
+        Self::SessionGroup {
+            primary_id: id.into(),
+        }
+    }
+
+    pub fn primary_id(&self) -> Option<&str> {
+        match self {
+            Self::SessionGroup { primary_id } => Some(primary_id),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Subject {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SessionGroup { primary_id } => f.write_str(primary_id),
+            Self::Project(path) | Self::StorageDirectory { path, .. } => path.display().fmt(f),
+            Self::Residual(records) => {
+                write!(
+                    f,
+                    "{} record(s) of {} in ",
+                    records.count, records.session_id
+                )?;
+                match &records.location {
+                    ResidualLocation::Jsonl(path) | ResidualLocation::File(path) => {
+                        path.display().fmt(f)
+                    }
+                    ResidualLocation::Sqlite { database, table } => {
+                        write!(f, "{}, table {table}", database.display())
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A scoped inventory observation. It carries no record values or permission to write.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct VerifiedResidual {
+    pub session_id: String,
+    pub location: ResidualLocation,
+    pub count: NonZeroUsize,
+}
+
+/// Locations a future residual check can verify with an exact owner and a known layout.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[allow(dead_code)]
+pub enum ResidualLocation {
+    Jsonl(PathBuf),
+    Sqlite { database: PathBuf, table: String },
+    File(PathBuf),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

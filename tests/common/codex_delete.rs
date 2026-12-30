@@ -1886,3 +1886,326 @@ fn codex_executor_deletes_internal_subagents() {
         lab.finish();
     }
 }
+
+/// E1–E4. The CLI can succeed with turn data left, or fail after deleting some components.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "pinned Codex in the disposable provider container"]
+fn codex_delete_metadata_and_writer_locks() {
+    use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+    use serde_json::{Value, json};
+
+    let mut lab = Lab::new(trust, |_| None);
+    crate::pinned_provider_version(&lab.sandbox, "codex", "codex-cli 0.180.0");
+    lab.create("healthy exec", "one", &[]);
+    lab.record("healthy TUI", "one", |lab, folder, prompt| {
+        lab.terminal(folder, &[prompt]);
+    });
+    for label in ["turns busy", "logs busy", "memory busy", "control"] {
+        lab.create(label, "two", &[]);
+    }
+    let root = lab.sandbox.root();
+    let db = |name: &str| {
+        Connection::open_with_flags(
+            root.join("sqlite").join(format!("{name}.sqlite")),
+            OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+        .unwrap()
+    };
+    let ids: Vec<_> = lab
+        .sessions
+        .iter()
+        .map(|session| session.id.as_str())
+        .collect();
+    let [healthy, tui, busy_turns, busy_logs, busy_memory, other]: [&str; 6] =
+        ids.try_into().unwrap();
+    let history = root.join("codex/history.jsonl");
+    let raw = fs::read_to_string(&history).unwrap();
+    let tui_row = raw
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|row| row["session_id"] == tui)
+        .unwrap();
+    assert!(tui_row["ts"].is_number());
+    assert_eq!(
+        tui_row["text"],
+        format!("Session {}", lab.sessions[1].marker)
+    );
+    let cap = root
+        .join("codex/tui-thread-reference-capabilities")
+        .join(tui);
+    let marker = fs::symlink_metadata(&cap).unwrap();
+    assert!(marker.is_file() && marker.len() == 0);
+    let index = root.join("codex/session_index.jsonl");
+    let raw = fs::read_to_string(&index).unwrap();
+    let tui_row = raw
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|row| row["id"] == tui)
+        .unwrap();
+    assert!(tui_row["thread_name"].is_string() && tui_row["updated_at"].is_string());
+    let control = json!({"id":other, "thread_name":format!("{healthy} {tui}"), "updated_at":"2026-01-01T00:00:00Z"});
+    let exec_row =
+        json!({"id":healthy, "thread_name":"disposable exec", "updated_at":"2026-01-01T00:00:00Z"});
+    let index_line = format!("{control}\n");
+    fs::write(&index, format!("{raw}{exec_row}\n{index_line}")).unwrap();
+    let raw = fs::read_to_string(&history).unwrap();
+    let mixed = json!({"session_id":other, "ts":2, "text":tui});
+    fs::write(&history, format!("{raw}{mixed}\n")).unwrap();
+    let history_before = fs::read(&history).unwrap();
+
+    let meta = db("turn_metadata_1");
+    meta.pragma_update(None, "foreign_keys", true).unwrap();
+    let logs = db("logs_2");
+    let memory = db("memories_1");
+    let turns = |db: &Connection, id: &str| {
+        let mut query = db
+            .prepare("SELECT id,turn_id,position FROM turns WHERE rollout=?1 ORDER BY id")
+            .unwrap();
+        query
+            .query_map([id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    let facts = |db: &Connection, keys: &[(i64, String, i64)]| {
+        let mut query = db.prepare(
+            "SELECT ordinal,fact_index,item_id,payload FROM facts WHERE turn=?1 ORDER BY ordinal,fact_index",
+        ).unwrap();
+        keys.iter()
+            .map(|(key, _, _)| {
+                query
+                    .query_map([key], |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                            row.get::<_, Option<Vec<u8>>>(3)?,
+                        ))
+                    })
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    let log_rows = |row: i64| {
+        db("logs_2")
+            .query_row(
+                "SELECT thread_id,feedback_log_body FROM logs WHERE id=?1",
+                [row],
+                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()
+            .unwrap()
+    };
+    let memory_row = |id: &str| {
+        db("memories_1")
+            .query_row(
+                "SELECT raw_memory,selected_for_phase2 FROM stage1_outputs WHERE thread_id=?1",
+                [id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
+            )
+            .optional()
+            .unwrap()
+    };
+    let now = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let seed_log = |id, body: &str| {
+        logs.execute(
+            "INSERT INTO logs(ts,ts_nanos,level,target,thread_id,feedback_log_body) VALUES(?1,0,'INFO','fixture',?2,?3)",
+            params![now, id, body],
+        ).unwrap();
+        logs.last_insert_rowid()
+    };
+    let null_log = seed_log(None, healthy);
+    let protected_log = seed_log(Some(other), healthy);
+    let log_survivors = [null_log, protected_log].map(log_rows);
+    let mut seeds = Vec::new();
+    for id in [healthy, tui, busy_turns, busy_logs, busy_memory, other] {
+        let real = turns(&meta, id);
+        assert_eq!(real.len(), 1, "the mock command must record one real turn");
+        assert!(real[0].2 >= 0);
+        meta.execute(
+            "INSERT INTO turns(rollout,turn_id,position) VALUES(?1,?2,-1)",
+            params![id, format!("fixture-private-{id}")],
+        )
+        .unwrap();
+        let keys = turns(&meta, id);
+        for (key, _, _) in &keys {
+            meta.execute(
+                "INSERT INTO facts(turn,ordinal,fact_index,item_id,payload) VALUES(?1,-20,0,'fixture',X'00FF')",
+                [key],
+            ).unwrap();
+        }
+        let log = seed_log(Some(id), healthy);
+        memory.execute(
+            "INSERT INTO stage1_outputs(thread_id,source_updated_at,raw_memory,rollout_summary,generated_at,selected_for_phase2)
+             VALUES(?1,?2,'disposable stage one','fixture',?2,1)", params![id, now],
+        ).unwrap();
+        seeds.push((keys.clone(), facts(&meta, &keys), log));
+    }
+    memory.execute(
+        "INSERT INTO jobs(kind,job_key,status,retry_remaining) VALUES('fixture',?1,'pending',1)",
+        [healthy],
+    ).unwrap();
+    let integrity = |db: &Connection| {
+        db.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
+            .unwrap()
+    };
+    assert_eq!(
+        integrity(&meta),
+        "ok",
+        "fixture seeds must preserve the provider schema"
+    );
+    // Close all fixture connections before the native command. Only the database
+    // under a contention probe gets a writer held across that invocation.
+    drop((meta, logs, memory));
+    let number = |name: &str, sql: &str, id: &str| {
+        db(name)
+            .query_row(sql, [id], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    let thread_count = |id| number("state_5", "SELECT count(*) FROM threads WHERE id=?1", id);
+    let projection = |id| {
+        number(
+            "thread_history_1",
+            "SELECT count(*) FROM thread_turns WHERE thread_id=?1",
+            id,
+        )
+    };
+    let count_before = projection(other);
+    assert!(count_before > 0);
+    let files = snapshot(root).unwrap();
+    let delete = |n| {
+        let Session { id, folder, .. } = &lab.sessions[n];
+        lab.codex(
+            folder,
+            &["--disable=plugins", "--no-daemon", "delete", "--force", id],
+        )
+    };
+
+    for (n, lock) in [
+        None,
+        None,
+        Some("turn_metadata_1"),
+        Some("logs_2"),
+        Some("memories_1"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = lab.sessions[n].id.as_str();
+        let (keys, original_facts, log) = &seeds[n];
+        assert_eq!(thread_count(id), 1);
+        assert!(projection(id) > 0);
+        let writer = lock.map(|name| {
+            let writer = db(name);
+            writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+            writer
+        });
+        let success = !matches!(lock, Some("logs_2" | "memories_1"));
+        assert_eq!(delete(n).status.code(), Some(i32::from(!success)));
+        drop(writer);
+        let after = snapshot(root).unwrap();
+        assert!(rollouts(&after, id).is_empty());
+        assert_eq!(thread_count(id), i64::from(!success));
+        assert_eq!(projection(id), 0);
+        let mut meta = db("turn_metadata_1");
+        assert_eq!(integrity(&meta), "ok", "{}", lab.sessions[n].label);
+        if id == busy_turns {
+            assert_eq!(turns(&meta, id), *keys);
+            assert_eq!(facts(&meta, keys), *original_facts);
+            drop(meta);
+            assert_eq!(delete(n).status.code(), Some(1));
+            meta = db("turn_metadata_1");
+            assert_eq!(turns(&meta, id), *keys);
+            assert_eq!(facts(&meta, keys), *original_facts);
+            assert_eq!(integrity(&meta), "ok");
+            meta.pragma_update(None, "foreign_keys", true).unwrap();
+            // Probe exact rollout matching on the disposable DB, then roll back.
+            let tx = meta.transaction().unwrap();
+            assert_eq!(
+                tx.execute("DELETE FROM turns WHERE rollout=?1", [id])
+                    .unwrap(),
+                2
+            );
+            assert!(facts(&tx, keys).iter().all(Vec::is_empty));
+            assert_eq!(turns(&tx, other), seeds[5].0);
+            assert_eq!(facts(&tx, &seeds[5].0), seeds[5].1);
+            assert!(
+                tx.prepare("PRAGMA foreign_key_check")
+                    .unwrap()
+                    .exists([])
+                    .is_ok_and(|v| !v)
+            );
+            tx.rollback().unwrap();
+            assert_eq!(turns(&meta, id), *keys);
+        } else {
+            assert!(turns(&meta, id).is_empty(), "{}", lab.sessions[n].label);
+            assert!(facts(&meta, keys).iter().all(Vec::is_empty));
+        }
+        assert_eq!(log_rows(*log).is_some(), id == busy_logs);
+        assert_eq!(
+            memory_row(id).is_some(),
+            id == busy_logs || id == busy_memory
+        );
+        assert_eq!([null_log, protected_log].map(log_rows), log_survivors);
+        assert_eq!(rollouts(&files, other), rollouts(&after, other));
+        assert_eq!(thread_count(other), 1);
+        assert_eq!(projection(other), count_before);
+        assert_eq!(
+            (turns(&meta, other), facts(&meta, &seeds[5].0)),
+            (seeds[5].0.clone(), seeds[5].1.clone())
+        );
+        assert_eq!(
+            memory_row(other),
+            Some(("disposable stage one".into(), true))
+        );
+        drop(meta);
+        if !success {
+            assert!(
+                delete(n).status.success(),
+                "exact-ID retry should remove the retained thread"
+            );
+            assert_eq!(thread_count(id), 0);
+            assert!(log_rows(*log).is_none() && memory_row(id).is_none());
+        }
+    }
+    let index_after = fs::read_to_string(index).unwrap();
+    assert_eq!(
+        index_after, index_line,
+        "the neighbour's name contains deleted IDs"
+    );
+    assert_eq!(fs::read(history).unwrap(), history_before);
+    assert_eq!(fs::read(cap).unwrap(), b"");
+    assert_eq!(
+        number(
+            "memories_1",
+            "SELECT count(*) FROM jobs WHERE kind='fixture' AND job_key=?1",
+            healthy
+        ),
+        1
+    );
+    assert_eq!(
+        number(
+            "memories_1",
+            "SELECT count(*) FROM jobs WHERE kind='memory_consolidate_global' AND job_key=?1 AND status='pending'",
+            "global"
+        ),
+        1
+    );
+    lab.assert_resumes(5);
+    let meta = db("turn_metadata_1");
+    assert_eq!(turns(&meta, busy_turns), seeds[2].0);
+    assert_eq!(facts(&meta, &seeds[2].0), seeds[2].1);
+    lab.finish();
+}
