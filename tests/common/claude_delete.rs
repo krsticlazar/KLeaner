@@ -282,6 +282,51 @@ pub(super) fn owned_paths(a: &Session, others: [&Session; 2], files: &Snapshot) 
     owned
 }
 
+fn reviewed_executor_paths(
+    root: &Path,
+    files: &Snapshot,
+    targets: &[&Session],
+    owned: &mut Vec<PathBuf>,
+) {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    for session in targets {
+        let crash_record = files.iter().any(|(path, entry)| {
+            path.parent() == Some(Path::new("claude/sessions"))
+                && matches!(entry, Entry::File { .. })
+                && serde_json::from_slice::<serde_json::Value>(&fs::read(root.join(path)).unwrap())
+                    .is_ok_and(|row| row["sessionId"] == session.id)
+        });
+        if crash_record {
+            continue;
+        }
+        owned.extend(
+            files
+                .keys()
+                .filter(|path| kept_task_path(path, &session.id, files))
+                .cloned(),
+        );
+        let latest = PathBuf::from("claude/debug/latest");
+        if matches!(files.get(&latest), Some(Entry::Link(target))
+            if target == &root.join("claude/debug").join(format!("{}.txt", session.id)))
+        {
+            owned.push(latest);
+        }
+    }
+    for session in targets {
+        if files
+            .keys()
+            .filter(|path| path.parent() == Some(&session.project))
+            .all(|path| owned.contains(path))
+        {
+            owned.push(session.project.clone());
+        }
+    }
+    owned.sort();
+    owned.dedup();
+}
+
 /// Fails unless `owned` has a file of every kind that a session with tools leaves.
 pub(super) fn assert_produced(a: &Session, files: &Snapshot, owned: &[PathBuf]) {
     let list = candidates(a, files);
@@ -659,6 +704,11 @@ fn deletes_one_session(driver: Driver) {
         owned.extend(owned_paths(c, [a, b], &files));
         owned.sort();
     }
+    let deleted: Vec<_> = sessions
+        .iter()
+        .filter(|s| targets.contains(&s.id.as_str()))
+        .collect();
+    reviewed_executor_paths(sandbox.root(), &files, &deleted, &mut owned);
     let url = mock.url();
     let env = crate::claude_env(&url);
     let answer = executor::run(&sandbox, driver, "claude", &targets, Mode::Execute, &env);
@@ -755,7 +805,7 @@ fn claude_executor_deletes_nested_subagents() {
             .any(|body| body.contains(&prompts[2]) && !body.contains(&prompts[1])),
         "no nested subagent ran"
     );
-    let owned = owned_paths(a, [b, b], &files);
+    let mut owned = owned_paths(a, [b, b], &files);
     let subagents = a.project.join(&a.id).join("subagents");
     for prompt in &prompts[1..] {
         let transcripts: Vec<_> = owned
@@ -789,6 +839,7 @@ fn claude_executor_deletes_nested_subagents() {
     print_diff("executor", &files, &after);
     answer.assert_deleted(1);
     let result = diff(&files, &after);
+    reviewed_executor_paths(root, &files, &[a], &mut owned);
     assert_eq!(result.removed, owned);
     assert_eq!(result.added, Vec::<PathBuf>::new());
     assert_eq!(result.changed, Vec::<PathBuf>::new());
@@ -1056,7 +1107,7 @@ fn claude_executor_deletes_a_session_without_its_folder() {
     fs::remove_dir_all(sandbox.guard().check(folder).unwrap()).unwrap();
 
     let before = snapshot(sandbox.root()).unwrap();
-    let owned = owned_paths(a, [b, c], &before);
+    let mut owned = owned_paths(a, [b, c], &before);
     assert_produced(a, &files, &owned);
     let url = mock.url();
     let env = crate::claude_env(&url);
@@ -1072,6 +1123,7 @@ fn claude_executor_deletes_a_session_without_its_folder() {
     print_diff("executor", &before, &after);
     answer.assert_deleted(1);
     let result = diff(&before, &after);
+    reviewed_executor_paths(sandbox.root(), &before, &[a], &mut owned);
     assert_eq!(result.removed, owned);
     assert_eq!(result.added, Vec::<PathBuf>::new());
     assert_eq!(result.changed, Vec::<PathBuf>::new());
@@ -1205,9 +1257,16 @@ pub(super) fn execute_delete(
     url: &str,
     gone: &Session,
     others: [&Session; 2],
+    keep_results: bool,
 ) -> Snapshot {
     let before = snapshot(sandbox.root()).unwrap();
-    let owned = owned_paths(gone, others, &before);
+    let mut owned = owned_paths(gone, others, &before);
+    if keep_results {
+        let base = gone.project.join(&gone.id);
+        let kept = base.join("tool-results");
+        owned.retain(|path| !path.starts_with(&kept) && path != &base);
+    }
+    reviewed_executor_paths(sandbox.root(), &before, &[gone], &mut owned);
     let env = crate::claude_env(url);
     let answer = executor::run(
         sandbox,
@@ -1240,8 +1299,8 @@ fn tool_results(body: &str) -> Vec<serde_json::Value> {
 }
 
 /// F and G are forks of A, which has a subagent and tool results. H is a fork of C, which has none.
-/// Deleting a fork leaves its source and the other fork. A fork of a deleted source still resumes,
-/// but the files of the source's large tool results are gone.
+/// Deleting a fork leaves its source and the other fork. A surviving fork keeps the large result
+/// files it still references after its source is deleted.
 #[test]
 #[ignore]
 fn claude_executor_deletes_forks_and_their_sources() {
@@ -1283,7 +1342,7 @@ fn claude_executor_deletes_forks_and_their_sources() {
     let g = fork("G", a, &places[0]);
     let h = fork("H", c, &places[2]);
 
-    execute_delete(&sandbox, &url, &f, [a, &g]);
+    execute_delete(&sandbox, &url, &f, [a, &g], false);
     resume(a, &places[0].0, &places[0].1, &[]);
     resume(&g, &places[0].0, &places[0].1, &[]);
     for (source, fork, place) in [(a, &g, &places[0]), (c, &h, &places[2])] {
@@ -1309,12 +1368,15 @@ fn claude_executor_deletes_forks_and_their_sources() {
         let shared = source.project.join(&source.id).join("tool-results");
         assert!(named.iter().all(|path| path.starts_with(&shared)));
         assert_eq!(named.is_empty(), source.id == c.id);
-        let after = execute_delete(&sandbox, &url, source, [fork, b]);
+        let after = execute_delete(&sandbox, &url, source, [fork, b], !named.is_empty());
+        for path in named {
+            assert_eq!(after[&path], before[&path], "{path:?}");
+        }
         print_list(
             &format!("paths that mention {} after its delete", source.label),
             mentions(root, &after, &source.id),
         );
-        // The fork sends the same as before, so it loses only the files named above.
+        // The fork still sends the same conversation with its persisted result references.
         assert_eq!(resume(fork, &place.0, &place.1, &[]), results);
     }
     resume(b, &places[1].0, &places[1].1, &[]);
@@ -1463,7 +1525,7 @@ fn claude_executor_deletes_crashed_sessions() {
             assert_eq!(snapshot(root).unwrap(), files);
             continue;
         }
-        let after = execute_delete(&sandbox, &url, &crashed, [&b, &b]);
+        let after = execute_delete(&sandbox, &url, &crashed, [&b, &b], false);
         print_list(
             &format!("paths that mention {label} after its delete"),
             mentions(root, &after, &crashed.id),

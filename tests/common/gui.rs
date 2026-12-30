@@ -87,10 +87,10 @@ pub fn operate(
         press(window, |label| {
             label.starts_with("Details of ") && label.contains(&row)
         });
-        // The bottom bar has a button with the same name; the one of the details comes last.
-        click_confirm(window, "Purge project data and memory");
-        let name = project.file_name().unwrap().to_str().unwrap();
-        format!("Purge Claude Code data of {name}")
+        click_confirm(window, "Review this project's purge");
+        wait_for(window, "Continue to confirmation");
+        click(window, "Continue to confirmation");
+        "Purge project data · 1 item".to_owned()
     } else {
         expand(window);
         for id in targets {
@@ -149,13 +149,17 @@ pub fn operate(
     println!("results: {lines:#?}");
     assert!(lines.iter().any(|line| line == "Everything was done"));
     // The last checks could read everything.
-    let unread = |line: &&String| line.starts_with("Left: ") && line.contains("not checked");
+    let unread = |line: &&String| line.starts_with("Could not verify · ");
     assert_eq!(lines.iter().find(unread), None);
     if archive.is_none() {
         assert!(shows(window, "freed (measured)") && !shows(window, "not measured"));
     }
     let results = lines.iter().filter_map(|line| {
         let (status, item) = line.split_once(": ")?;
+        let status = match status {
+            "Deleted · protected data kept" => "Deleted",
+            other => other,
+        };
         let known = ["Deleted", "Archived", "Unarchived"].contains(&status);
         let is_item = |t: &&String| item == *t || item.ends_with(&format!("({t})"));
         let target = targets.iter().find(is_item).filter(|_| known)?;

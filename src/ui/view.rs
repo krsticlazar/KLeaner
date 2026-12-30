@@ -19,6 +19,7 @@ pub struct Node {
     pub project: usize,
     pub session: usize,
     pub subagent: bool,
+    pub parent: Option<usize>,
     /// Subagents listed below this one.
     pub children: Vec<usize>,
     /// IDs of everything that is deleted with this session: subagents and side chats.
@@ -63,6 +64,7 @@ impl Loaded {
                     project,
                     session,
                     subagent: graph.is_subagent(&s.id),
+                    parent: None,
                     children: Vec::new(),
                     goes_with,
                     size: s.size(),
@@ -85,6 +87,12 @@ impl Loaded {
                     nodes[parent].children.push(child);
                 }
             }
+        }
+        for node in &mut nodes {
+            let id = &data.projects[node.project].sessions[node.session].id;
+            node.parent = graph
+                .subagent_parent(id)
+                .and_then(|parent| by_id.get(parent).copied());
         }
         drop(graph);
         for at in 0..nodes.len() {
@@ -130,6 +138,20 @@ impl Loaded {
                 self.nodes[node].children.push(child);
             }
         }
+    }
+
+    pub fn leftover_count(&self) -> usize {
+        self.data.empty_storage.len() + self.unassigned_leftovers().count()
+    }
+
+    pub fn unassigned_leftovers(&self) -> impl Iterator<Item = &Kept> {
+        self.data.unassigned.iter().filter(|kept| {
+            !self
+                .data
+                .empty_storage
+                .iter()
+                .any(|entry| kept.path.starts_with(&entry.path))
+        })
     }
 
     pub fn session(&self, node: usize) -> &Session {
@@ -234,10 +256,11 @@ pub enum Status {
     FolderMissing,
     /// Lists `ProviderData::without_sessions` instead of sessions.
     NoSessions,
+    Leftovers,
 }
 
 impl Status {
-    pub const CHOICES: [(Status, &str); 8] = [
+    pub const CHOICES: [(Status, &str); 9] = [
         (Status::All, "Any status"),
         (Status::Open, "Open"),
         (Status::Closed, "Closed"),
@@ -246,6 +269,7 @@ impl Status {
         (Status::Blocked, "Blocked"),
         (Status::FolderMissing, "Folder is missing"),
         (Status::NoSessions, "No sessions left"),
+        (Status::Leftovers, "Leftover data"),
     ];
 
     fn matches(self, session: &Session, project: &Project) -> bool {
@@ -257,7 +281,7 @@ impl Status {
             Status::Archived => session.archived,
             Status::Blocked => !session.blocked.is_empty(),
             Status::FolderMissing => project.folder_missing == Some(true),
-            Status::NoSessions => false,
+            Status::NoSessions | Status::Leftovers => false,
         }
     }
 }
@@ -368,6 +392,8 @@ pub enum Row {
 pub struct Tab {
     /// Session IDs, never subagents. The confirmation step passes these to the planner.
     pub selected: BTreeSet<String>,
+    #[cfg(target_os = "linux")]
+    pub empty: BTreeSet<PathBuf>,
     /// Expanded projects (`project_key`, with a prefix) and sessions (ID).
     pub open: HashSet<String>,
     pub filter: Filter,
@@ -389,6 +415,10 @@ impl Tab {
         self.rows.clear();
         self.matching.clear();
         let text = self.filter.text.trim().to_lowercase();
+        if self.filter.status == Status::Leftovers {
+            self.hidden = self.selected.len();
+            return;
+        }
         if self.filter.status == Status::NoSessions {
             let projects = &loaded.data.without_sessions;
             let mut found: Vec<usize> = (0..projects.len()).collect();
@@ -488,6 +518,14 @@ impl Tab {
     /// After a new inventory: what is no longer listed is no longer selected.
     pub fn keep_listed(&mut self, loaded: &Loaded) {
         self.selected.retain(|id| loaded.selectable(id));
+        #[cfg(target_os = "linux")]
+        self.empty.retain(|path| {
+            loaded
+                .data
+                .empty_storage
+                .iter()
+                .any(|entry| entry.path == *path)
+        });
         self.arrange(loaded);
     }
 

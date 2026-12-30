@@ -219,7 +219,7 @@ impl Project {
     }
 
     /// `claude/projects/<project>`, relative to the sandbox. Two projects can share it.
-    fn data(&self) -> PathBuf {
+    pub(super) fn data(&self) -> PathBuf {
         self.session.transcript().parent().unwrap().to_owned()
     }
 }
@@ -420,7 +420,12 @@ fn print_temp(title: &str, files: &Snapshot) {
     print_list(&format!("{title}: temp/claude"), paths);
 }
 
-fn run_purge(sandbox: &Sandbox, path: &str, mode: &str, url: &str) -> process::RunOutput {
+pub(super) fn run_purge(
+    sandbox: &Sandbox,
+    path: &str,
+    mode: &str,
+    url: &str,
+) -> process::RunOutput {
     let args = ["purge", path, mode];
     println!("\ncommand: claude {args:?}");
     let mut env = crate::claude_env(url);
@@ -721,6 +726,54 @@ fn claude_executor_purges_a_project() {
 
 #[test]
 #[ignore]
+fn claude_executor_purges_two_projects_in_one_batch() {
+    let case = setup(["first", "second", "survivor"], false);
+    let [first, second, survivor] = &case.projects;
+    let root = case.sandbox.root();
+    let before = settled(root);
+    let shared_before = shared(root);
+    let url = case.mock.url();
+    let mut env = crate::claude_env(&url);
+    env.retain(|(key, _)| *key != "CLAUDE_CODE_DISABLE_AUTO_MEMORY");
+    let answer = executor::run(
+        &case.sandbox,
+        Driver::Executor,
+        "claude",
+        &[&second.session.id, &first.session.id],
+        Mode::Batch,
+        &env,
+    );
+    answer.assert_deleted(2);
+    let after = settled(root);
+    for project in [first, second] {
+        assert!(!after.contains_key(&project.data()));
+    }
+    for (path, entry) in &before {
+        if path.starts_with("project")
+            || path.starts_with(survivor.data())
+            || path.to_string_lossy().contains(&survivor.session.id)
+        {
+            assert_eq!(after.get(path), Some(entry), "{path:?}");
+        }
+    }
+    let after_shared = shared(root);
+    let key = slashes(survivor.path());
+    assert_eq!(
+        after_shared.projects,
+        BTreeMap::from([(key.clone(), shared_before.projects[&key].clone())])
+    );
+    let history: Vec<_> = shared_before
+        .history
+        .into_iter()
+        .filter(|line| is_line_of(line, survivor))
+        .collect();
+    assert_eq!(after_shared.history, history);
+    assert!(resumes(&case, 2));
+    assert_end(&case);
+}
+
+#[test]
+#[ignore]
 fn claude_executor_purges_with_forward_slashes_in_the_home() {
     purges_a_project(Driver::Executor, false, true);
 }
@@ -749,6 +802,26 @@ fn purges_a_project(driver: Driver, missing: bool, forward: bool) {
         remove_folder(&case.sandbox, &target.folder);
     }
     let path = target_path(&case.sandbox, &target.folder);
+    // Record structural names only. The fixture exercises real tool calls and
+    // project usage, and the provider owns the exact native project entry.
+    let config: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("claude/.claude.json")).unwrap()).unwrap();
+    let entry = config["projects"][slashes(target.path())]
+        .as_object()
+        .unwrap();
+    println!(
+        "pinned Claude project fields: {:?}",
+        entry.keys().collect::<Vec<_>>()
+    );
+    let scratch = root
+        .join("temp")
+        .join(crate::claude::tests::temp_name())
+        .join("fixture")
+        .join(&target.session.id);
+    let session_env = root.join("claude/session-env").join(&target.session.id);
+    fs::create_dir_all(&scratch).unwrap();
+    fs::write(scratch.join("fixture.txt"), "synthetic private scratch").unwrap();
+    fs::create_dir_all(&session_env).unwrap();
     let before = settled(root);
     assert_end(&case);
     let url = case.mock.url();
@@ -771,6 +844,8 @@ fn purges_a_project(driver: Driver, missing: bool, forward: bool) {
     print_diff("executor", &before, &after);
     answer.assert_deleted(1);
     assert!(!after.contains_key(&target.data()));
+    assert_eq!(scratch.exists(), cfg!(windows));
+    assert_eq!(session_env.exists(), cfg!(windows));
     for other in others {
         let id = &other.session.id;
         let data = |files: &Snapshot| -> Vec<_> {
@@ -799,7 +874,7 @@ fn purges_a_project(driver: Driver, missing: bool, forward: bool) {
         // A resume needs a folder to run in.
         fs::create_dir(&target.folder).unwrap();
     }
-    assert!(!resumes(&case, 0), "the purged session resumed");
+    assert!(!resumes(&case, 0));
     assert!(resumes(&case, 1), "another project lost its session");
     assert_end(&case);
 }

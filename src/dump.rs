@@ -84,6 +84,8 @@ fn write_provider(out: &mut String, data: &ProviderData) -> fmt::Result {
         write_kept(out, "  not in a session", kept)?;
     }
 
+    write_leftovers(out, data)?;
+
     let sessions = || data.projects.iter().flat_map(|project| &project.sessions);
     let kept = || sessions().flat_map(|s| &s.kept).chain(&data.unassigned);
     let owned: u64 = data.projects.iter().map(Project::size).sum();
@@ -96,6 +98,22 @@ fn write_provider(out: &mut String, data: &ProviderData) -> fmt::Result {
         owned + other,
         kept().filter(|kept| kept.size.is_none()).count(),
     )
+}
+
+fn write_leftovers(out: &mut String, data: &ProviderData) -> fmt::Result {
+    for empty in &data.empty_storage {
+        let contents = if empty.memory_identity.is_some() {
+            "with empty memory folder"
+        } else {
+            "empty"
+        };
+        writeln!(
+            out,
+            "  storage folder: {}, {contents}, original project unknown",
+            shown(&empty.path)
+        )?;
+    }
+    Ok(())
 }
 
 fn write_session(out: &mut String, data: &ProviderData, session: &Session) -> fmt::Result {

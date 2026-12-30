@@ -1,7 +1,6 @@
 //! The main screen. It shows inventories and keeps the selection; it changes no data itself.
 
 use std::{
-    collections::BTreeSet,
     ffi::OsString,
     io,
     path::{Path, PathBuf},
@@ -34,6 +33,7 @@ use super::{
 use crate::{
     inventory::{self, Cache},
     model::{Project, Provider, RootState, RunState},
+    plan::batch::Selection,
     proc::{Processes, running_texts},
     run,
     update::{self, Lock},
@@ -309,7 +309,14 @@ impl App {
         let before = tab.filter.clone();
         let order = tab.sort;
         let (filtered, count) = (tab.filter.is_on(), tab.filter.count());
-        let mut clear = false;
+        let (mut clear, mut left, mut bare) = (false, false, false);
+        let leftover_button = |ui: &mut Ui, loaded: &Loaded, status| {
+            ui.selectable_label(
+                status == Status::Leftovers,
+                format!("Leftover data ({})", loaded.leftover_count()),
+            )
+            .clicked()
+        };
         egui::Sides::new().shrink_left().show(
             ui,
             |ui| {
@@ -336,10 +343,13 @@ impl App {
                         totals(ui, loaded);
                     }
                 });
-                ui.add_enabled_ui(!scanning, |ui| {
+                if !scanning {
                     refresh = widgets::button(ui, Some(icons::REFRESH), "Refresh").clicked();
-                });
-                if listed.is_some() {
+                }
+                if let Some(loaded) = listed {
+                    if self.current == 0 {
+                        left = leftover_button(ui, loaded, tab.filter.status);
+                    }
                     let icon = if self.filters {
                         icons::CHEVRON_DOWN
                     } else {
@@ -365,6 +375,32 @@ impl App {
         );
         let mut again = false;
         if let Some(loaded) = listed {
+            if self.current == 1 {
+                ui.horizontal_wrapped(|ui| {
+                    left = leftover_button(ui, loaded, tab.filter.status);
+                    bare = ui
+                        .selectable_label(
+                            tab.filter.status == Status::NoSessions,
+                            format!("No sessions left ({})", loaded.data.without_sessions.len()),
+                        )
+                        .clicked();
+                });
+            }
+            if left || bare {
+                let next = if left {
+                    Status::Leftovers
+                } else {
+                    Status::NoSessions
+                };
+                tab.filter = Filter {
+                    status: if tab.filter.status == next {
+                        Status::All
+                    } else {
+                        next
+                    },
+                    ..Filter::default()
+                };
+            }
             if self.filters {
                 ui.horizontal_wrapped(|ui| {
                     filters(ui, loaded, &mut tab.filter);
@@ -379,6 +415,9 @@ impl App {
                 tab.arrange(loaded);
             }
             again = problems(ui, loaded, scanning);
+        }
+        if tab.filter.status != before.status {
+            self.choose(None);
         }
         if refresh || again {
             self.refresh(ui.ctx());
@@ -396,238 +435,271 @@ impl App {
         let Some(loaded) = &self.loaded[self.current] else {
             return;
         };
-        let purge = (self.current == 1).then(|| self.purge_target());
-        let scanning = self.scanning();
+        if self.scanning() {
+            widgets::wrapped(ui, "Actions are available after the storage scan finishes.");
+            return;
+        }
         let tab = &self.tabs[self.current];
-        let (more, size) = tab.selected_size(loaded);
+        if tab.filter.status == Status::Leftovers {
+            #[cfg(target_os = "linux")]
+            self.leftover_actions(ui, !loaded.data.empty_storage.is_empty());
+            return;
+        }
         let count = tab.selected.len();
-        let mut about = Vec::new();
-        if count > 0 {
-            let sessions = count_text(count, "session");
-            let projects = count_text(tab.selected_projects(loaded), "project");
-            about.push(format!("Selected: {sessions} in {projects}."));
-            if more > 0 {
-                let s = if more == 1 { "" } else { "s" };
-                about.push(format!("+ {more} subagent{s} or side chat{s}"));
-            }
-            about.push(format!("{} estimated", size_text(size)));
-        }
-        // What is hidden, and why something cannot be done, is not behind "?".
-        let mut limits = Vec::new();
+        let selected_here = count > 0 && tab.filter.status != Status::NoSessions;
+        let claude = self.current == 1;
+        let mut request = None;
         if tab.hidden > 0 {
-            let text = format!("{} selected hidden by the filter", tab.hidden);
-            limits.push((theme::WAITING, text));
+            widgets::wrapped(
+                ui,
+                &format!(
+                    "{} selected hidden by the filters. Clear filters to show them.",
+                    tab.hidden
+                ),
+            );
         }
-        if let Some(Err(reason)) = purge {
-            limits.push((theme::TEXT_SECONDARY, reason.into()));
-        }
-        if !limits.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().interact_size.y = 18.0;
-                for (color, text) in &limits {
-                    if *color == theme::WAITING {
-                        widgets::icon(ui, icons::ALERT, theme::BODY, *color);
-                    }
-                    ui.label(egui::RichText::new(text).color(*color));
-                }
-            });
-        }
-
+        let (more, size) = tab.selected_size(loaded);
+        let projects = count_text(tab.selected_projects(loaded), "project");
         let all_selected = tab.matching.iter().all(|id| tab.selected.contains(id));
-        let all = if tab.filter.is_on() {
-            "Select all shown"
-        } else {
-            "Select all"
-        };
-        let (mut select, mut deselect) = (false, false);
-        let mut request: Option<Request> = None;
-        let selection = |ui: &mut Ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().interact_size.y = 18.0;
-                ui.spacing_mut().item_spacing.y = 2.0;
-                let mut text = format!("{count} selected");
-                if count > 0 {
-                    text.push_str(&format!(" · {}", size_text(size)));
+        let filtered = tab.filter.is_on();
+        ui.horizontal_wrapped(|ui| {
+            if count > 0 {
+                ui.label(format!(
+                    "{count} selected in {projects} · {} · {more} dependent",
+                    size_text(size)
+                ));
+            }
+            if !all_selected {
+                let all = if filtered {
+                    "Select all shown"
+                } else {
+                    "Select all"
+                };
+                if widgets::ghost_button(ui, Some(icons::LIST_CHECKS), all).clicked() {
+                    let tab = &mut self.tabs[self.current];
+                    tab.selected.extend(tab.matching.iter().cloned());
+                    tab.arrange(loaded);
                 }
-                ui.label(egui::RichText::new(text).font(fonts::semibold(theme::BODY)));
-                ui.horizontal(|ui| {
-                    ui.add_enabled_ui(!all_selected, |ui| {
-                        let icon = Some(icons::LIST_CHECKS);
-                        select = widgets::ghost_button(ui, icon, all).clicked();
-                    });
-                    ui.add_enabled_ui(count > 0, |ui| {
-                        deselect = widgets::ghost_button(ui, None, "Deselect all").clicked();
-                    });
-                });
-            });
-        };
-        // From right to left.
-        let actions = |ui: &mut Ui| {
-            {
-                let ids = || self.selection();
-                let ready = !scanning && count > 0;
-                widgets::help(ui, "About these actions", |ui| {
-                    for text in &about {
-                        widgets::wrapped(ui, text);
-                    }
-                    let texts = if let Some(target) = &purge {
-                        [
-                            target.as_ref().err().copied().unwrap_or(
-                                "Purge deletes all sessions of the selected project and also its \
-                                 memory.",
-                            ),
-                            "\"Delete\" keeps project memory. Purge deletes it.",
-                            "Claude Code has no command to archive a session.",
-                        ]
-                    } else {
-                        [
-                            "Archiving only hides a session. It frees no space.",
-                            "Unarchiving moves it back to Codex's list.",
-                            NO_PURGE,
-                        ]
-                    };
-                    for text in texts {
-                        widgets::wrapped(ui, text);
-                    }
-                });
-                if let Some(target) = &purge {
-                    ui.add_enabled_ui(!scanning && target.is_ok(), |ui| {
-                        let name = "Purge project data and memory";
-                        let icon = Some(icons::ALERT);
-                        if widgets::large_danger_button(ui, icon, "Purge", name).clicked() {
-                            request = target.as_ref().ok().cloned().map(Request::Purge);
-                        }
-                    });
-                }
-                ui.add_enabled_ui(ready, |ui| {
-                    let icon = Some(icons::TRASH);
-                    if widgets::large_danger_button(ui, icon, "Delete", "Delete selected").clicked()
+            }
+            if count > 0 && widgets::ghost_button(ui, None, "Deselect all").clicked() {
+                let tab = &mut self.tabs[self.current];
+                tab.selected.clear();
+                tab.arrange(loaded);
+            }
+            if !claude && !selected_here {
+                ui.label("Select sessions to delete, archive or unarchive.");
+            }
+        });
+        if claude || selected_here {
+            ui.horizontal_wrapped(|ui| {
+                if selected_here {
+                    let ids = || self.selection();
+                    if widgets::large_danger_button(
+                        ui,
+                        Some(icons::TRASH),
+                        "Delete",
+                        "Delete selected",
+                    )
+                    .clicked()
                     {
                         request = Some(Request::Delete(ids()));
                     }
-                    // Claude Code has no command to archive a session.
-                    if purge.is_some() {
-                        return;
+                    if !claude {
+                        if widgets::large_button(
+                            ui,
+                            Some(icons::INBOX),
+                            "Archive",
+                            "Archive selected",
+                        )
+                        .clicked()
+                        {
+                            request = Some(Request::Archive(ids()));
+                        }
+                        if widgets::large_button(ui, None, "Unarchive", "Unarchive selected")
+                            .clicked()
+                        {
+                            request = Some(Request::Unarchive(ids()));
+                        }
                     }
-                    let icon = Some(icons::INBOX);
-                    if widgets::large_button(ui, icon, "Archive", "Archive selected").clicked() {
-                        request = Some(Request::Archive(ids()));
-                    }
-                    if widgets::large_button(ui, None, "Unarchive", "Unarchive selected").clicked()
-                    {
-                        request = Some(Request::Unarchive(ids()));
-                    }
-                });
-            }
-        };
-        egui::Sides::new()
-            .height(theme::LARGE_HEIGHT)
-            .shrink_left()
-            .show(ui, selection, actions);
-
-        if select || deselect {
-            let tab = &mut self.tabs[self.current];
-            if select {
-                tab.selected.extend(tab.matching.iter().cloned());
-            } else {
-                tab.selected.clear();
-            }
-            tab.arrange(loaded);
+                } else if self.tabs[self.current].filter.status == Status::NoSessions {
+                    ui.label("Choose a project to review its remaining data.");
+                } else if claude {
+                    ui.label("Select sessions to delete.");
+                }
+                if claude && widgets::large_button(ui, Some(icons::ALERT), PURGE, PURGE).clicked() {
+                    let selection = self.purge_selection(
+                        self.tabs[self.current].filter.status != Status::NoSessions,
+                    );
+                    let picker = selection.selected.is_empty();
+                    request = Some(Request::Purge { selection, picker });
+                }
+            });
         }
+        widgets::wrapped(
+            ui,
+            if claude {
+                "Delete removes selected sessions and eligible private prompts, and keeps project memory. Claude Code has no archive action."
+            } else {
+                NO_PURGE
+            },
+        );
         if let Some(request) = request {
             self.request(request, ui.ctx());
         }
     }
 
-    /// The project that the bottom bar can purge: all of its sessions are ticked and nothing
-    /// else is. Or why there is none.
-    fn purge_target(&self) -> Result<PathBuf, &'static str> {
-        const SELECT: &str = "To purge, select all sessions of one project.";
-        let loaded = self.loaded[self.current].as_ref().ok_or(SELECT)?;
+    fn purge_selection(&self, include_selected: bool) -> Selection {
         let tab = &self.tabs[self.current];
-        if tab.filter.status == Status::NoSessions {
-            return Err("To purge, open the details of a project.");
+        Selection {
+            selected: if include_selected {
+                self.selection()
+            } else {
+                Vec::new()
+            },
+            visible: tab.matching.iter().cloned().collect(),
+            ..Selection::default()
         }
-        let selected = &tab.selected;
-        let first = selected.first().and_then(|id| loaded.node(id));
-        let project = loaded.nodes[first.ok_or(SELECT)?].project;
-        let path = loaded.data.projects[project].path.clone().ok_or(
-            "To purge, select all sessions of one project. This project's folder is not known.",
-        )?;
-        // Not `matching`: what a filter hides is purged too.
-        let all: BTreeSet<&str> = loaded.roots[project]
-            .iter()
-            .filter(|&&node| !loaded.nodes[node].subagent)
-            .map(|&node| loaded.session(node).id.as_str())
-            .collect();
-        let exact = all.into_iter().eq(selected.iter().map(String::as_str));
-        exact.then_some(path).ok_or(SELECT)
     }
 
-    /// For the project in the details.
+    /// The details action uses only this project's members.
     fn project_actions(&mut self, ui: &mut Ui) {
         let (Some(Chosen::Project(key)), Some(loaded)) = (&self.chosen, &self.loaded[self.current])
         else {
             return;
         };
-        let data = &loaded.data;
-        let mut projects = data.projects.iter().chain(&data.without_sessions);
-        let project = projects.find(|project| project_key(project) == *key);
-        let bare = project.is_some_and(|project| project.sessions.is_empty());
-        let Some(path) = project.and_then(|project| project.path.clone()) else {
-            widgets::wrapped(ui, "Project not known. Select its sessions in the list.");
+        let projects = loaded
+            .data
+            .projects
+            .iter()
+            .chain(&loaded.data.without_sessions);
+        let Some(project) = projects
+            .into_iter()
+            .find(|project| project_key(project) == *key)
+        else {
             return;
         };
-        let mut request: Option<fn(PathBuf) -> Request> = None;
-        let claude = self.current == 1;
-        let scanning = self.scanning();
-        ui.horizontal(|ui| {
-            ui.add_enabled_ui(!scanning, |ui| {
-                if !bare
-                    && widgets::danger_button(ui, Some(icons::TRASH), "Delete all sessions")
-                        .clicked()
-                {
-                    request = Some(Request::DeleteProject);
-                }
-                if bare && purge_button(ui) {
-                    request = Some(Request::Purge);
-                }
-            });
-            widgets::help(ui, "About deleting this project", |ui| {
-                if !claude {
-                    widgets::wrapped(ui, "Codex may keep memories that it made from them.");
-                    widgets::wrapped(ui, NO_PURGE);
-                    return;
-                }
-                if !bare {
-                    widgets::wrapped(ui, "\"Delete all sessions\" keeps project memory.");
-                }
-                let text = if bare {
-                    "Purge deletes project memory, with typed prompts and the settings entry. If \
-                     shared memory stays, the plan says so."
-                } else {
-                    "Purge deletes project memory, with all sessions, typed prompts and the \
-                     settings entry. If shared memory stays, the plan says so."
-                };
-                widgets::wrapped(ui, text);
-            });
-        });
-        if claude {
-            if !bare {
-                ui.label("Project memory is KEPT.");
-                ui.separator();
-                ui.add_enabled_ui(!scanning, |ui| {
-                    if purge_button(ui) {
-                        request = Some(Request::Purge);
-                    }
+        let Some(path) = project.path.clone() else {
+            widgets::wrapped(
+                ui,
+                "Project path unknown. Select known sessions in the list to review Delete.",
+            );
+            return;
+        };
+        if self.scanning() {
+            widgets::wrapped(ui, "Wait for the storage scan to finish to review actions.");
+            return;
+        }
+        let mut request = None;
+        ui.horizontal_wrapped(|ui| {
+            if !project.sessions.is_empty()
+                && widgets::danger_button(ui, Some(icons::TRASH), "Delete all sessions").clicked()
+            {
+                request = Some(Request::DeleteProject(path.clone()));
+            }
+            if self.current == 1
+                && widgets::large_button(
+                    ui,
+                    Some(icons::ALERT),
+                    PURGE,
+                    "Review this project's purge",
+                )
+                .clicked()
+            {
+                let members = project
+                    .sessions
+                    .iter()
+                    .filter(|s| {
+                        loaded
+                            .node(&s.id)
+                            .is_some_and(|node| !loaded.nodes[node].subagent)
+                    })
+                    .map(|s| s.id.clone())
+                    .collect();
+                let visible = self.tabs[self.current].matching.iter().cloned().collect();
+                request = Some(Request::Purge {
+                    selection: Selection::details(path, members, visible),
+                    picker: false,
                 });
             }
-            ui.label("Project memory is DELETED.");
-        }
+        });
+        widgets::wrapped(
+            ui,
+            if self.current == 1 {
+                "Purge reviews this whole project for removal of private memory, typed prompts and its settings entry. Delete all sessions keeps project memory. Typed prompts and other shared records can stay after Delete."
+            } else {
+                NO_PURGE
+            },
+        );
         ui.separator();
         if let Some(request) = request {
-            self.request(request(path), ui.ctx());
+            self.request(request, ui.ctx());
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn leftover_actions(&mut self, ui: &mut Ui, has_empty_folders: bool) {
+        let empty = self.tabs[self.current].empty.len();
+        if empty == 0 {
+            if has_empty_folders {
+                widgets::wrapped(ui, "Select an empty folder to remove it.");
+            }
+            return;
+        }
+        let label = if empty == 1 {
+            "Remove empty folder"
+        } else {
+            "Remove empty folders"
+        };
+        ui.horizontal_wrapped(|ui| {
+            if widgets::large_button(ui, Some(icons::TRASH), label, label).clicked() {
+                let paths = self.tabs[self.current].empty.iter().cloned().collect();
+                self.request(Request::RemoveEmpty(paths), ui.ctx());
+            }
+            ui.label(format!("{} selected", count_text(empty, "empty folder")));
+        });
+    }
+
+    fn leftover_list(ui: &mut Ui, loaded: &Loaded, tab: &mut Tab) {
+        let text = tab.filter.text.trim().to_lowercase();
+        let matches = |label: &str| label.to_lowercase().contains(&text);
+        egui::ScrollArea::vertical().id_salt("leftovers").show(ui, |ui| {
+            widgets::scroll_keys(ui);
+            let data = &loaded.data;
+            if data.provider == Provider::Claude {
+                widgets::section_heading(ui, "Empty storage folders");
+                if data.empty_storage.is_empty() {
+                    ui.label("No verified empty storage folders found.");
+                }
+                for entry in &data.empty_storage {
+                    let path = path_text(&entry.path);
+                    if !matches(&path) { continue; }
+                    #[cfg(target_os = "linux")]
+                    {
+                        let mut selected = tab.empty.contains(&entry.path);
+                        if widgets::checkbox(ui, &mut selected, &path).changed() {
+                            if selected { tab.empty.insert(entry.path.clone()); }
+                            else { tab.empty.remove(&entry.path); }
+                        }
+                    }
+                    #[cfg(windows)]
+                    widgets::wrapped(ui, &path);
+                    widgets::wrapped(ui, "Original project unknown · 0 files");
+                    #[cfg(windows)]
+                    widgets::wrapped(ui, "Empty-folder removal is unavailable on Windows. Review a known project in No sessions left if it appears there.");
+                }
+            }
+            if loaded.unassigned_leftovers().next().is_some() {
+                widgets::section_heading(ui, "Protected or unassigned data");
+                for entry in loaded.unassigned_leftovers() {
+                    let path = path_text(&entry.path);
+                    if matches(&path) {
+                        widgets::wrapped(ui, &format!("{path} · {}", entry.reason));
+                    }
+                }
+            } else if data.provider == Provider::Codex {
+                ui.label("No protected or unassigned storage found.");
+            }
+        });
     }
 
     fn list(&mut self, ui: &mut Ui) {
@@ -642,6 +714,10 @@ impl App {
             return;
         };
         let tab = &mut self.tabs[self.current];
+        if tab.filter.status == Status::Leftovers {
+            Self::leftover_list(ui, loaded, tab);
+            return;
+        }
         if tab.rows.is_empty() {
             empty(ui, loaded, &tab.filter);
             return;
@@ -689,7 +765,7 @@ impl App {
                                 id: Id::unique(("project", self.current, project)),
                                 depth: 0,
                                 expander: Some(open),
-                                checkbox: true,
+                                checkbox: !matching.is_empty(),
                                 checked: all_of_them,
                                 mixed: !all_of_them && any,
                                 enabled: !matching.is_empty(),
@@ -755,7 +831,15 @@ impl App {
                             let shown_id = id.rsplit('/').next().unwrap_or(id);
                             let mut detail = Vec::new();
                             if found.subagent {
-                                detail.push("Subagent".into());
+                                detail.push(found.parent.map_or_else(
+                                    || "Included with its parent when verified".into(),
+                                    |parent| {
+                                        format!(
+                                            "Included with parent {}",
+                                            session_name(loaded.session(parent))
+                                        )
+                                    },
+                                ));
                             } else if session.forked_from.is_some() {
                                 let side = loaded.data.side_chats.iter().any(|s| s == id);
                                 detail.push(if side { "Side chat" } else { "Fork" }.into());
@@ -788,7 +872,7 @@ impl App {
                                 id: Id::unique(("session", self.current, node)),
                                 depth,
                                 expander: has_children.then_some(open),
-                                checkbox: true,
+                                checkbox: !found.subagent,
                                 checked: with_parent || tab.selected.contains(id),
                                 mixed: false,
                                 enabled: !found.subagent,
@@ -876,7 +960,7 @@ impl App {
                         widgets::icon(ui, icons::ALERT, theme::BODY, theme::WAITING);
                         let text = format!("Blocked: {reason}");
                         let text = egui::RichText::new(text).color(theme::WAITING);
-                        ui.add(egui::Label::new(text).truncate());
+                        ui.add(egui::Label::new(text).wrap());
                     });
                 }
                 for (label, value) in &details.copies {
@@ -968,11 +1052,9 @@ impl eframe::App for App {
     }
 }
 
-const NO_PURGE: &str = "Codex has no command to purge a project, so there is no purge button.";
-
-fn purge_button(ui: &mut Ui) -> bool {
-    widgets::danger_button(ui, Some(icons::ALERT), "Purge project data and memory").clicked()
-}
+const PURGE: &str = "Purge project data…";
+const NO_PURGE: &str =
+    "Codex has no project purge. Delete can include archived sessions. Archive frees no space.";
 
 /// One of the two provider buttons.
 fn selector(ui: &mut Ui, title: &str, summary: &str, problem: bool, selected: bool) -> bool {

@@ -1,4 +1,5 @@
 use std::{
+    fmt,
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -7,6 +8,69 @@ use std::{
 pub enum Provider {
     Claude,
     Codex,
+}
+
+/// The identity the user reviews, independent of the files or sessions in scope.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Subject {
+    SessionGroup {
+        primary_id: String,
+    },
+    Project(PathBuf),
+    /// An immediate child of the provider's storage root.
+    /// Discovery and execution of these subjects are gated separately.
+    #[allow(dead_code)]
+    StorageDirectory {
+        root: PathBuf,
+        path: PathBuf,
+    },
+}
+
+impl Subject {
+    pub fn session(id: impl Into<String>) -> Self {
+        Self::SessionGroup {
+            primary_id: id.into(),
+        }
+    }
+
+    pub fn primary_id(&self) -> Option<&str> {
+        match self {
+            Self::SessionGroup { primary_id } => Some(primary_id),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Subject {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SessionGroup { primary_id } => f.write_str(primary_id),
+            Self::Project(path) | Self::StorageDirectory { path, .. } => path.display().fmt(f),
+        }
+    }
+}
+
+/// A physical directory observed empty, including its optional empty `memory` child.
+/// No checkout path can be derived from this evidence.
+#[derive(Debug, Clone)]
+pub struct EmptyStorage {
+    pub root: PathBuf,
+    pub path: PathBuf,
+    #[allow(dead_code)]
+    pub root_identity: crate::store::Identity,
+    #[allow(dead_code)]
+    pub identity: crate::store::Identity,
+    pub memory_identity: Option<crate::store::Identity>,
+}
+
+impl EmptyStorage {
+    #[allow(dead_code)]
+    pub fn subject(&self) -> Subject {
+        Subject::StorageDirectory {
+            root: self.root.clone(),
+            path: self.path.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +170,9 @@ pub struct Inventory {
     /// Data that belongs to no listed session.
     pub unassigned: Vec<Kept>,
     pub memories: Vec<Memory>,
+    pub empty_storage: Vec<EmptyStorage>,
+    /// Protected metadata which can still refer to a recoverable session.
+    pub other_owners: Vec<String>,
     /// Whether Claude's projects directory is known to distinguish case.
     pub case_sensitive_projects: bool,
     /// What the inventory could not see.
@@ -125,6 +192,13 @@ pub struct Session {
     pub created: Option<String>,
     pub archived: bool,
     pub forked_from: Option<String>,
+    /// Claude transcripts can reuse tool results from a different session.
+    pub tool_result_sources: Vec<String>,
+    pub tool_result_scan_incomplete: bool,
+    pub task_list_shared: bool,
+    pub task_list_settings_unchecked: bool,
+    /// All rollout headers identify a Codex review or guardian.
+    pub codex_internal: bool,
     /// Empty if only Codex's database knows the session.
     pub files: Vec<OwnedFile>,
     /// Owned folders, each after its parent. They may go only once they are empty.
@@ -144,6 +218,11 @@ impl Session {
             created: None,
             archived: false,
             forked_from: None,
+            tool_result_sources: Vec::new(),
+            tool_result_scan_incomplete: false,
+            task_list_shared: false,
+            task_list_settings_unchecked: false,
+            codex_internal: false,
             files: Vec::new(),
             folders: Vec::new(),
             kept: Vec::new(),

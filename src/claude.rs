@@ -1,19 +1,18 @@
 use crate::{
     inventory::key,
     model::{
-        Inventory, Kept, Memory, Origin, OwnedFile, Root, RootKind, RootState, Session,
-        SubagentLink, is_session_id, ready_root, record_time,
+        EmptyStorage, Inventory, Kept, Memory, Origin, OwnedFile, Root, RootKind, RootState,
+        Session, SubagentLink, is_session_id, ready_root, record_time,
     },
-    store::{self, Env, Memo},
+    store::{self, Env},
 };
-use serde::{Deserialize, de::IgnoredAny};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::{
     collections::HashMap,
     fs::{self, Metadata},
     io::{self, BufReader},
     path::{Path, PathBuf},
-    time::SystemTime,
 };
 
 #[cfg(target_os = "linux")]
@@ -21,6 +20,13 @@ use std::{
 mod linux;
 #[cfg(target_os = "linux")]
 use linux::temp_root;
+#[cfg(target_os = "linux")]
+#[path = "claude/cleanup.rs"]
+pub(crate) mod cleanup;
+
+#[cfg(target_os = "linux")]
+pub(crate) const TASK_OUTPUT_LINKS: &str = "links to subagent transcripts stay in the temp folder";
+pub(crate) const TOOL_RESULTS_SHARED: &str = "another session can still use these tool results";
 
 #[cfg(not(target_os = "linux"))]
 #[path = "claude/windows.rs"]
@@ -68,15 +74,8 @@ fn settings(home: &Path) -> Option<Vec<String>> {
     }
 }
 
-/// The keys of `projects` in `.claude.json`, as they are written there, or why they are unknown. The
-/// file also has account data and secrets, so nothing else is kept, not even from an error.
-pub fn entries(roots: &[Root]) -> Result<Vec<String>, &'static str> {
-    #[derive(Deserialize)]
-    struct Settings {
-        #[serde(default)]
-        projects: HashMap<String, IgnoredAny>,
-    }
-    const UNREAD: &str = ".claude.json is missing or cannot be read";
+/// Resolve the one account file without following alternate settings or guessing its location.
+pub(crate) fn account_file(roots: &[Root]) -> Result<PathBuf, &'static str> {
     let mut homes = roots
         .iter()
         .filter(|root| root.kind == RootKind::ClaudeHome);
@@ -84,21 +83,37 @@ pub fn entries(roots: &[Root]) -> Result<Vec<String>, &'static str> {
         return Err("there may be a second Claude folder");
     };
     let home = root.ready().ok_or("the Claude home cannot be read")?;
-    // Claude Code uses it instead of `.claude.json`.
     match fs::symlink_metadata(home.join(".config.json")) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         _ => return Err("the Claude home has a .config.json, which KLeaner does not read"),
     }
     let folder = match root.origin {
-        Origin::Default => home.parent().ok_or(UNREAD)?,
+        Origin::Default => home.parent().ok_or(".claude.json has no verified parent")?,
         _ => home,
     };
-    let text = store::read_settings(folder, ".claude.json");
-    let text = text.ok().flatten().ok_or(UNREAD)?;
-    // Serde would also accept an array.
-    let text = Some(text).filter(|text| text.trim_start().starts_with('{'));
-    let settings: Option<Settings> = text.and_then(|text| serde_json::from_str(&text).ok());
-    let mut keys: Vec<_> = settings.ok_or(UNREAD)?.projects.into_keys().collect();
+    Ok(folder.join(".claude.json"))
+}
+
+/// Only project names leave the account-file parser.
+pub fn entries(roots: &[Root]) -> Result<Vec<String>, &'static str> {
+    #[derive(Deserialize)]
+    struct Settings {
+        #[serde(default)]
+        projects: HashMap<String, serde::de::IgnoredAny>,
+    }
+    let path = account_file(roots)?;
+    let unreadable = ".claude.json is missing or cannot be read";
+    let text = store::read_settings(path.parent().ok_or(unreadable)?, ".claude.json")
+        .ok()
+        .flatten()
+        .ok_or(unreadable)?;
+    let settings: Settings = text
+        .trim_start()
+        .starts_with('{')
+        .then(|| serde_json::from_str(&text).ok())
+        .flatten()
+        .ok_or(unreadable)?;
+    let mut keys: Vec<_> = settings.projects.into_keys().collect();
     keys.sort();
     Ok(keys)
 }
@@ -116,7 +131,7 @@ const NOT_PROVEN: &str = "it is not proven that this belongs to the session alon
 
 /// Lists the sessions in the Claude home, their subagents and the files that they own. A file
 /// counts as owned only where tests showed that Claude Code keeps data of exactly that session.
-pub fn inventory(env: Env, roots: &[Root], transcripts: &mut Memo<Transcript>) -> Inventory {
+pub fn inventory(env: Env, roots: &[Root], transcripts: &mut TranscriptMemo) -> Inventory {
     let mut out = Inventory::default();
     let mut block_all = Vec::<String>::new();
     for root in roots
@@ -166,22 +181,37 @@ pub fn inventory(env: Env, roots: &[Root], transcripts: &mut Memo<Transcript>) -
             continue;
         }
         match list(&project.path) {
-            Ok(entries) => scan_project(
-                &mut reader,
-                &project.name,
-                entries,
-                &mut out,
-                &mut by_id,
-                &mut families,
-                &mut rest,
-            ),
+            Ok(entries) => {
+                if entries.is_empty()
+                    || matches!(entries.as_slice(), [child] if child.name == "memory")
+                {
+                    match empty_storage(home, &project.path) {
+                        Ok(Some(empty)) => out.empty_storage.push(empty),
+                        Ok(None) => {}
+                        Err(_) => out
+                            .unassigned
+                            .push(project.unmeasured("empty storage could not be verified")),
+                    }
+                }
+                scan_project(
+                    &mut reader,
+                    &project.name,
+                    entries,
+                    &mut out,
+                    &mut by_id,
+                    &mut families,
+                    &mut rest,
+                );
+            }
             Err(_) => {
                 out.notes.push(HIDDEN);
                 block_all.push(HIDDEN.into());
-                rest.push(project);
+                out.unassigned.push(project.unmeasured(HIDDEN));
             }
         }
     }
+
+    protect_task_lists(env, home, &mut out.sessions);
 
     for kind in [
         "file-history",
@@ -235,6 +265,11 @@ pub fn inventory(env: Env, roots: &[Root], transcripts: &mut Memo<Transcript>) -
 
     match jobs(home) {
         Ok(jobs) => {
+            out.other_owners.extend(
+                jobs.iter().flat_map(|(name, ids)| {
+                    std::iter::once(name.clone()).chain(ids.iter().cloned())
+                }),
+            );
             for session in &mut out.sessions {
                 for (name, ids) in &jobs {
                     // The folder name is a short ID, which may be the start of the session ID.
@@ -275,6 +310,188 @@ pub fn inventory(env: Env, roots: &[Root], transcripts: &mut Memo<Transcript>) -
         }
     }
     out
+}
+
+fn protect_task_lists(env: Env, home: &Path, sessions: &mut [Session]) {
+    use std::collections::HashSet;
+    const TASK_LIST: &str = "CLAUDE_CODE_TASK_LIST_ID";
+    let mut shared = HashSet::new();
+    if let Some(id) = env(TASK_LIST).and_then(|id| id.into_string().ok()) {
+        shared.insert(id);
+    }
+    let mut inspect = |root: &Path, name: &str, guarded: bool| {
+        let id = (|| -> Option<Option<String>> {
+            let text = if guarded {
+                match store::inspect(root, &root.join(name), |file| {
+                    crate::shared::config_bytes(file)
+                }) {
+                    Ok(text) => Some(text),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                    Err(_) => return None,
+                }
+            } else {
+                store::read_settings(root, name).ok()?
+            };
+            let Some(text) = text else {
+                return Some(None);
+            };
+            let settings: Map<String, Value> = serde_json::from_str(&text).ok()?;
+            match settings.get("env") {
+                None => Some(None),
+                Some(env) => match env.as_object()?.get(TASK_LIST) {
+                    None => Some(None),
+                    Some(value) => Some(Some(value.as_str()?.into())),
+                },
+            }
+        })();
+        if let Some(Some(id)) = id.as_ref() {
+            shared.insert(id.clone());
+        }
+        id.is_some()
+    };
+    let global_checked = inspect(home, "settings.json", false);
+    let mut checked = HashMap::new();
+    for root in sessions.iter().filter_map(|s| s.cwd.as_deref()) {
+        checked.entry(root.to_path_buf()).or_insert_with(|| {
+            store::on_local_drive(root)
+                && (inspect(root, ".claude/settings.json", true)
+                    & inspect(root, ".claude/settings.local.json", true))
+        });
+    }
+    for session in sessions.iter_mut() {
+        session.task_list_shared = shared.contains(&session.id)
+            || (cfg!(windows) && shared.iter().any(|id| id.eq_ignore_ascii_case(&session.id)));
+        session.task_list_settings_unchecked =
+            !global_checked || session.cwd.as_deref().and_then(|p| checked.get(p)) == Some(&false);
+    }
+}
+
+pub(crate) fn empty_storage(home: &Path, path: &Path) -> io::Result<Option<EmptyStorage>> {
+    let invalid = || io::Error::other("the project storage is not an isolated empty directory");
+    let root = home.join("projects");
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(invalid)?;
+    if path.parent() != Some(root.as_path())
+        || name.is_empty()
+        || !name.bytes().all(|b| b == b'-' || b.is_ascii_alphanumeric())
+    {
+        return Err(invalid());
+    }
+    let (_, root_identity) = store::checked_directory(home, &root)?;
+    let (identity, names) = store::checked_entries(home, path)?;
+    let memory_identity = match names.as_slice() {
+        [] => None,
+        [name] if name == "memory" => {
+            let (memory, children) = store::checked_entries(home, &path.join(name))?;
+            if !children.is_empty() {
+                return Ok(None);
+            }
+            Some(memory)
+        }
+        _ => return Err(invalid()),
+    };
+    if store::checked_directory(home, &root)?.1 != root_identity
+        || store::checked_entries(home, path)? != (identity, names)
+    {
+        return Err(invalid());
+    }
+    Ok(Some(EmptyStorage {
+        root,
+        path: path.into(),
+        root_identity,
+        identity,
+        memory_identity,
+    }))
+}
+
+/// Native purge names the storage we can inventory. Direct cleanup still requires
+/// positive evidence of exclusive ownership of the memory.
+pub(crate) fn exclusive_memory(
+    data: &crate::inventory::ProviderData,
+    path: &Path,
+    native: bool,
+) -> bool {
+    use crate::plan::purge_path;
+    let path = purge_path(path);
+    let checkout = match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_dir() => Some(path.as_path()),
+        Err(error) if native && error.kind() == io::ErrorKind::NotFound => None,
+        _ => return false,
+    };
+    // A missing checkout is an accepted risk. A redirect, inaccessible directory
+    // or remote path still fails the locality check.
+    let ancestor = path
+        .ancestors()
+        .find(|p| !fs::symlink_metadata(p).is_err_and(|e| e.kind() == io::ErrorKind::NotFound));
+    if !store::on_local_drive(&path)
+        || !ancestor.is_some_and(|p| store::checked_directory(p, p).is_ok())
+    {
+        return false;
+    }
+    let name = folder_name(&path);
+    let entries = data.entries.as_ref().ok().map(Vec::as_slice).or_else(|| {
+        let account = account_file(&data.roots).ok()?;
+        fs::symlink_metadata(account)
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            .then_some(&[][..])
+    });
+    let Some(entries) = entries else { return false };
+    let home = ready_root(&data.roots, RootKind::ClaudeHome);
+    let default_memory = |root: &Path, file: &str| match store::read_settings(root, file) {
+        Ok(None) => Some(true),
+        Ok(Some(text)) => serde_json::from_str::<Map<String, Value>>(&text)
+            .ok()
+            .map(|settings| !settings.contains_key("autoMemoryDirectory")),
+        Err(_) => None,
+    };
+    // Native Purge supplies the memory location in Claude's preview. The
+    // direct fallback also needs to verify it from the global setting.
+    let global_memory = home.and_then(|home| default_memory(home, "settings.json"));
+    if global_memory == Some(false)
+        || (!native && global_memory.is_none())
+        || checkout.is_some_and(|checkout| {
+            ![".claude/settings.json", ".claude/settings.local.json"]
+                .iter()
+                .all(|name| default_memory(checkout, name) == Some(true))
+        })
+    {
+        return false;
+    }
+    let aliases = || {
+        entries
+            .iter()
+            .map(Path::new)
+            .chain(data.projects.iter().filter_map(|p| p.path.as_deref()))
+            .filter(|other| key(other) != key(&path))
+    };
+    if aliases()
+        .any(|other| same_folder_name(&name, &folder_name(other), data.case_sensitive_projects))
+    {
+        return false;
+    }
+    if native {
+        return true;
+    }
+    for ancestor in path.ancestors() {
+        let git = ancestor.join(".git");
+        match fs::symlink_metadata(&git) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Ok(meta) if ancestor == path && meta.is_dir() => {
+                let below = key(&path) + std::path::MAIN_SEPARATOR_STR;
+                if aliases().any(|other| key(other).starts_with(&below)) {
+                    return false;
+                }
+                match store::checked_entries(&git, &git.join("worktrees")) {
+                    Ok((_, names)) => return names.is_empty(),
+                    Err(e) => return e.kind() == io::ErrorKind::NotFound,
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// A Linux directory can ignore case. Check an existing name without creating a probe file.
@@ -318,16 +535,12 @@ fn scan_project(
     for entry in transcripts {
         let id = entry.transcript_id().unwrap_or_default().to_owned();
         let metadata = entry.metadata.as_ref().ok();
-        let transcript = reader.read(
-            &entry.path,
-            metadata.map_or(0, Metadata::len),
-            metadata.and_then(|metadata| metadata.modified().ok()),
-            &id,
-            None,
-        );
+        let transcript = reader.read(&entry.path, metadata, &id, None);
         let mut session = Session::new(id.clone());
         session.name = transcript.name;
         session.created = transcript.created;
+        session.tool_result_scan_incomplete = transcript.tool_result_scan_incomplete;
+        session.tool_result_sources = transcript.tool_result_sources;
         session.blocked = transcript.blocked;
         match project(&transcript.cwds, folder, out.case_sensitive_projects) {
             Ok(cwd) => session.cwd = Some(cwd),
@@ -386,8 +599,8 @@ fn take_subagents(reader: &mut Reader, session: &mut Session, folder: &Path) -> 
         .into_iter()
         .map(|file| {
             let id = agent_id(&file).unwrap_or_default();
-            let transcript =
-                reader.read(&file.path, file.size, file.modified, &session.id, Some(&id));
+            let metadata = store::entry_metadata(&file.path).ok();
+            let transcript = reader.read(&file.path, metadata.as_ref(), &session.id, Some(&id));
             let meta = file.path.with_extension("meta.json");
             // Two sessions can have a subagent with the same `agentId`.
             let id = format!("{}/{id}", session.id);
@@ -396,6 +609,8 @@ fn take_subagents(reader: &mut Reader, session: &mut Session, folder: &Path) -> 
             // It is listed with its session, even if it worked in another folder.
             child.cwd = session.cwd.clone();
             child.created = transcript.created;
+            child.tool_result_scan_incomplete = transcript.tool_result_scan_incomplete;
+            child.tool_result_sources = transcript.tool_result_sources;
             child.blocked = transcript.blocked;
             child.files.push(file);
             if let Some(at) = session.files.iter().position(|file| file.path == meta) {
@@ -531,33 +746,100 @@ pub struct Transcript {
     /// Every different working folder, in order.
     cwds: Vec<PathBuf>,
     blocked: Vec<String>,
+    tool_result_sources: Vec<String>,
+    tool_result_scan_incomplete: bool,
+}
+
+#[cfg(windows)]
+use store::FileStamp as TranscriptStamp;
+
+pub type TranscriptMemo = HashMap<PathBuf, (TranscriptStamp, Transcript)>;
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct TranscriptStamp {
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+#[cfg(target_os = "linux")]
+impl TranscriptStamp {
+    fn of(metadata: &Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            size: metadata.len(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
 }
 
 struct Reader<'a> {
     home: &'a Path,
-    transcripts: &'a mut Memo<Transcript>,
+    transcripts: &'a mut TranscriptMemo,
 }
 
 impl Reader<'_> {
+    fn remember(
+        &mut self,
+        path: &Path,
+        metadata: Option<&Metadata>,
+        read: impl FnOnce() -> Transcript,
+    ) -> Transcript {
+        #[cfg(target_os = "linux")]
+        let current = || {
+            store::entry_metadata(path)
+                .ok()
+                .as_ref()
+                .map(TranscriptStamp::of)
+        };
+        #[cfg(windows)]
+        let current = || store::file_stamp(self.home, path).ok();
+        #[cfg(target_os = "linux")]
+        let stamp = metadata.map(TranscriptStamp::of);
+        #[cfg(windows)]
+        let stamp = metadata.and_then(|_| current());
+        if let Some((known, value)) = self.transcripts.get(path)
+            && Some(*known) == stamp
+        {
+            return value.clone();
+        }
+        let value = read();
+        if let Some(stamp) = stamp
+            && current() == Some(stamp)
+        {
+            self.transcripts.insert(path.into(), (stamp, value.clone()));
+        } else {
+            self.transcripts.remove(path);
+        }
+        value
+    }
+
     fn read(
         &mut self,
         path: &Path,
-        size: u64,
-        modified: Option<SystemTime>,
+        metadata: Option<&Metadata>,
         id: &str,
         agent: Option<&str>,
     ) -> Transcript {
-        let read = || Transcript::read(self.home, path, id, agent);
-        store::remembered(self.transcripts, path, size, modified, read)
+        let home = self.home;
+        self.remember(path, metadata, || Transcript::read(home, path, id, agent))
     }
 
     /// The name in the `.meta.json` of a subagent.
     fn description(&mut self, meta: &OwnedFile) -> Option<String> {
-        let read = || Transcript {
-            name: description(self.home, &meta.path),
+        let home = self.home;
+        let metadata = store::entry_metadata(&meta.path).ok();
+        self.remember(&meta.path, metadata.as_ref(), || Transcript {
+            name: description(home, &meta.path),
             ..Transcript::default()
-        };
-        store::remembered(self.transcripts, &meta.path, meta.size, meta.modified, read).name
+        })
+        .name
     }
 }
 
@@ -567,14 +849,44 @@ impl Transcript {
         let (mut named, mut foreign, mut unknown) = (false, false, false);
         let (mut custom_title, mut ai_title) = (None, None);
         let result = store::open(home, path).and_then(|file| {
-            store::read_lines(BufReader::new(file), |line| {
-                // Serde would also accept an array as a row.
+            store::inspect_raw_records(BufReader::new(file), |line| {
+                let Some(line) = line else {
+                    unknown = true;
+                    found.tool_result_scan_incomplete = true;
+                    return;
+                };
+                // Both the provider's persisted-output message and a JSON-encoded copy
+                // can contain the path. Preserve a result even if the mention is incidental.
+                let text = String::from_utf8_lossy(line);
+                for (prefix, tail) in text.match_indices("tool-results") {
+                    let before = &text[..prefix];
+                    if !before.ends_with(['/', '\\'])
+                        || !text[prefix + tail.len()..].starts_with(['/', '\\'])
+                    {
+                        continue;
+                    }
+                    let Some(source) = before
+                        .trim_end_matches(['/', '\\'])
+                        .rsplit(['/', '\\'])
+                        .filter(|part| !part.is_empty())
+                        .take(5)
+                        .find(|s| is_session_id(s))
+                    else {
+                        continue;
+                    };
+                    if source != id && !found.tool_result_sources.iter().any(|s| s == source) {
+                        found.tool_result_sources.push(source.to_owned());
+                    }
+                }
+                // Keep the strict transcript check, including a missing last newline.
                 let row = line
-                    .filter(|line| line.starts_with('{'))
+                    .strip_suffix(b"\n")
+                    .filter(|line| line.starts_with(b"{"))
+                    .and_then(|line| std::str::from_utf8(line).ok())
                     .and_then(|line| serde_json::from_str::<Row>(line).ok());
                 let Some(row) = row else {
                     unknown = true;
-                    return true;
+                    return;
                 };
                 if let Some(session) = row.session_id {
                     named = true;
@@ -593,9 +905,9 @@ impl Transcript {
                 }
                 custom_title = title(row.custom_title).or(custom_title.take());
                 ai_title = title(row.ai_title).or(ai_title.take());
-                true
             })
         });
+        found.tool_result_scan_incomplete |= result.is_err();
         // `/rename` writes the custom title, which wins over the generated one.
         found.name = custom_title.or(ai_title);
         for (problem, reason) in [
@@ -742,6 +1054,14 @@ impl Entry {
             list(&self.path).ok()?.iter().map(Entry::size).sum()
         } else {
             Some(metadata.len())
+        }
+    }
+
+    fn unmeasured(&self, reason: &'static str) -> Kept {
+        Kept {
+            size: None,
+            path: self.path.clone(),
+            reason,
         }
     }
 
@@ -955,7 +1275,7 @@ pub mod tests {
                 ("CLAUDE_CONFIG_DIR", &self.path("home")),
                 (TEMP_VAR, self.0.path()),
             ]);
-            let inventory = inventory(&env, &roots(&env), &mut Memo::new());
+            let inventory = inventory(&env, &roots(&env), &mut TranscriptMemo::new());
             let places = [
                 &temp_name(),
                 "home/projects",
@@ -1147,6 +1467,68 @@ pub mod tests {
     }
 
     #[test]
+    fn transcript_cache_notices_same_size_same_mtime_edits() {
+        let fixture = Fixture::new();
+        let name = format!("{}/{A}.jsonl", fixture.folder("demo"));
+        let path = fixture.path(&name);
+        let initial = row(A, &fixture.project("demo"));
+        fixture.write(&name, &initial);
+        let stamp = fs::metadata(&path).unwrap().modified().unwrap();
+        let mut memo = TranscriptMemo::new();
+        let mut reader = Reader {
+            home: &fixture.path("home"),
+            transcripts: &mut memo,
+        };
+        let meta = || fs::metadata(&path).unwrap();
+        assert!(
+            reader
+                .read(&path, Some(&meta()), A, None)
+                .blocked
+                .is_empty()
+        );
+        reader.remember(&path, Some(&meta()), || {
+            panic!("unchanged transcript was read again")
+        });
+        let changed = initial.replace(A, B);
+        assert_eq!(initial.len(), changed.len());
+        // Give the Windows file system a clock tick for the metadata change.
+        #[cfg(windows)]
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fixture.write(&name, &changed);
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        assert_eq!(meta().modified().unwrap(), stamp);
+        assert!(
+            !reader
+                .read(&path, Some(&meta()), A, None)
+                .blocked
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn invalid_utf8_in_an_ignored_transcript_field_blocks_deletion() {
+        let fixture = Fixture::new();
+        fixture.session("demo", A);
+        let path = fixture.project("demo");
+        let mut bytes = row(A, &path).into_bytes();
+        bytes.extend_from_slice(b"{\"type\":\"user\",\"ignored\":\"\xff\"}\n");
+        fs::write(
+            fixture.path(&format!("{}/{A}.jsonl", fixture.folder("demo"))),
+            bytes,
+        )
+        .unwrap();
+        assert_eq!(
+            fixture.inventory().sessions[0].blocked,
+            ["its transcript has a record in an unknown format"]
+        );
+    }
+
+    #[test]
     fn subagents_have_their_own_files_and_a_link() {
         let fixture = Fixture::new();
         fixture.session("demo", A);
@@ -1323,7 +1705,7 @@ pub mod tests {
         let home = fixture.path("home");
         let notes = |vars: &[(&str, &Path)]| {
             let env = env(vars);
-            inventory(&env, &roots(&env), &mut Memo::new()).notes
+            inventory(&env, &roots(&env), &mut TranscriptMemo::new()).notes
         };
         let base: (&str, &Path) = ("CLAUDE_CONFIG_DIR", &home);
         let temp: (&str, &Path) = (TEMP_VAR, fixture.0.path());
@@ -1366,7 +1748,9 @@ pub mod tests {
             ("CLAUDE_CONFIG_DIR", &fixture.path("home")),
             (TEMP_VAR, fixture.0.path()),
         ]);
-        let denied = without_listing(&hidden, || inventory(&env, &roots(&env), &mut Memo::new()));
+        let denied = without_listing(&hidden, || {
+            inventory(&env, &roots(&env), &mut TranscriptMemo::new())
+        });
         assert_eq!(
             find(&denied, A).blocked,
             ["a project folder cannot be read"]

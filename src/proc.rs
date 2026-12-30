@@ -241,7 +241,7 @@ const LOCKS: &str = "thread-writer-locks";
 #[serde(rename_all = "camelCase")]
 pub struct LiveRecord {
     pid: u32,
-    session_id: String,
+    pub(crate) session_id: String,
     /// When the process started, in Linux clock ticks since boot or Windows file time.
     proc_start: Option<String>,
     /// Unix milliseconds.

@@ -249,7 +249,7 @@ fn add_without_files(found: &mut Found) {
 fn read_rollouts(home: &Path, found: &mut Found, headers: &mut Memo<Header>) {
     let inventory = &mut found.inventory;
     let names = names(home).unwrap_or_else(|_| {
-        inventory.notes.push("session_index.jsonl cannot be read");
+        inventory.notes.push(INDEX_UNREADABLE);
         HashMap::new()
     });
     let mut files = Vec::new();
@@ -310,6 +310,9 @@ fn read_rollouts(home: &Path, found: &mut Found, headers: &mut Memo<Header>) {
                 if conflict && !session.blocked.iter().any(|reason| reason == CONFLICT) {
                     session.blocked.push(CONFLICT.into());
                 }
+                // A second copy with a different source must not relax the edge check.
+                session.codex_internal =
+                    header.internal && (session.files.len() == 1 || session.codex_internal);
                 session.created = session.created.take().or(header.created);
                 session.name = header.nickname.or(session.name.take());
                 session.cwd = header.cwd.or(session.cwd.take());
@@ -400,6 +403,7 @@ struct Fields {
     created: Option<String>,
     nickname: Option<String>,
     parent: Option<String>,
+    internal: bool,
     forked_from: Option<String>,
     side_chat: bool,
 }
@@ -468,6 +472,11 @@ fn parse_header(line: &str) -> Option<Fields> {
         created: payload["timestamp"].as_str().and_then(record_time),
         nickname: nickname.map(str::to_owned),
         parent,
+        internal: match &source["subagent"] {
+            Value::String(kind) => kind == "review",
+            Value::Object(kind) if kind.len() == 1 => source["subagent"]["other"] == "guardian",
+            _ => false,
+        },
         forked_from,
         side_chat,
     })
@@ -475,6 +484,8 @@ fn parse_header(line: &str) -> Option<Fields> {
 
 /// Every ID in `session_index.jsonl`, also without a session or a usable name. Codex only appends
 /// to this file, so the last usable name of a session wins.
+pub(crate) const INDEX_UNREADABLE: &str = "session_index.jsonl cannot be read";
+
 pub fn names(home: &Path) -> io::Result<HashMap<String, Option<String>>> {
     let mut names = HashMap::<_, Option<String>>::new();
     let file = match store::open(home, &home.join("session_index.jsonl")) {

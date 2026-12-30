@@ -2,30 +2,40 @@
 
 KLeaner is a desktop app for Windows and Linux that lists the session data that Codex and Claude Code keep on your computer. It archives Codex sessions and permanently deletes the sessions of both that you select and confirm.
 
-Download KLeaner only from the [Releases page of this repository](https://github.com/krsticlazar/KLeaner/releases). This guide was checked on 2026-12-25.
+Download KLeaner only from the [Releases page of this repository](https://github.com/krsticlazar/KLeaner/releases).
 
 ## What KLeaner deletes
 
 - Transcripts of the sessions that you select, with their subagents.
 - Other local data that tests showed to belong to exactly those sessions, such as task lists, file history and debug logs.
-- With a purge of a Claude Code project: also its memory, its typed prompts and its settings entry.
+- A Claude Code project purge can also remove verified memory, typed prompts and the project's settings entry.
 
 KLeaner does not delete:
 
 - Your project folders, code, repositories and worktrees, or anything that a session changed in them.
-- `CLAUDE.md`, `AGENTS.md`, settings, credentials, plugins and skills. The one exception is the project's own entry in `.claude.json`, which a purge removes.
+- `CLAUDE.md`, `AGENTS.md`, account credentials, plugins and skills. An eligible Claude Purge removes the reviewed project settings entry in `.claude.json`, including MCP settings and saved approvals.
 - Copies on the servers of OpenAI or Anthropic. Deleting local data is not proof that a server copy is gone. See "Delete on server".
 - Your backups.
 
-Some traces stay after every deletion. The sections "Codex" and "Claude Code" list the known ones. A deletion cannot be undone, KLeaner makes no backup, and it does not overwrite the disk, so special tools may still recover deleted files. Copy what you want to keep to another folder first, as "Backup and restore" describes.
+Typed prompts and other shared records can stay after Delete or Purge. Provider commands control changes to shared data. KLeaner checks the result and reports remaining data it can verify. The sections "Codex" and "Claude Code" list the known ones. A deletion cannot be undone, KLeaner makes no backup, and it does not overwrite the disk, so special tools may still recover deleted files. Copy what you want to keep to another folder first, as "Backup and restore" describes.
 
 ## Actions
 
-Every action first shows a plan with the sessions, files, commands and known leftovers. The number of projects and sessions, and for a deletion the size, is shown at once. "What will happen?" opens the rest, with one line for each project, its number of sessions, size and newest activity near the top, so that a wrong selection stands out. Nothing is archived or deleted before you confirm it. Afterwards KLeaner reads the storage again and reports each item, so a partial result is not shown as success.
+Every action shows a plan. Open "What will happen?" for the execution order, exact files, shared records and protected data. KLeaner starts archiving or deleting only after confirmation. Claude Code itself may write settings or backups during its native preview.
+
+Afterwards open "Details" for the verified result of each operation, its project or sessions, measured file lengths, and anything kept, remaining or unverified. Measured file lengths do not include space left inside SQLite. A partly deleted or unverified operation can require another review even when the provider command exited successfully. "Retry remaining" on a batch result opens a fresh preview limited to previously approved work that could still be verified. If the approved scope changed, start a new review. "Check again" refreshes a blocked plan. "Stop after this item" waits for the current operation and its checks, then skips work that has yet to start.
 
 To find sessions, filter the list by text, project, status, size and age. "Folder is missing" in the status filter finds the sessions of project folders that are gone, and a moved or renamed folder counts too. The age counts from the newest activity of a session and everything that is deleted with it. An unchecked folder and an unknown date never match.
 
-"No sessions left" in the status filter lists the Claude Code projects that still have a settings entry in `.claude.json` but no session on this computer, with the size of their memory. Open the details of one to purge what is left of it. KLeaner found no sessions that ran in these folders. Worktrees are listed separately.
+"No sessions left" in the status filter lists the Claude Code projects that still have a settings entry in `.claude.json` but no session on this computer, with the size of their memory. Open a project’s details or pick it explicitly in the Purge review. KLeaner found no sessions that ran in these folders. Worktrees are listed separately.
+
+On the Claude Code tab, "Purge project data…" opens a review of every known project represented in the selection. With no selected sessions it opens a project picker. A project whose selectable sessions are all selected is proposed as a whole. A partial project needs "Include all N sessions" before the whole project enters the plan. The review shows hidden and additional sessions, dependencies, full project paths, discovered storage paths, size, latest activity and prompt counts when known. The original checkout can be missing. "Leave project out" removes it from this batch. "Delete selected instead" opens a session deletion plan. Purge from project details uses that project alone.
+
+If a native purge is too broad, "Review verified items" shows the operations that can be scoped safely. It can include ordinary session deletions. On tested Linux it can also include exclusive memory with verified files. Open the review details for each method and any protected settings, history or files. Use "Continue to confirmation", read the plan and accept the scope. KLeaner asks for another acknowledgement at 20 sessions and subagents or 1 GiB. The final button says "Delete verified items" if the batch includes direct cleanup or ordinary Delete.
+
+"Leftover data" lists verified empty Claude storage folders and unassigned or protected storage paths. On Linux, select a Claude folder with 0 files and choose "Remove empty folder". A sole verified empty memory child can be removed too. The list shows the literal storage path because the original checkout is unknown. Windows shows these folders for inspection.
+
+Use Tab to move between controls and Enter or Space to activate them. Space ticks a focused checkbox. Use the page and arrow keys to scroll the list or the review. Clear filters to reveal selected sessions that a filter hides.
 
 While a program runs that can have sessions open, a line above the list says so. The "?" button beside it names the program with its process ID, but never with its command line, which can hold a prompt. Close it and press "Check again". A plan that is blocked as a whole has the same button.
 
@@ -33,13 +43,14 @@ While a program runs that can have sessions open, a line above the list says so.
 | --- | --- | --- |
 | Delete | Yes, with subagents. Works for archived sessions too, and archiving first is not needed. | Yes, with subagents. Project memory stays. |
 | Delete all sessions, in the details of a project | Yes. The same as selecting every session of the project. | Yes. The same as selecting every session of the project. Project memory stays. |
-| Purge (one project) | No such command. | Yes. Deletes all sessions and also project memory, typed prompts and the project's settings entry. Shared memory can stay, and the plan says so. Needs its own confirmation. |
+| Purge project data… | No project purge. Delete can include archived sessions. | Review one or more whole projects and their eligible private memory, prompts and settings. Choose verified items if native purge exceeds the safe scope. |
+| Leftover data | Inspect listed unassigned storage. | Inspect storage paths and empty folders. Remove verified empty folders on Linux. |
 | Delete on server, behind the "?" button at the top | Shows the steps and opens the provider's page. You delete there yourself, before you delete in KLeaner. | Shows the steps and opens the provider's page. You delete there yourself, before you delete in KLeaner. |
 | Archive and Unarchive | Yes. Archiving only hides a session. It moves the session to Codex's archive, deletes nothing and frees no space. Unarchive moves it back. | No. KLeaner found no command that archives a local session. |
 
 ## Codex
 
-KLeaner never edits Codex's files or databases. It runs Codex's own commands with the exact session ID:
+KLeaner uses Codex's exact-ID commands. On Linux with Codex 0.180.0 it can also remove the verified empty capability marker for a deleted session.
 
 - Delete: `codex --disable=plugins --no-daemon delete --force SESSION-ID`
 - Archive: `codex --disable=plugins --no-daemon archive SESSION-ID`
@@ -54,13 +65,15 @@ KLeaner never edits Codex's files or databases. It runs Codex's own commands wit
 
 - The session's transcript, a `.jsonl` or `.jsonl.zst` file. In the test with an image attached by `codex exec --image`, the only copy found was in the transcript and went with it. The image file itself stayed.
 - Its rows in Codex's databases, with the exceptions below.
-- Its lines in `session_index.jsonl`.
+- Codex may remove the session's own lines in `session_index.jsonl`. On pinned Linux, KLeaner can remove the session's verified empty `tui-thread-reference-capabilities/SESSION-ID` marker.
 
 Codex can also remove unused lock files of other sessions.
 
 ### Subagents and side chats
 
-Codex deletes subagents, also nested ones, with their session. A side chat is a session of its own, so KLeaner lists it in the plan and deletes it first. Another session in the same project folder is not touched. KLeaner does not archive a session that has subagents or side chats, because that was not tested.
+Codex deletes spawned subagents, including nested ones, with their session. In Codex 0.180.0, KLeaner lists internal review and guardian sessions as subagents and deletes each separately before its parent. If the parent is gone from both the session files and the database, the internal session appears as a session you can select and delete on its own. With any other Codex version, KLeaner blocks deletion of review and guardian sessions and any session that includes them.
+
+A side chat is a session of its own, so KLeaner lists it in the plan and deletes it first. Another session in the same project folder is not touched. KLeaner does not archive a session that has subagents or side chats, because that was not tested.
 
 ### Project memory
 
@@ -68,18 +81,15 @@ Codex may keep memories that it made from a session. Whether it removes them was
 
 ### What stays
 
-- `history.jsonl` keeps the full text of the prompts that you typed.
-- Deleted text can stay readable in the `.sqlite` and `.sqlite-wal` files.
-- Rows in `turn_metadata_1.sqlite` stayed in 5 of 41 deletions in the first tests. One row about the deletion can stay in the logs database.
-- An entry with the session ID in `tui-thread-reference-capabilities`.
+- Typed prompts in `history.jsonl`, residual session index entries and records in the turn metadata and log databases can stay after Delete. Codex is responsible for changes to those stores. In earlier tests, `turn_metadata_1.sqlite` rows remained in 5 of 41 cases. A row about the deletion can stay in the log database.
+- Capability markers can stay on Windows, with other Codex versions or when KLeaner cannot verify safe removal.
+- Provider-managed memory, consolidation jobs, global state, settings, auth stores, plugins, unknown databases, backups and data outside the verified operation stay. Deleted text can remain in SQLite pages or in WAL files.
 
 ### What is blocked
 
-- A session that is open, and every session while the ChatGPT or Codex desktop app or a Codex background server runs. Close the program that started the server, such as an editor. Only stop your own idle server after checking that no other program needs it. Match its name and process ID with the ones KLeaner shows.
-- On Windows, open Task Manager, find the server under Details and choose End task.
-- On Linux, interactive Codex can leave a server running after you exit. In System Monitor choose End Process, or run `kill PID` in a terminal, replacing `PID` with the process ID shown by KLeaner.
-- A session whose history another session, a fork, still uses. Delete the fork first.
-- A session for which the files and the databases disagree.
+- A session that is open, and all sessions while the ChatGPT or Codex desktop app or a Codex background server runs. Close the program that started the server, such as an editor, and use "Check again".
+- A surviving independent fork blocks deletion of the source whose history it uses. Select the fork explicitly too to review deleting it first, or keep the source. A failed or changed dependency can stop subsequent operations.
+- Conflicting rollout and database records, ambiguous ownership or archive state, unverified roots and unsupported dependency shapes block the affected operation. Review and guardian children require Codex 0.180.0, verified parent evidence and agreement with database relationships. Unknown internal types, conflicting links, cycles and open or unverified descendants can block the parent.
 
 ### Official documentation
 
@@ -88,7 +98,7 @@ Codex may keep memories that it made from a session. Whether it removes them was
 
 ## Claude Code
 
-Claude Code has no documented command that deletes one local session. `claude rm` only removes a background session from a list and keeps the transcript, so KLeaner never uses it. For single sessions KLeaner deletes the files itself: only files from the plan, one by one, then their folders once they are empty. For a purge it runs Claude Code's own command:
+Claude Code has no documented command that deletes one local session. `claude rm` only removes a background session from a list and keeps the transcript, so KLeaner never uses it. For single sessions KLeaner removes the reviewed files one by one, then removes their empty folders. For a native purge it uses Claude Code's own commands.
 
 - Preview: `claude purge PROJECT-FOLDER --dry-run`
 - Purge: `claude purge PROJECT-FOLDER --yes`
@@ -104,22 +114,26 @@ The Claude folder defaults to `%USERPROFILE%\.claude` on Windows and `~/.claude`
 ### What deleting a session removes
 
 - `projects\PROJECT\SESSION-ID.jsonl`, the transcript.
-- `projects\PROJECT\SESSION-ID`, with subagents and large tool results.
-- `file-history\SESSION-ID` and `tasks\SESSION-ID`.
+- `projects\PROJECT\SESSION-ID`, with subagents and private tool results. Results that a surviving session can still use stay. If both sessions are selected, KLeaner processes the one using the results first.
+- `file-history\SESSION-ID` and private `tasks\SESSION-ID` lists. A task-list override can make a list shared, and KLeaner keeps that list.
 - `debug\SESSION-ID.txt`.
 - `session-env\SESSION-ID`, if it is empty.
 - `HASH\SESSION-ID` in Claude Code's temporary folder, if KLeaner can safely remove its contents.
+- On Linux with Claude Code 2.1.358, the verified `tasks/AGENT.output` symbolic links in that temporary folder and a verified `debug/latest` link after their session-owned targets are gone. KLeaner checks the literal targets and removes only the links. It also prunes a project storage folder after its last files are removed if it contains only empty storage, including an empty `memory` folder.
 
 ### What a purge removes
 
 - The transcripts, task lists, file history and debug logs of every session of the project.
-- The project's memory. In a Git repository, subfolders and worktrees use the same memory and lose it too.
-- The prompts typed in this folder and in every folder below it, from `history.jsonl`. These can be prompts of other projects. The plan names the ones that KLeaner knows.
-- The project's entry in `.claude.json`: trust, history and MCP servers.
+- The listed project memory files. Review the file names and accept their removal even when the checkout is missing, the repository has worktrees, or another project is nested in the repository. Memory in a storage folder shared by different project names remains protected.
+- Reviewed project prompts from `history.jsonl`. Claude Code’s native filter includes subfolders. Linux protects identifiable surviving-session and known subfolder-project prompts. Windows keeps the native subfolder filter and warns when it reaches a known project with only a settings entry.
+- The reviewed project entry in `.claude.json`, including the entry for a worktree. The confirmation shows project, field and MCP server names plus the kinds and counts of saved approvals. Values stay private. Account credential files and checkout files such as `.claude/settings.local.json` stay.
+- After the native command on tested Linux, KLeaner also removes reviewed private temp files and empty `session-env` folders for sessions it verifies are gone. The same rules for task-output and `debug/latest` links apply.
 
-If another project shares the folder with the transcripts, its sessions and the shared memory stay. The plan says which case applies.
+The review shows any shared transcript storage or memory and the scope that could be verified. Ambiguous or overlapping removal is blocked.
 
-If the project folder is gone, nobody can see whether a Git worktree elsewhere still uses the memory. The plan then lists the memory files under "What will happen?" and needs its own confirmation for them, which you can give only after that list was in view.
+On tested Linux, the verified-items plan can delete the project's sessions individually and remove reviewed auto-memory files when their ownership is verified. The project settings entry stays and typed prompts and other shared records can stay. Shared task lists, referenced tool results and unverified memory also stay. Read the native purge block and the listed effects before confirming the restricted plan.
+
+Windows supports eligible native purges and keeps its existing private file deletion. Additional temp and empty session-env cleanup after Purge, verified link cleanup, restricted memory removal and new project-directory pruning remain Linux-only pending native checks.
 
 The preview starts Claude Code, which can write a backup of its settings or change them. KLeaner itself changes nothing before you confirm.
 
@@ -129,14 +143,13 @@ Subagents are deleted with their session. They cannot be deleted alone.
 
 ### Project memory
 
-Deleting sessions keeps project memory. If a deletion takes all sessions of a project, the plan reminds you that a purge would also remove the memory, the typed prompts and the settings entry. Afterwards you find the project under "No sessions left", if `.claude.json` has an entry for it. Only "Purge" can remove it. The confirmation says above its buttons whether memory is kept or deleted.
+Deleting sessions keeps project memory files. After deleting all sessions of a project, you can find it under "No sessions left" if `.claude.json` has an entry for it. The review shows the planned memory effect and the result shows unresolved effects.
 
 ### What stays after deleting a session
 
-- `history.jsonl` keeps the full text of the prompts that you typed. Only a purge removes them.
-- The session ID can stay in `.claude.json`, `debug\latest` and `plugins\store`, and after a crash in `sessions` until Claude Code starts again.
-- A fork has its own copy of the conversation, which stays. It can lose the full text of large tool results, because only the source has those files.
-- On Linux, sessions with subagents leave symbolic links and the folder containing them in Claude Code's temporary folder. KLeaner leaves the links in place.
+- Typed prompts in `history.jsonl` and last-session references in `.claude.json` stay after Delete. The settings entry and project memory also stay.
+- The session ID can stay in `plugins\store` and in an unverified `debug\latest` link. A crash record in `sessions` can also keep additional cleanup from proceeding until Claude Code clears the record.
+- A fork keeps its copy of the conversation and any retained tool results. Unverified task-output links and the folders they occupy stay.
 - Pasted text, plans, shell snapshots and numbered scratch folders. KLeaner cannot tell which session made them.
 - Files with the session's ID in `uploads`, `image-cache` and `dev-mods`, and transcripts that Claude Code set aside, because no test proved whose they are.
 - A `session-env\SESSION-ID` folder that is not empty.
@@ -144,8 +157,7 @@ Deleting sessions keeps project memory. If a deletion takes all sessions of a pr
 
 ### What stays after a purge
 
-- The session's folder in Claude Code's temporary folder, with its scratch files and pasted images.
-- `session-env\SESSION-ID`.
+- Unverified temp data and every nonempty `session-env\SESSION-ID` folder. On Windows, native Purge can also leave the session's verified temp files and empty session-env folders.
 - The session IDs in `plugins\store`.
 - Shell snapshots, pasted text and plans can stay.
 - Usage reports and their data in `usage-data`, remote control logs in `child-logs` and feedback archives in `feedback-bundles` can stay. No test checked these places.
@@ -154,19 +166,23 @@ Deleting sessions keeps project memory. If a deletion takes all sessions of a pr
 - Old copies of `.claude.json` in `backups`, which can name the project.
 - Two empty files per session, which Claude Code adds to `state\deleted-transcripts`.
 - Debug logs of other sessions, which can name the project.
-- Prompts under another spelling of the path, such as other capital letters, can stay if no session and no settings entry uses that spelling. KLeaner does not check this.
-- If `history.jsonl` or `.claude.json` is in use, a part can stay. The result says what stays, and how to remove it with `claude purge`.
+- Claude Code can leave prompts under another path or spelling and last-session references in other projects’ settings. KLeaner checks the project spellings known to the preview and reports remaining effects it can verify. It does not check other spellings or other projects’ last-session references, so the result does not list them.
+- If `history.jsonl` or `.claude.json` is in use, a part can stay. Review the result and resolve the access problem before checking the bounded remainder.
 
 ### What is blocked
 
 - Every session and every purge while any Claude program runs, also in another project. KLeaner cannot be certain which sessions it has open.
 - A session with a background job record in `jobs`. Claude Code could start this session again. The reason names the folder of the record. After `claude stop ID`, `claude rm ID` removes the record and keeps the conversation, but it also removes a worktree that Claude Code made for the session if that has no uncommitted changes. Unpushed commits were not tested.
-- A session whose transcript does not name a project folder. Claude Code left such a transcript when a test killed it right after the prompt.
-- A purge of a Git worktree or of a subfolder of a repository, if it would also remove the main repository's settings entry.
-- A purge of a folder if a project below it has sessions or its own memory. Delete or purge that one first.
+- Native Purge needs a known, verified project path. A missing checkout alone can be eligible. A Claude transcript with no recorded project folder remains blocked for Delete as well. Review the session details and restore any missing evidence from a trusted backup before checking again.
+- A purge of a Git worktree or of a subfolder of a repository is blocked if it would also remove a surviving main repository project’s settings entry.
+- A purge of a folder if a project below it has sessions or its own memory. On Linux, a nested project's retained prompts can also block the parent after Delete. Purge the nested project first.
+- A batch blocks overlapping effects. If a selected parent’s history filter overlaps a selected child’s purge, purge the child first and review the parent in a second batch. Changes to reviewed settings, prompts or memory files and unexpected loss stop execution for another review.
 - A purge that would remove memory which another known project shares. Claude Code uses one folder for names that differ only in special characters, such as `my-app` and `my_app`.
-- Without sessions, also a purge that would remove the memory while a worktree of the repository has sessions, or when KLeaner cannot check the project path. On Linux this can happen with symbolic links and file systems KLeaner cannot verify as local.
-- A purge if its preview lists anything that KLeaner did not expect.
+- Native Purge is blocked when the memory location or its files cannot be verified, including redirected or nonlocal paths, unsafe links, and encoded storage-name collisions. A missing checkout or entries in `.git/worktrees` can still be reviewed with the listed memory files.
+- For a blocked native purge, tested Linux can still delete independently verified sessions while keeping protected memory, project settings and prompt history. A missing checkout with only unverified memory and no sessions has no action through that fallback. Windows retains the protected project data. Eligible ordinary session deletion is still available through the verified-items review.
+- Native Purge is blocked if it would remove a task list named by a known override or tool results a surviving session references. Delete keeps those files and can still remove the session. An unreadable settings file generates a warning about task-list overrides. A transcript that could not be read completely can protect tool results in its own storage folder. A readable malformed line can still establish a reference, including across projects. When selected sessions reference each other's tool results, the reviewed results are removed after the selected consumers are verified gone. On Linux this deferred removal requires the cleanup lock. If KLeaner cannot acquire it, the tool results stay and the result says the deletion was partly done.
+- A purge if Claude lists unexpected or missing effects, the storage has unrecognized, set-aside, linked or extra contents, or settings have conflicting records. A provider preview is checked against actual storage and surviving records.
+- Exact Linux cleanup keeps redirected or nonlocal roots, unsafe paths or links, hard-linked or in-use files, changed identities or data, malformed or conflicting records, ambiguous owners and unchecked storage. Unexpected content blocks empty-folder removal. KLeaner never follows a task or debug link during its removal.
 - A purge of a project that `.claude.json` lists under two spellings of its path, such as `d:/` and `D:/`.
 
 ### Official documentation
@@ -181,10 +197,10 @@ KLeaner makes no backup. To be able to bring a session back, copy these files to
 
 | Program | Copy |
 | --- | --- |
-| Claude Code | `projects`, `file-history`, `tasks` and `history.jsonl` from the Claude folder |
-| Codex | `sessions`, `archived_sessions`, `session_index.jsonl` and every file with `.sqlite` in its name from the Codex folder |
+| Claude Code | `projects`, `file-history`, `tasks` and `history.jsonl` from the Claude folder, plus the effective `.claude.json` for settings. Keep it private because it can contain credentials. |
+| Codex | `sessions`, `archived_sessions`, `session_index.jsonl`, `history.jsonl`, `tui-thread-reference-capabilities` and all databases with their sidecars from the effective Codex locations |
 
-If `sqlite_home` is set in Codex's `config.toml`, the databases are in that folder instead.
+Use the effective Codex database and log settings, including `CODEX_SQLITE_HOME`, `sqlite_home` and `log_dir`. These copies preserve records and prompts independently of KLeaner. Restoring them can also bring deleted data back.
 
 ### Bring back one session
 
@@ -271,7 +287,7 @@ Linux provider tests on 2026-12-29 used disposable sessions in rootless Podman w
 | Codex | 0.180.0 | 0.180.0 |
 | Claude Code | 2.1.358 | 2.1.358 |
 
-- A version newer than the newest tested one works only after you accept that it was not tested.
+- Eligible native and existing session actions on a newer version require an acknowledgement. Additional guarded private cleanup requires the pinned Linux versions. Codex internal child deletion requires 0.180.0 on both platforms.
 - An older or unknown version is blocked.
 - The [changelog of Claude Code](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md) says that before 2.1.353 a purge could delete data of a project with a similar name.
 
@@ -285,12 +301,11 @@ Linux provider tests on 2026-12-29 used disposable sessions in rootless Podman w
 - Linux needs access to `/proc` to check for open sessions. If `hidepid` on that mount prevents the process check, all session changes stay blocked.
 - On Linux, process names can miss Electron apps started as `electron app.asar` and versioned Node.js executables such as `node22`. Close these programs before changing sessions.
 - A Node.js or Bun program blocks them too if it may be Claude Code: it has "claude" in its arguments, or they cannot be read. Close that program.
-- After you delete single sessions, `history.jsonl` still has their prompts, for both programs.
 - A folder that has only memory or only prompts, without an entry in `.claude.json`, is not listed. If that file cannot be read, or if `.config.json` is in the Claude folder, KLeaner lists no project without sessions and says why. Projects on network paths are not listed there either.
 - KLeaner knows a project with a similar name, which can share the memory, only from its sessions or its settings entry.
 - A project without sessions cannot be purged if its path is too long for KLeaner to find its data folder, about 200 characters.
 - `--disable=plugins`, which keeps Codex from going online for plugins, was checked only with Codex 0.179.0 and 0.180.0.
-- While one KLeaner window deletes, do not make a plan in another one.
+- On Linux KLeaner coordinates supported writes with a lock on the provider storage. It rechecks the action and its scope just before mutation. Provider processes are independent of that lock. Keep other KLeaner windows and providers idle while changing sessions.
 - Programs that run in WSL, in a container or on another computer are not seen. Do not delete while they use the same folder.
 - Sizes are estimates before a deletion. Large batches can take minutes, because each item is checked before and after. The time left is a guess from the items that are done.
 - Windows can show a SmartScreen warning when you start KLeaner. It [warns about downloaded programs that are not well known](https://learn.microsoft.com/en-us/windows/security/operating-system-security/virus-and-threat-protection/microsoft-defender-smartscreen/), and KLeaner has no code signing certificate.
@@ -301,8 +316,8 @@ Linux provider tests on 2026-12-29 used disposable sessions in rootless Podman w
 - The update check is the only network use that KLeaner starts itself. The section "Updates" says what it sends. KLeaner has no account, telemetry or upload, and lists, archives and deletes sessions offline.
 - A link in this guide, also one shown as a button, opens in your browser, and only when you click it.
 - To list sessions, KLeaner reads their files on this computer. It shows names, paths, dates and sizes, not conversations. It does not check project folders on network drives, because that would contact the server. A session name can be the text of your first prompt.
-- `.claude.json` also has account data and can have secrets. KLeaner takes only the project paths from it, and keeps and shows nothing else of that file.
-- It keeps no log and no copy of deleted data. Results are gone when you close it, unless you copy them with "Copy results". The copy has the names of the sessions and can have their IDs and paths.
+- `.claude.json` also has account data and can have secrets. KLeaner inspects the project keys and structural evidence needed for safe edits. It does not show account values, credentials or stored tool settings.
+- It keeps no log and no copy of deleted data. Results are gone when you close it, unless you copy them with "Copy results". The copy uses session IDs and reviewed paths. Session names can be derived from prompts, so they are omitted from copied results.
 - It starts your installed `codex` and `claude` programs for the commands above and for their version. It turns off Codex's plugins and asks Claude Code to skip nonessential traffic and updates. What these programs send is up to them.
 
 ## Updates

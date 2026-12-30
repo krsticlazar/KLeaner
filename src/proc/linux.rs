@@ -79,8 +79,26 @@ impl LiveRecord {
     }
 }
 
+const PF_EXITING: u64 = 0x0000_0004;
+const PF_KTHREAD: u64 = 0x0020_0000;
+
+#[derive(PartialEq, Eq)]
+struct Stat {
+    state: u8,
+    parent: u32,
+    flags: u64,
+    threads: u64,
+    start: u64,
+}
+
+impl Stat {
+    fn dead(&self) -> bool {
+        matches!(self.state, b'Z' | b'X')
+    }
+}
+
 // Field 2 can contain spaces, ')' and non-UTF8 bytes. Field 22 is procStart.
-fn stat(dir: &Path) -> io::Result<Option<(u32, u64)>> {
+fn read_stat(dir: &Path) -> io::Result<Stat> {
     let bytes = fs::read(dir.join("stat"))?;
     let end = bytes
         .iter()
@@ -96,20 +114,75 @@ fn stat(dir: &Path) -> io::Result<Option<(u32, u64)>> {
             .and_then(|s| s.parse::<u64>().ok())
             .ok_or(io::ErrorKind::InvalidData)
     };
-    if matches!(fields.first(), Some(&"Z" | &"X")) {
-        // A dead leader can still have live threads holding session files.
-        return if number(20)? == 1 {
-            Ok(None)
-        } else {
-            Err(io::ErrorKind::InvalidData.into())
-        };
-    }
-    if number(9)? & 0x0020_0000 != 0 {
-        // PF_KTHREAD
+    let state = match fields.first().map(|s| s.as_bytes()) {
+        Some(&[state]) => state,
+        _ => return Err(io::ErrorKind::InvalidData.into()),
+    };
+    Ok(Stat {
+        state,
+        parent: u32::try_from(number(4)?).map_err(|_| io::ErrorKind::InvalidData)?,
+        flags: number(9)?,
+        threads: number(20)?,
+        start: number(22)?,
+    })
+}
+
+fn stat(dir: &Path) -> io::Result<Option<(u32, u64)>> {
+    process_stat(dir, |_| Ok(()))
+}
+
+fn process_stat(
+    dir: &Path,
+    mut exiting: impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<Option<(u32, u64)>> {
+    let leader = read_stat(dir)?;
+    if leader.dead() {
+        if leader.threads != 1 {
+            // A zombie leader's fd directory cannot tell us what its other
+            // threads still have open. PF_EXITING means a thread cannot return
+            // to userspace, but Linux sets it before dropping the fd table.
+            let task = dir.join("task");
+            let threads = thread_names(&task)?;
+            let name = dir.file_name().ok_or(io::ErrorKind::InvalidData)?;
+            if threads.len() as u64 != leader.threads || !threads.contains(name) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            for thread in threads.iter().filter(|thread| *thread != name) {
+                let path = task.join(thread);
+                let status = read_stat(&path)?;
+                if !status.dead() {
+                    if status.flags & PF_EXITING == 0 {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    exiting(&path)?;
+                }
+                let after = read_stat(&path)?;
+                if after.start != status.start || (!after.dead() && after.flags & PF_EXITING == 0) {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+            }
+            if read_stat(dir)? != leader || thread_names(&task)? != threads {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
         return Ok(None);
     }
-    let parent = u32::try_from(number(4)?).map_err(|_| io::ErrorKind::InvalidData)?;
-    Ok(Some((parent, number(22)?)))
+    if leader.flags & PF_KTHREAD != 0 {
+        return Ok(None);
+    }
+    Ok(Some((leader.parent, leader.start)))
+}
+
+fn thread_names(task: &Path) -> io::Result<HashSet<std::ffi::OsString>> {
+    fs::read_dir(task)?
+        .map(|entry| {
+            let name = entry?.file_name();
+            if name.to_str().and_then(|s| s.parse::<u32>().ok()).is_none() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(name)
+        })
+        .collect()
 }
 
 fn identity(dir: &Path, pid: u32, start: u64) -> io::Result<Process> {
@@ -220,11 +293,19 @@ impl OpenFiles {
         Self::scan(Path::new("/proc"))
     }
 
+    pub(crate) fn read_for_write(own_fd: i32) -> io::Result<Self> {
+        Self::scan_with(Path::new("/proc"), Some(own_fd))
+    }
+
     pub(crate) fn contains(&self, file: &fs::Metadata) -> bool {
         self.0.contains(&(file.dev(), file.ino()))
     }
 
     fn scan(root: &Path) -> io::Result<Self> {
+        Self::scan_with(root, None)
+    }
+
+    fn scan_with(root: &Path, own_fd: Option<i32>) -> io::Result<Self> {
         let mut files = Self(HashSet::new());
         let mut saw_self = false;
         for entry in fs::read_dir(root)? {
@@ -238,10 +319,16 @@ impl OpenFiles {
                 if fs::metadata(&dir)?.uid() != rustix::process::geteuid().as_raw() {
                     return Ok(None);
                 }
-                let Some((_, start)) = stat(&dir)? else {
+                let Some((_, start)) =
+                    process_stat(&dir, |thread| files.descriptors(thread, None))?
+                else {
                     return Ok(None);
                 };
-                if let Err(error) = files.descriptors(&dir) {
+                let skip = own_fd.filter(|_| pid == std::process::id());
+                if let Err(error) = files.descriptors(&dir, skip) {
+                    if own_fd.is_some() {
+                        return Err(error);
+                    }
                     // systemd --user and (sd-pam) can hide their descriptors.
                     // Require readable comm and argv[0] and rule out providers
                     // and script runtimes before accepting that exception.
@@ -266,10 +353,14 @@ impl OpenFiles {
             .ok_or(io::ErrorKind::InvalidData.into())
     }
 
-    fn descriptors(&mut self, dir: &Path) -> io::Result<()> {
+    fn descriptors(&mut self, dir: &Path, skip: Option<i32>) -> io::Result<()> {
         let mut result = Ok(());
         for entry in fs::read_dir(dir.join("fd"))? {
-            let path = entry?.path();
+            let entry = entry?;
+            if skip.is_some_and(|fd| entry.file_name() == fd.to_string().as_str()) {
+                continue;
+            }
+            let path = entry.path();
             // Follow the proc link with stat, never open its target. A descriptor
             // can close between readdir and stat. Keep all other observations.
             use rustix::fs::{AtFlags, CWD, StatxFlags, makedev, statx};
@@ -548,18 +639,69 @@ mod tests {
         assert!(scan(root).is_err());
         fs::write(
             dir.join("stat"),
-            "1 (gone) Z 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 2",
+            "1 (gone) Z 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 2 21 900",
         )
         .unwrap();
         assert!(scan(root).is_err());
         fs::write(
             dir.join("stat"),
-            "1 (gone) Z 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 1",
+            "1 (gone) Z 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 1 21 900",
         )
         .unwrap();
         assert!(scan(root).unwrap().is_empty());
         fs::write(dir.join("stat"), "1 (bad) S").unwrap();
         assert!(scan(root).is_err());
+    }
+
+    #[test]
+    fn a_zombie_leader_requires_checks_on_its_exiting_threads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("proc");
+        let pid = std::process::id();
+        fixture(&root, "other", "/bin/other", "other");
+        let dir = root.join(pid.to_string());
+        let task = dir.join("task");
+        fs::create_dir_all(task.join(pid.to_string())).unwrap();
+        let thread = task.join((pid + 1).to_string());
+        let fds = thread.join("fd");
+        fs::create_dir_all(&fds).unwrap();
+        fs::write(dir.join("cmdline"), "").unwrap();
+        fs::write(
+            dir.join("stat"),
+            "1 (exit) Z 4 5 6 7 8 4227084 10 11 12 13 14 15 16 17 18 19 2 21 900",
+        )
+        .unwrap();
+        let status = |flags| {
+            fs::write(
+                thread.join("stat"),
+                format!("2 (exit) R 4 5 6 7 8 {flags} 10 11 12 13 14 15 16 17 18 19 2 21 901"),
+            )
+            .unwrap();
+        };
+        status(4195404);
+        let file = tmp.path().join("held");
+        fs::write(&file, b"held open by the worker").unwrap();
+        let meta = fs::metadata(&file).unwrap();
+        symlink(file, fds.join("3")).unwrap();
+
+        assert!(scan(&root).unwrap().is_empty());
+        assert!(OpenFiles::scan(&root).unwrap().contains(&meta));
+        assert!(
+            OpenFiles::scan_with(&root, Some(3))
+                .unwrap()
+                .contains(&meta)
+        );
+        fs::remove_file(fds.join("3")).unwrap();
+        assert!(!OpenFiles::scan(&root).unwrap().contains(&meta));
+
+        fs::remove_dir(&fds).unwrap();
+        assert!(OpenFiles::scan(&root).is_err());
+        fs::create_dir(&fds).unwrap();
+        status(4195404 & !PF_EXITING);
+        assert!(scan(&root).is_err());
+        assert!(OpenFiles::scan(&root).is_err());
+        fs::remove_dir_all(&thread).unwrap();
+        assert!(OpenFiles::scan(&root).is_err());
     }
 
     #[test]

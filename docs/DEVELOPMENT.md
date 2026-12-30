@@ -104,23 +104,25 @@ For Linux dependency changes compare the output of `cargo tree -e features --tar
 
 For native checks use the [Windows test kit](testing/WINDOWS.md).
 
-Use disposable homes and temporary directories for all tests. Never use real Claude or Codex data, including Claude's per-user temporary directory. For a Linux window check, build first, then run this in Bash from the repository root. Close each window before the next launch. The second launch needs XWayland on a Wayland desktop.
+Use disposable homes and temporary directories for all tests. Never use real Claude or Codex data, including Claude's per-user temporary directory.
 
-```bash
-(
-  set -eu
-  base=$(mktemp -d)
-  trap 'rm -rf -- "$base"' EXIT
-  export HOME="$base/home" CLAUDE_CONFIG_DIR="$base/claude" CODEX_HOME="$base/codex"
-  export CODEX_SQLITE_HOME="$CODEX_HOME" CLAUDE_CODE_TMPDIR="$base/claude-tmp"
-  export TMPDIR="$base/tmp" TEMP="$base/tmp" TMP="$base/tmp"
-  mkdir -p "$HOME" "$CLAUDE_CONFIG_DIR" "$CODEX_HOME" "$CLAUDE_CODE_TMPDIR" "$TMPDIR"
-  env -u DISPLAY target/debug/kleaner
-  env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET target/debug/kleaner
-)
-```
+### Fedora GNOME hand test
 
-Check the title bar, text, search field, clipboard and scaling. Leave delete and archive actions unconfirmed.
+From this checkout run `tests/hand-test-linux.sh`. It builds the branch binary offline and uses rootless Podman, private PIDs and an isolated network namespace. It requires the existing Fedora x86-64 libraries with Mesa software rendering, Bash, Python 3, cached Cargo dependencies and native Codex 0.180.0 and Claude Code 2.1.358 on PATH. It makes no image pull or host package changes. The root filesystem and provider executables are read-only. HOME and temporary storage are fresh tmpfs mounts. The script does not mount any real provider home, account file or project. The only desktop resource forwarded is the selected Wayland socket. No host GPU device, X11 socket or session bus is forwarded.
+
+Close the window or press Ctrl+C in the launching terminal to stop. Run `tests/hand-test-linux.sh --reset` to recreate the fixture. Each invocation starts fresh and closing it discards changes. Use `tests/hand-test-linux.sh --headless` to exercise fixture inventory and plans with no display connection. The local mock only listens inside the container.
+
+Forwarding a Wayland socket gives the container a real client connection to your compositor. A client can display windows and may access clipboard data while focused, or invoke other compositor-advertised interfaces. A read-only socket mount still allows protocol messages. The container runs with SELinux labeling disabled so it can reach the socket. Run only the trusted branch and pinned binaries. Use headless mode when no window is needed.
+
+Check project details, hidden and partial selection, coupled subagents, blocked and verified effects, empty folders, consent, stops and results. After deleting a synthetic session, check that its typed prompt can still be found in the fixture history. After purging Claude-Alpha, check that the fixture prompt under Claude-Settings-only and its last-session reference stay outside the native Purge scope. Claude settings can stay and Codex may update its index and databases through its native command. Try Tab, Space, Enter, Escape, scrolling and the smallest window.
+
+### Deletion review and verification
+
+The UI passes exact selected IDs, visible IDs and explicit project choices to the batch planner. The planner compares native previews with ownership and survivor evidence, orders nested projects and selected consumers before their dependencies, and avoids overlapping native and direct effects. The final confirmation covers the reviewed scope. A retry carries the previous reviewed scope and result in memory, checks current storage and cannot expand the earlier authority.
+
+Single Delete removes reviewed private session files. Codex also runs its native exact-ID command, which owns all changes to its shared stores. Typed prompts and other shared records can stay after Delete. The ordinary suite checks shared files byte for byte against the expected native effects. On pinned Linux, private cleanup includes verified Codex capability markers and Claude task-output and debug links. Empty-folder operations use observed physical directories and empty-only removals.
+
+Claude Code controls all Purge changes to prompt history and account settings. KLeaner checks the native remainder through follow-up previews, exact project settings keys and the batch’s reviewed scope. Root identity, file identity, links, mount boundaries, open processes, shared ownership and scope changes can block effects. The batch reports remaining or unverified effects. Windows supports scoped native Purge, bounded batch retry and empty-folder inspection. Additional private cleanup, empty-folder pruning and restricted memory removal are Linux-only pending native checks.
 
 ### Linux provider runner
 
@@ -130,7 +132,7 @@ With Codex 0.180.0, isolated Linux runs of `delete --force` and `archive` on moc
 
 ### Real provider tests
 
-The ordinary suite uses fixtures. For the 57 container cases on Linux run `tests/providers-linux.sh` from the repository root. To select a case, append its exact name, for example `linux::codex_busy`. The helper test `common::process::invoke` is internal. Running the real tests directly on the host fails the isolation check.
+The ordinary suite uses fixtures. For the isolated provider cases on Linux run `tests/providers-linux.sh` from the repository root. To select a case, append its exact name, for example `linux::codex_busy`. The helper test `common::process::invoke` is internal. `kit::seed_and_check` is run by the hand-test script. Running the real tests directly on the host fails the isolation check.
 
 The script targets x86-64 Linux with glibc libraries under `/lib64` (tested on Fedora 45). It needs rootless Podman with CPU limits, Python 3, Bash, the Cargo dependencies cached locally and both native programs on PATH. It resolves the supported npm Codex launcher to its native binary. It builds offline and assembles a minimal temporary root filesystem from Bash and local libraries. No image pull or login is needed.
 

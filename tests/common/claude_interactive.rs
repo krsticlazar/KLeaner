@@ -24,7 +24,7 @@ const DIALOGS: [&str; 2] = ["Yes,Itrustthisfolder", "DoyouwanttousethisAPIkey?"]
 
 /// Answers the first-run screens in advance, in the sandbox only.
 fn seed_config(sandbox: &Sandbox, folders: [&Path; 2]) {
-    let trusted: Vec<_> = folders
+    let trusted: std::collections::BTreeSet<_> = folders
         .iter()
         .flat_map(|folder| {
             let native = folder.to_str().unwrap().to_owned();
@@ -40,7 +40,7 @@ fn seed_config(sandbox: &Sandbox, folders: [&Path; 2]) {
         sandbox.root().join("claude/.claude.json"),
         format!(
             r#"{{"hasCompletedOnboarding":true,"theme":"dark","customApiKeyResponses":{{"approved":["mock-key"],"rejected":[]}},"projects":{{{}}}}}"#,
-            trusted.join(",")
+            trusted.into_iter().collect::<Vec<_>>().join(",")
         ),
     )
     .unwrap();
@@ -546,6 +546,78 @@ fn delete_interactive_session(shell: bool) {
     );
 }
 
+/// Exercises the exact history and settings produced by the pinned interactive provider.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "pinned Claude Code in the disposable provider container"]
+fn claude_executor_keeps_interactive_history_and_settings() {
+    use super::executor::{self, Driver, Mode};
+    use serde_json::Value;
+    let sandbox = Sandbox::new().unwrap();
+    crate::pinned_provider_version(&sandbox, "claude", "2.1.358 (Claude Code)");
+    let root = sandbox.root();
+    let [target, other] = ["target", "other"].map(|name| root.join("project").join(name));
+    for folder in [&target, &other] {
+        fs::create_dir(folder).unwrap();
+    }
+    seed_config(&sandbox, [&target, &other]);
+    let (mock, _) = scripted_mock([
+        ("history-target".into(), Vec::new()),
+        ("history-survivor".into(), Vec::new()),
+        ("unused".into(), Vec::new()),
+    ]);
+    let url = mock.url();
+    let before = snapshot(root).unwrap();
+    interactive(&sandbox, &other, &url, &[], "history-survivor", false);
+    let middle = snapshot(root).unwrap();
+    let survivor = new_session("survivor", root, &before, &middle);
+    interactive(&sandbox, &target, &url, &[], "history-target", false);
+    let after = snapshot(root).unwrap();
+    let session = new_session("target", root, &middle, &after);
+
+    let history = root.join("claude/history.jsonl");
+    let bytes = fs::read(&history).unwrap();
+    let has_target = bytes.split_inclusive(|&byte| byte == b'\n').any(|line| {
+        let row: Value = serde_json::from_slice(line).unwrap();
+        row["sessionId"] == session.id
+    });
+    assert!(has_target);
+    let config = root.join("claude/.claude.json");
+    let config_before = fs::read(&config).unwrap();
+    let settings: Value = serde_json::from_slice(&config_before).unwrap();
+    let key = target.to_str().unwrap();
+    assert_eq!(settings["projects"][key]["lastSessionId"], session.id);
+    let transcript = fs::read(root.join(survivor.transcript())).unwrap();
+    let debug = root.join("claude/debug");
+    assert_eq!(
+        fs::read_link(debug.join("latest")).unwrap(),
+        debug.join(format!("{}.txt", session.id))
+    );
+
+    let env = crate::claude_env(&url);
+    let answer = executor::run(
+        &sandbox,
+        Driver::Executor,
+        "claude",
+        &[&session.id],
+        Mode::Execute,
+        &env,
+    );
+    answer.assert_deleted(1);
+    assert_eq!(fs::read(history).unwrap(), bytes);
+    assert_eq!(fs::read(config).unwrap(), config_before);
+    assert_eq!(
+        fs::read(root.join(survivor.transcript())).unwrap(),
+        transcript
+    );
+    assert!(!root.join(session.transcript()).exists());
+    assert!(
+        fs::symlink_metadata(debug.join("latest"))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    );
+    assert!(!root.join(session.transcript().parent().unwrap()).exists());
+}
+
 /// An interactive Claude Code is killed while it waits for an answer. KLeaner deletes its session.
 #[test]
 #[ignore]
@@ -619,7 +691,7 @@ fn claude_executor_deletes_a_crashed_interactive_session() {
     print_diff("crash A", &files, &killed);
     let a = new_session("A", root, &files, &killed);
     print_end(&root.join(a.transcript()));
-    let after = execute_delete(&sandbox, &url, &a, [&b, &b]);
+    let after = execute_delete(&sandbox, &url, &a, [&b, &b], false);
     for needle in [&a.id, &crashed] {
         print_list(
             &format!("paths that mention {needle} after the delete"),
@@ -666,4 +738,201 @@ fn claude_executor_deletes_a_crashed_interactive_session() {
             .all(|entry| unknown.contains(entry) && files.get(&entry.0) == killed.get(&entry.0))
     );
     crate::assert_isolated(&sandbox, &files, &[&a.id]);
+}
+
+/// E1, E5 and E7. Native purge filters prompts by path and can leave executable hook output.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "pinned Claude Code in the disposable provider container"]
+fn claude_purge_path_filter_and_hook_leftovers() {
+    use super::claude_purge::{run_purge, settled};
+    use serde_json::{Value, json};
+
+    let sandbox = crate::provider_sandbox();
+    crate::pinned_provider_version(&sandbox, "claude", "2.1.358 (Claude Code)");
+    let root = sandbox.root();
+    let home = root.join("claude");
+    let target = root.join("project/app");
+    let neighbour = root.join("project/app-other");
+    fs::create_dir_all(&target).unwrap();
+    fs::create_dir_all(&neighbour).unwrap();
+    fs::write(target.join("keep.txt"), "project file").unwrap();
+    seed_config(&sandbox, [&target, &neighbour]);
+    let mock = mock::Mock::start().unwrap();
+    let url = mock.url();
+
+    let before = settled(root);
+    let print = claude(&sandbox, &neighbour, &url, &[], "Print mode neighbour");
+    assert!(print.status.success());
+    let after = settled(root);
+    let control = new_session("control", root, &before, &after);
+
+    let settings = home.join("settings.json");
+    fs::write(
+        &settings,
+        json!({"hooks":{"SessionStart":[{"hooks":[{"type":"command",
+            "command":"echo 'export KLEANER_FIXTURE=1' >> \"$CLAUDE_ENV_FILE\""
+        }]}]}})
+        .to_string(),
+    )
+    .unwrap();
+    let mut sessions = Vec::new();
+    let mut previous = after;
+    for prompt in ["First typed fixture", "Second typed fixture"] {
+        interactive(&sandbox, &target, &url, &[], prompt, false);
+        let now = settled(root);
+        let session = new_session("target", root, &previous, &now);
+        let history = fs::read_to_string(home.join("history.jsonl")).unwrap();
+        let found = history
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|row| row["sessionId"] == session.id)
+            .unwrap();
+        assert_eq!(found["display"], prompt);
+        assert_eq!(found["project"], target.to_str().unwrap());
+        assert!(found["timestamp"].is_number() && found["pastedContents"].is_object());
+        let script = home
+            .join("session-env")
+            .join(&session.id)
+            .join("sessionstart-hook-0.sh");
+        assert_eq!(
+            fs::read_to_string(&script).unwrap(),
+            "export KLEANER_FIXTURE=1\n"
+        );
+        sessions.push((session, script));
+        previous = now;
+    }
+    let id = &sessions[1].0.id;
+    let debug = home.join("debug").join(format!("{id}.txt"));
+    let latest = home.join("debug/latest");
+    assert_eq!(fs::read_link(&latest).unwrap(), debug);
+    let config = home.join(".claude.json");
+    let target_key = target.to_str().unwrap();
+    let child = target.join("child");
+    let child_key = child.to_str().unwrap();
+    let other_key = neighbour.to_str().unwrap();
+    let mut settings: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    assert_eq!(settings["projects"][target_key]["lastSessionId"], *id);
+    settings["projects"][child_key] = json!({"fixture":"child settings"});
+    let other_settings = settings["projects"][other_key].clone();
+    fs::write(&config, settings.to_string()).unwrap();
+    let history = home.join("history.jsonl");
+    let original = fs::read_to_string(&history).unwrap();
+    let mut real_prompts = 0;
+    let mut keep_real = String::new();
+    for line in original.split_inclusive('\n') {
+        let row: Value = serde_json::from_str(line).unwrap();
+        if row["project"] == target_key {
+            real_prompts += 1;
+        } else {
+            assert_eq!(row["project"], other_key);
+            keep_real.push_str(line);
+        }
+    }
+    assert!(real_prompts >= 2);
+    let line = |label, project: &str, session: Option<&str>| {
+        let mut row = json!({"display":label,"project":project,"timestamp":1,"pastedContents":{}});
+        if let Some(session) = session {
+            row["sessionId"] = json!(session);
+        }
+        format!("{row}\n")
+    };
+    let case = target.with_file_name("APP");
+    let keep = [
+        line("case variant", case.to_str().unwrap(), Some(id)),
+        line("similarly prefixed sibling", other_key, Some(&control.id)),
+        line("same ID elsewhere", other_key, Some(id)),
+    ]
+    .concat();
+    let remove = [
+        line("target", target_key, Some(id)),
+        line("child", child_key, Some(&control.id)),
+        line("no ID", target_key, None),
+        line("another ID", target_key, Some(&control.id)),
+    ]
+    .concat();
+    fs::write(&history, format!("{original}{remove}{keep}")).unwrap();
+
+    let memory = root
+        .join(sessions[1].0.transcript())
+        .with_file_name("memory");
+    fs::create_dir_all(&memory).unwrap();
+    fs::write(memory.join("MEMORY.md"), "disposable memory").unwrap();
+    let keeps = [
+        root.join("temp")
+            .join(crate::claude::tests::temp_name())
+            .join("fixture")
+            .join(id)
+            .join("sample"),
+        home.join("uploads").join(id).join("sample"),
+        home.join("image-cache").join(id).join("sample"),
+        home.join("dev-mods").join(id).join("sample"),
+        home.join("plugins/store/fixture"),
+        home.join("backups/.claude.json.backup.fixture"),
+    ];
+    for path in &keeps {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, id).unwrap();
+    }
+    let before = settled(root);
+    for mode in ["--dry-run", "--yes"] {
+        let output = run_purge(&sandbox, target_key, mode, &url);
+        assert!(output.status.success());
+        assert!(
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .contains(&format!("{} prompt(s)", real_prompts + 4))
+        );
+    }
+    assert_eq!(fs::read_to_string(&history).unwrap(), keep_real + &keep);
+    let settings: Value = serde_json::from_slice(&fs::read(config).unwrap()).unwrap();
+    assert!(settings["projects"].get(target_key).is_none());
+    assert_eq!(
+        settings["projects"][child_key],
+        json!({"fixture":"child settings"})
+    );
+    assert_eq!(settings["projects"][other_key], other_settings);
+    assert!(!debug.exists() && !memory.exists());
+    assert_eq!(fs::read_link(&latest).unwrap(), debug);
+    for (session, script) in &sessions {
+        assert!(!root.join(session.transcript()).exists());
+        assert_eq!(
+            fs::read_to_string(script).unwrap(),
+            "export KLEANER_FIXTURE=1\n"
+        );
+    }
+    for path in &keeps {
+        assert_eq!(fs::read_to_string(path).unwrap(), *id);
+    }
+    let after = settled(root);
+    let markers = diff(&before, &after)
+        .added
+        .into_iter()
+        .filter(|path| path.parent() == Some(Path::new("claude/state/deleted-transcripts")))
+        .collect::<Vec<_>>();
+    assert_eq!(markers.len(), 4);
+    assert!(
+        markers
+            .iter()
+            .all(|path| fs::metadata(root.join(path)).unwrap().len() == 0)
+    );
+    assert_eq!(before[&control.transcript()], after[&control.transcript()]);
+    assert_eq!(
+        fs::read_to_string(target.join("keep.txt")).unwrap(),
+        "project file"
+    );
+    assert_eq!(
+        run_purge(&sandbox, target_key, "--dry-run", &url)
+            .status
+            .code(),
+        Some(1)
+    );
+    let output = claude(
+        &sandbox,
+        &neighbour,
+        &url,
+        &["--resume", &control.id],
+        "Continue",
+    );
+    assert!(output.status.success());
 }

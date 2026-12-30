@@ -33,6 +33,7 @@ pub enum Mode {
     /// Only makes the plan.
     Preview,
     Execute,
+    Batch,
     /// Executes a plan to archive, or to bring back from the archive.
     Archive,
     Unarchive,
@@ -96,6 +97,7 @@ pub fn run(
         "provider": provider,
         "targets": targets,
         "preview": mode == Mode::Preview,
+        "batch": mode == Mode::Batch,
         "wait": mode == Mode::Wait,
         "archive": match mode {
             Mode::Archive => Some(true),
@@ -229,9 +231,32 @@ fn executor_process() {
             None => Request::Delete(&targets),
         }
     };
-    let plan = plan::plan(&data, program.version, &request_for_plan, &check_paths);
+    let access = Access {
+        env: &lookup,
+        processes: &processes,
+        find: &find,
+        folder: &folder,
+        timeout,
+        proceed: &|_| true,
+    };
+    let plan = if request["batch"] == true {
+        execute::preview_batch(
+            &plan::batch::Selection {
+                selected: targets.clone(),
+                visible: targets.iter().cloned().collect(),
+                ..Default::default()
+            },
+            &access,
+        )
+    } else {
+        plan::plan(&data, program.version, &request_for_plan, &check_paths)
+    };
     println!("{plan:#?}");
-    let blocked: Vec<_> = plan.blocked.iter().map(|b| b.reasons.join("; ")).collect();
+    let blocked: Vec<_> = plan
+        .blocked
+        .iter()
+        .map(|b| plan::explain_blocks(&b.reasons))
+        .collect();
 
     if request["wait"] == true {
         fs::write(root.join(PLANNED_FILE), "").unwrap();
@@ -245,23 +270,15 @@ fn executor_process() {
         }
     }
     let (mut results, mut left) = (Vec::new(), Vec::new());
-    let accepted = [
-        Acknowledgement::NewerVersion,
-        Acknowledgement::ProjectPurge,
-        Acknowledgement::MemoryUnchecked,
-    ];
+    let accepted = [Acknowledgement::NewerVersion, Acknowledgement::ProjectPurge];
     if request["preview"] != true
         && let Some(plan) = plan.confirm(&accepted)
     {
-        let access = Access {
-            env: &lookup,
-            processes: &processes,
-            find: &find,
-            folder: &folder,
-            timeout,
-            proceed: &|_| true,
+        let found = if request["batch"] == true {
+            execute::execute_batch(plan, &access, cache).results
+        } else {
+            execute::execute(plan, &access, cache)
         };
-        let found = execute::execute(plan, &access, cache);
         println!("{:#?}", found);
         if !request["archive"].is_null() {
             assert!(found.iter().all(|r| r.reclaimed() == Some(0)));
@@ -269,12 +286,17 @@ fn executor_process() {
         if project.is_absolute() {
             // The last dry run was understood.
             let mut leftovers = found.iter().flat_map(|r| &r.leftovers);
-            assert!(!leftovers.any(|line| line.contains("not checked")));
+            assert!(!leftovers.any(|line| line.to_string().contains("not checked")));
         }
         for result in found {
-            left.extend(result.leftovers);
+            left.extend(
+                result
+                    .leftovers
+                    .into_iter()
+                    .map(|effect| effect.to_string()),
+            );
             let status = format!("{:?}", result.status);
-            results.push([result.item, status, result.reason]);
+            results.push([result.subject.to_string(), status, result.reason]);
         }
     }
     let accept = plan.acknowledgements.iter().map(|a| format!("{a:?}"));

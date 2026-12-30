@@ -1,3 +1,7 @@
+use super::{Identity, refused};
+use rustix::fs::{AtFlags, CWD, Mode, OFlags, StatxFlags, openat, statx};
+use std::fs::File;
+use std::os::unix::fs::MetadataExt;
 use std::{
     ffi::OsString,
     fs, io,
@@ -102,6 +106,107 @@ fn mount_point(mut raw: &[u8]) -> Option<PathBuf> {
     Some(PathBuf::from(OsString::from_vec(bytes)))
 }
 
+pub(crate) fn physical(file: &File) -> io::Result<Identity> {
+    let metadata = file.metadata()?;
+    let stat = statx(file, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)?;
+    if stat.stx_mask & StatxFlags::MNT_ID.bits() == 0 {
+        return Err(refused("the mount identity is unknown"));
+    }
+    Ok(Identity {
+        device: metadata.dev(),
+        file: metadata.ino().into(),
+        mount: stat.stx_mnt_id,
+    })
+}
+
+pub fn checked_directory(root: &Path, path: &Path) -> io::Result<(File, Identity)> {
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| refused("outside the root"))?;
+    if !on_local_drive(root) {
+        return Err(refused("the storage root is not on a verified local path"));
+    }
+    let mounts = fs::read("/proc/self/mountinfo")?;
+    if !local_mounts(path, &mounts) {
+        return Err(refused("the storage path is not local"));
+    }
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let mut dir = File::from(openat(CWD, "/", flags, Mode::empty())?);
+    for component in root.components().skip(1) {
+        dir = File::from(openat(&dir, component.as_os_str(), flags, Mode::empty())?);
+    }
+    let mut identity = physical(&dir)?;
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return Err(refused("unexpected storage path"));
+        };
+        dir = File::from(rustix::fs::openat2(
+            &dir,
+            name,
+            flags,
+            Mode::empty(),
+            rustix::fs::ResolveFlags::NO_SYMLINKS | rustix::fs::ResolveFlags::NO_XDEV,
+        )?);
+        let next = physical(&dir)?;
+        if (next.device, next.mount) != (identity.device, identity.mount) {
+            return Err(refused("the path crosses a mount boundary inside storage"));
+        }
+        identity = next;
+    }
+    Ok((dir, identity))
+}
+
+pub fn checked_file(root: &Path, path: &Path) -> io::Result<(File, Identity)> {
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| refused("outside the root"))?;
+    if super::is_secret(relative) {
+        return Err(refused("credentials are never opened"));
+    }
+    let parent = path.parent().ok_or_else(|| refused("missing parent"))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| refused("missing file name"))?;
+    // Validate the leaf as text before looking at it, too.
+    if !local_mounts(path, &fs::read("/proc/self/mountinfo")?) {
+        return Err(refused("the storage path is not local"));
+    }
+    let (dir, identity) = checked_directory(root, parent)?;
+    checked_file_at(&dir, identity, name)
+}
+
+pub(crate) fn checked_file_at(
+    dir: &File,
+    directory: Identity,
+    name: &std::ffi::OsStr,
+) -> io::Result<(File, Identity)> {
+    use std::os::fd::AsRawFd;
+    // Pin the leaf without opening its contents. A FIFO, device, link or mount cannot
+    // turn into the file this call opens, even if another process replaces the name.
+    let pinned = File::from(rustix::fs::openat2(
+        dir,
+        name,
+        OFlags::PATH | OFlags::CLOEXEC,
+        Mode::empty(),
+        rustix::fs::ResolveFlags::BENEATH
+            | rustix::fs::ResolveFlags::NO_SYMLINKS
+            | rustix::fs::ResolveFlags::NO_XDEV,
+    )?);
+    let identity = physical(&pinned)?;
+    let metadata = pinned.metadata()?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(refused("the file is not regular or has another hard link"));
+    }
+    if (identity.device, identity.mount) != (directory.device, directory.mount) {
+        return Err(refused("the file crosses a mount boundary inside storage"));
+    }
+    let file = File::open(format!("/proc/self/fd/{}", pinned.as_raw_fd()))?;
+    if file.metadata()?.nlink() != 1 {
+        return Err(refused("the file was unlinked or has another hard link"));
+    }
+    Ok((file, identity))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,6 +236,19 @@ mod tests {
             "/unknown/x",
         ] {
             assert!(!local_mounts(Path::new(path), mounts), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_local_mount_can_be_a_root_but_cannot_be_crossed_inside_storage() {
+        let root = Path::new("/");
+        let (_, filesystem) = checked_directory(root, root).unwrap();
+        for path in [Path::new("/tmp"), Path::new("/home")] {
+            if let Ok((_, mounted)) = checked_directory(path, path)
+                && mounted.mount != filesystem.mount
+            {
+                assert!(checked_directory(root, path).is_err());
+            }
         }
     }
 

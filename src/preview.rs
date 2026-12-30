@@ -95,13 +95,38 @@ fn describe(plan: &Plan, _program: Option<Program>) -> String {
         let needed = match acknowledgement {
             Acknowledgement::NewerVersion => "the newer version",
             Acknowledgement::ProjectPurge => "that a purge removes more than sessions",
-            Acknowledgement::MemoryUnchecked => "that a Git worktree may still use the memory",
         };
         line(format!("must be accepted: {needed}"));
     }
+    if let Some(batch) = &plan.batch {
+        if plan.large_batch() {
+            line("must be accepted: the size of the batch".into());
+        }
+        for project in &batch.projects {
+            line(format!(
+                "project {}: {} selected of {}, {} hidden, {} additional, {} dependent, {} bytes",
+                project.path.display(),
+                project.selected.len(),
+                project.total.len(),
+                project.hidden.len(),
+                project.additional.len(),
+                project.dependencies.len(),
+                project.bytes
+            ));
+            for path in &project.storage {
+                line(format!("  storage: {}", path.display()));
+            }
+            if let Some(count) = project.prompt_count {
+                line(format!("  reviewed prompt records: {count}"));
+            }
+            for reason in &project.native_blocks {
+                line(format!("  native purge: {}", reason.detail));
+            }
+        }
+    }
     for operation in &plan.operations {
         line(String::new());
-        line(format!("operation: {}", operation.sessions[0].id));
+        line(format!("operation: {}", operation.subject));
         for session in &operation.sessions {
             let role = match session.role {
                 Role::Session => "session",
@@ -114,6 +139,14 @@ fn describe(plan: &Plan, _program: Option<Program>) -> String {
             line(format!("  {role}: {id}, {size} bytes, project {project}"));
         }
         match &operation.method {
+            #[cfg(target_os = "linux")]
+            Method::PruneStorage | Method::RestrictedMemory => {
+                line("  Remove only the reviewed storage entries".into())
+            }
+            #[cfg(target_os = "linux")]
+            Method::FinishReviewed => {
+                line("  Finish the reviewed cleanup for deleted sessions".into())
+            }
             Method::DeleteFiles => {
                 line("  KLeaner deletes these files, then the empty folders".into());
             }
@@ -135,14 +168,38 @@ fn describe(plan: &Plan, _program: Option<Program>) -> String {
         for folder in &operation.folders {
             line(format!("  folder: {}", folder.path.display()));
         }
+        if let Some(deferred) = &operation.deferred_results {
+            for path in deferred
+                .files
+                .iter()
+                .map(|file| &file.file.path)
+                .chain(deferred.folders.iter().map(|folder| &folder.path))
+            {
+                line(format!(
+                    "  after selected consumers are gone: {}",
+                    path.display()
+                ));
+            }
+        }
+        #[cfg(target_os = "linux")]
+        for entry in &operation.claude_cleanup {
+            line(format!("  exact cleanup: {}", entry.path.display()));
+        }
         line(format!("  memory: {}", operation.memory));
         for change in &operation.shared_changes {
             line(format!("  also: {change}"));
         }
         for kept in &operation.kept {
+            if operation
+                .deferred_results
+                .as_ref()
+                .is_some_and(|d| d.includes_folder(&kept.path))
+            {
+                continue;
+            }
             line(format!("  kept: {}, {}", kept.path.display(), kept.reason));
         }
-        for leftover in &operation.leftovers {
+        for leftover in &operation.exclusions {
             line(format!("  leftover: {leftover}"));
         }
         line(format!("  space: {} bytes", operation.reclaimed));
@@ -151,8 +208,8 @@ fn describe(plan: &Plan, _program: Option<Program>) -> String {
     for blocked in &plan.blocked {
         line(format!(
             "blocked: {}: {}",
-            blocked.item,
-            blocked.reasons.join("; ")
+            blocked.subject,
+            crate::plan::explain_blocks(&blocked.reasons)
         ));
     }
     line(format!(

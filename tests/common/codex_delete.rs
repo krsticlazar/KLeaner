@@ -606,7 +606,7 @@ impl Lab {
 
     fn report(&self, command: &str, affected: &[usize], before: &State, after: &State) {
         self.show(command, affected, before, after);
-        self.check(command, affected, before, after);
+        self.check(command, affected, before, after, false);
     }
 
     fn show(&self, command: &str, affected: &[usize], before: &State, after: &State) {
@@ -670,7 +670,14 @@ impl Lab {
     }
 
     /// Fails on every change that is not known to belong to `command`.
-    fn check(&self, command: &str, affected: &[usize], before: &State, after: &State) {
+    fn check(
+        &self,
+        command: &str,
+        affected: &[usize],
+        before: &State,
+        after: &State,
+        remove_markers: bool,
+    ) {
         let ids: Vec<_> = affected
             .iter()
             .map(|&n| self.sessions[n].id.as_str())
@@ -683,7 +690,16 @@ impl Lab {
         ]
         .into_iter()
         .flat_map(|(kind, paths)| paths.into_iter().map(move |path| (kind, path)))
-        .filter(|(kind, path)| !expected(command, kind, path, &ids))
+        .filter(|(kind, path)| {
+            let removed_marker = remove_markers
+                && *kind == "removed"
+                && path
+                    .strip_prefix("codex/tui-thread-reference-capabilities")
+                    .ok()
+                    .and_then(Path::to_str)
+                    .is_some_and(|name| ids.contains(&name));
+            !removed_marker && !expected(command, kind, path, &ids)
+        })
         .collect();
         assert!(unexpected.is_empty(), "{command}: {unexpected:?}");
         let others = |state: &State| {
@@ -791,9 +807,19 @@ impl Lab {
     /// Selects `sessions` in KLeaner and requires exactly `affected` to be gone.
     fn execute(&self, sessions: &[usize], affected: &[usize]) {
         let before = self.state();
+        let path = self.sandbox.root().join("codex/history.jsonl");
+        let history = fs::read(&path).ok();
         let answer = self.executor(Mode::Execute, sessions);
         let after = self.state();
-        self.report("delete", affected, &before, &after);
+        self.show("delete", affected, &before, &after);
+        self.check(
+            "delete",
+            affected,
+            &before,
+            &after,
+            cfg!(target_os = "linux"),
+        );
+        assert_eq!(fs::read(path).ok(), history, "prompt history bytes");
         answer.assert_deleted(sessions.len());
         for &n in affected {
             self.assert_gone(n, &before, &after);
@@ -951,6 +977,55 @@ fn codex_delete_with_custom_sqlite_home() {
     lab.assert_resumes(B);
     lab.assert_resumes(C);
     lab.finish();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "pinned Codex in a disposable provider container"]
+fn codex_executor_keeps_native_delete_with_optional_storage_errors() {
+    for malformed_index in [true, false] {
+        let mut lab = Lab::new(trust, |_| None);
+        lab.create("target", "one", &[]);
+        lab.create("survivor", "one", &[]);
+        let root = lab.sandbox.root();
+        let index = root.join("codex/session_index.jsonl");
+        let survivor = &lab.sessions[B].id;
+        let line =
+            serde_json::json!({"id":survivor,"thread_name":"survivor","updated_at":"2026-12-30"})
+                .to_string();
+        let extra = root.join("sqlite/turn_metadata_1.sqlite");
+        if malformed_index {
+            fs::write(&index, format!("{line}\nnot valid json\n")).unwrap();
+        } else {
+            let db = rusqlite::Connection::open(&extra).unwrap();
+            db.execute_batch("CREATE TABLE fixture_extra(value TEXT); INSERT INTO fixture_extra VALUES('survives')").unwrap();
+        }
+        let before = lab.state();
+        let answer = lab.executor(Mode::Execute, &[A]);
+        answer.assert_deleted(1);
+        let after = lab.state();
+        lab.assert_gone(A, &before, &after);
+        lab.assert_untouched(B, &[A], &before, &after);
+        if malformed_index {
+            assert!(
+                fs::read_to_string(&index)
+                    .unwrap()
+                    .lines()
+                    .any(|row| row == line)
+            );
+        } else {
+            let count: i64 = rusqlite::Connection::open(&extra)
+                .unwrap()
+                .query_row(
+                    "SELECT count(*) FROM fixture_extra WHERE value='survives'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1);
+        }
+        lab.finish();
+    }
 }
 
 /// C's project folder is gone. KLeaner deletes C; D, from the same folder, stays.
@@ -1154,6 +1229,17 @@ fn codex_executor_deletes_an_archived_session() {
 #[test]
 #[ignore]
 fn codex_executor_skips_a_locked_session() {
+    delete_with_another_locked_session(false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore]
+fn codex_executor_deletes_when_another_session_is_open_before_preview() {
+    delete_with_another_locked_session(true);
+}
+
+fn delete_with_another_locked_session(open_before_preview: bool) {
     let held = Arc::new(AtomicBool::new(false));
     let holding = Arc::clone(&held);
     let mut lab = Lab::new(
@@ -1171,10 +1257,19 @@ fn codex_executor_skips_a_locked_session() {
     let before = lab.state();
     let answer = thread::scope(|scope| {
         let pause = || thread::sleep(Duration::from_millis(50));
-        let executor = scope.spawn(|| lab.executor(Mode::Wait, &[A, B]));
-        while !executor::is_planned(&lab.sandbox) {
-            assert!(!executor.is_finished(), "the executor made no plan");
-            pause();
+        let start_preview = || scope.spawn(|| lab.executor(Mode::Wait, &[A, B]));
+        let await_preview = |executor: &std::thread::ScopedJoinHandle<'_, Answer>| {
+            while !executor.is_finished() && !executor::is_planned(&lab.sandbox) {
+                pause();
+            }
+            assert!(
+                executor::is_planned(&lab.sandbox),
+                "the executor made no plan"
+            );
+        };
+        let mut executor = (!open_before_preview).then(start_preview);
+        if let Some(executor) = &executor {
+            await_preview(executor);
         }
         #[cfg(windows)]
         let run = scope.spawn(|| lab.resume(A, "Hold the session."));
@@ -1207,17 +1302,25 @@ fn codex_executor_skips_a_locked_session() {
             assert!(!run.is_finished(), "the session never reached the mock");
             pause();
         }
+        let executor = executor.take().unwrap_or_else(start_preview);
+        await_preview(&executor);
         executor::go(&lab.sandbox);
         assert_answered(&run.join().unwrap());
         executor.join().unwrap()
     });
     let after = lab.state();
     lab.show("delete", &[B], &before, &after);
-    let [[_, first, reason], [_, second, _]] = answer.results.as_slice() else {
-        panic!("expected two results: {answer:?}");
+    assert_eq!(answer.results.len(), 2, "{answer:?}");
+    let status = |n: usize| {
+        answer
+            .results
+            .iter()
+            .find(|[subject, _, _]| *subject == lab.sessions[n].id)
+            .unwrap()
     };
-    assert_eq!([first, second], ["Skipped", "Deleted"], "{answer:?}");
-    assert!(reason.contains("it is open"), "{reason}");
+    assert_eq!(status(A)[1], "Skipped", "{answer:?}");
+    assert!(status(A)[2].contains("it is open"), "{answer:?}");
+    assert_eq!(status(B)[1], "Deleted", "{answer:?}");
     assert!(!rollouts(&after.files, &lab.sessions[A].id).is_empty());
     lab.assert_gone(B, &before, &after);
     lab.assert_resumes(A);
@@ -1552,9 +1655,51 @@ fn codex_interactive_session_delete() {
     // Interactive leftovers are new ground, so record everything before a check can fail.
     lab.assert_resumes(B);
     assert!(output.status.success());
-    lab.check("delete", &[A], &before, &after);
+    lab.check("delete", &[A], &before, &after, false);
     lab.assert_gone(A, &before, &after);
     lab.follow_leftovers(&[A], &after);
+    lab.finish();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "pinned Codex in the disposable provider container"]
+fn codex_executor_keeps_interactive_history_and_removes_marker() {
+    let mut lab = Lab::new(trust, |_| None);
+    crate::pinned_provider_version(&lab.sandbox, "codex", "codex-cli 0.180.0");
+    for label in ["target", "survivor"] {
+        lab.record(label, "one", |lab, folder, prompt| {
+            lab.terminal(folder, &[prompt])
+        });
+    }
+    let root = lab.sandbox.root().join("codex");
+    let target = &lab.sessions[A].id;
+    let other = &lab.sessions[B].id;
+    let history_path = root.join("history.jsonl");
+    let history = fs::read(&history_path).unwrap();
+    let index_path = root.join("session_index.jsonl");
+    let index = fs::read(&index_path).unwrap();
+    let mut has_target = false;
+    let surviving_index: Vec<u8> = index
+        .split_inclusive(|&byte| byte == b'\n')
+        .filter(|line| {
+            let row: serde_json::Value = serde_json::from_slice(line).unwrap();
+            let selected = row["id"] == target.as_str();
+            has_target |= selected;
+            !selected
+        })
+        .flatten()
+        .copied()
+        .collect();
+    assert!(has_target && !surviving_index.is_empty());
+    let markers = root.join("tui-thread-reference-capabilities");
+    assert!(markers.join(target).exists() && markers.join(other).exists());
+    lab.executor(Mode::Execute, &[A]).assert_deleted(1);
+    assert_eq!(fs::read(history_path).unwrap(), history);
+    assert_eq!(fs::read(index_path).unwrap(), surviving_index);
+    assert!(!markers.join(target).exists());
+    assert_eq!(fs::read(markers.join(other)).unwrap(), b"");
+    lab.assert_resumes(B);
     lab.finish();
 }
 
@@ -1779,5 +1924,415 @@ fn codex_delete_while_a_server_runs() {
         lab.assert_gone(A, &before, &after);
     }
     lab.assert_resumes(B);
+    lab.finish();
+}
+
+/// Codex writes both the rollouts and the database rows. No fabricated relationships.
+fn internal_session(guardian: bool) -> Lab {
+    let first = AtomicBool::new(true);
+    let mut lab = Lab::new(
+        |_| String::new(),
+        move |_| {
+            // Trigger automatic review once. The mock's plain text response to the guardian
+            // is not an approval, but Codex still persists the guardian session.
+            if guardian && first.swap(false, Ordering::Relaxed) {
+                Some(mock::function_call(
+                    "call_probe",
+                    "",
+                    "exec_command",
+                    r#"{"cmd":"echo probe","sandbox_permissions":"require_escalated","justification":"Print a test marker?"}"#,
+                ))
+            } else {
+                None
+            }
+        },
+    );
+    let folder = lab.sandbox.root().join("project/one");
+    let (args, kind) = if guardian {
+        (
+            vec![
+                "-c",
+                "approval_policy=\"on-request\"",
+                "--approvals-reviewer",
+                "auto_review",
+                "Print a marker",
+            ],
+            serde_json::json!({"other":"guardian"}),
+        )
+    } else {
+        (
+            vec!["review", "Review this synthetic folder"],
+            serde_json::json!("review"),
+        )
+    };
+    assert_answered(&lab.exec(&folder, &args));
+    let files = snapshot(lab.sandbox.root()).unwrap();
+    let mut headers = Vec::new();
+    for path in files
+        .keys()
+        .filter(|p| p.starts_with("codex/sessions") && p.extension().is_some_and(|e| e == "jsonl"))
+    {
+        let text = lab.read(path);
+        let row: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        headers.push(row["payload"].clone());
+    }
+    assert_eq!(headers.len(), 2);
+    let parent = headers.iter().find(|h| h["source"] == "exec").unwrap();
+    let child = headers
+        .iter()
+        .find(|h| h["source"]["subagent"] == kind)
+        .unwrap();
+    assert_eq!(child["parent_thread_id"], parent["id"]);
+    for header in [parent, child] {
+        let id = header["id"].as_str().unwrap().to_owned();
+        lab.add(
+            &header["source"].to_string(),
+            id.clone(),
+            id,
+            folder.clone(),
+        );
+    }
+    assert!(
+        !lab.state().rows[B]
+            .keys()
+            .any(|table| table.ends_with(": thread_spawn_edges"))
+    );
+    lab
+}
+
+#[test]
+#[ignore]
+fn codex_executor_deletes_internal_subagents() {
+    for guardian in [false, true] {
+        let lab = internal_session(guardian);
+        lab.execute(&[A], &[A, B]);
+        assert!(lab.state().rows.iter().all(Rows::is_empty));
+        lab.finish();
+
+        // Codex alone removes shared guardian feedback but leaves the child. Its history
+        // can still mention the parent, so check all references after both deletes.
+        let lab = internal_session(guardian);
+        let (output, before, middle) = lab.step("delete", &[A, B]);
+        assert!(output.status.success());
+        for n in [A, B] {
+            let id = &lab.sessions[n].id;
+            assert_eq!(rollouts(&middle.files, id).is_empty(), n == A);
+            let listed = middle.rows[n]
+                .iter()
+                .any(|(table, rows)| rows.iter().any(|row| is_thread_row(table, row, id)));
+            assert_eq!(listed, n == B);
+        }
+        lab.executor(Mode::Execute, &[B]).assert_deleted(1);
+        let after = lab.state();
+        lab.report("delete", &[A, B], &before, &after);
+        lab.assert_gone(A, &before, &after);
+        lab.assert_gone(B, &before, &after);
+        assert!(after.rows.iter().all(Rows::is_empty));
+        lab.finish();
+    }
+}
+
+/// E1–E4. The CLI can succeed with turn data left, or fail after deleting some components.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "pinned Codex in the disposable provider container"]
+fn codex_delete_metadata_and_writer_locks() {
+    use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+    use serde_json::{Value, json};
+
+    let mut lab = Lab::new(trust, |_| None);
+    crate::pinned_provider_version(&lab.sandbox, "codex", "codex-cli 0.180.0");
+    lab.create("healthy exec", "one", &[]);
+    lab.record("healthy TUI", "one", |lab, folder, prompt| {
+        lab.terminal(folder, &[prompt]);
+    });
+    for label in ["turns busy", "logs busy", "memory busy", "control"] {
+        lab.create(label, "two", &[]);
+    }
+    let root = lab.sandbox.root();
+    let db = |name: &str| {
+        Connection::open_with_flags(
+            root.join("sqlite").join(format!("{name}.sqlite")),
+            OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+        .unwrap()
+    };
+    let ids: Vec<_> = lab
+        .sessions
+        .iter()
+        .map(|session| session.id.as_str())
+        .collect();
+    let [healthy, tui, busy_turns, busy_logs, busy_memory, other]: [&str; 6] =
+        ids.try_into().unwrap();
+    let history = root.join("codex/history.jsonl");
+    let raw = fs::read_to_string(&history).unwrap();
+    let tui_row = raw
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|row| row["session_id"] == tui)
+        .unwrap();
+    assert!(tui_row["ts"].is_number());
+    assert_eq!(
+        tui_row["text"],
+        format!("Session {}", lab.sessions[1].marker)
+    );
+    let cap = root
+        .join("codex/tui-thread-reference-capabilities")
+        .join(tui);
+    let marker = fs::symlink_metadata(&cap).unwrap();
+    assert!(marker.is_file() && marker.len() == 0);
+    let index = root.join("codex/session_index.jsonl");
+    let raw = fs::read_to_string(&index).unwrap();
+    let tui_row = raw
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|row| row["id"] == tui)
+        .unwrap();
+    assert!(tui_row["thread_name"].is_string() && tui_row["updated_at"].is_string());
+    let control = json!({"id":other, "thread_name":format!("{healthy} {tui}"), "updated_at":"2026-01-01T00:00:00Z"});
+    let exec_row =
+        json!({"id":healthy, "thread_name":"disposable exec", "updated_at":"2026-01-01T00:00:00Z"});
+    let index_line = format!("{control}\n");
+    fs::write(&index, format!("{raw}{exec_row}\n{index_line}")).unwrap();
+    let raw = fs::read_to_string(&history).unwrap();
+    let mixed = json!({"session_id":other, "ts":2, "text":tui});
+    fs::write(&history, format!("{raw}{mixed}\n")).unwrap();
+    let history_before = fs::read(&history).unwrap();
+
+    let meta = db("turn_metadata_1");
+    meta.pragma_update(None, "foreign_keys", true).unwrap();
+    let logs = db("logs_2");
+    let memory = db("memories_1");
+    let turns = |db: &Connection, id: &str| {
+        let mut query = db
+            .prepare("SELECT id,turn_id,position FROM turns WHERE rollout=?1 ORDER BY id")
+            .unwrap();
+        query
+            .query_map([id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    let facts = |db: &Connection, keys: &[(i64, String, i64)]| {
+        let mut query = db.prepare(
+            "SELECT ordinal,fact_index,item_id,payload FROM facts WHERE turn=?1 ORDER BY ordinal,fact_index",
+        ).unwrap();
+        keys.iter()
+            .map(|(key, _, _)| {
+                query
+                    .query_map([key], |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                            row.get::<_, Option<Vec<u8>>>(3)?,
+                        ))
+                    })
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    let log_rows = |row: i64| {
+        db("logs_2")
+            .query_row(
+                "SELECT thread_id,feedback_log_body FROM logs WHERE id=?1",
+                [row],
+                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()
+            .unwrap()
+    };
+    let memory_row = |id: &str| {
+        db("memories_1")
+            .query_row(
+                "SELECT raw_memory,selected_for_phase2 FROM stage1_outputs WHERE thread_id=?1",
+                [id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
+            )
+            .optional()
+            .unwrap()
+    };
+    let now = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let seed_log = |id, body: &str| {
+        logs.execute(
+            "INSERT INTO logs(ts,ts_nanos,level,target,thread_id,feedback_log_body) VALUES(?1,0,'INFO','fixture',?2,?3)",
+            params![now, id, body],
+        ).unwrap();
+        logs.last_insert_rowid()
+    };
+    let null_log = seed_log(None, healthy);
+    let protected_log = seed_log(Some(other), healthy);
+    let log_survivors = [null_log, protected_log].map(log_rows);
+    let mut seeds = Vec::new();
+    for id in [healthy, tui, busy_turns, busy_logs, busy_memory, other] {
+        let real = turns(&meta, id);
+        assert_eq!(real.len(), 1, "the mock command must record one real turn");
+        assert!(real[0].2 >= 0);
+        meta.execute(
+            "INSERT INTO turns(rollout,turn_id,position) VALUES(?1,?2,-1)",
+            params![id, format!("fixture-private-{id}")],
+        )
+        .unwrap();
+        let keys = turns(&meta, id);
+        for (key, _, _) in &keys {
+            meta.execute(
+                "INSERT INTO facts(turn,ordinal,fact_index,item_id,payload) VALUES(?1,-20,0,'fixture',X'00FF')",
+                [key],
+            ).unwrap();
+        }
+        let log = seed_log(Some(id), healthy);
+        memory.execute(
+            "INSERT INTO stage1_outputs(thread_id,source_updated_at,raw_memory,rollout_summary,generated_at,selected_for_phase2)
+             VALUES(?1,?2,'disposable stage one','fixture',?2,1)", params![id, now],
+        ).unwrap();
+        seeds.push((keys.clone(), facts(&meta, &keys), log));
+    }
+    memory.execute(
+        "INSERT INTO jobs(kind,job_key,status,retry_remaining) VALUES('fixture',?1,'pending',1)",
+        [healthy],
+    ).unwrap();
+    let integrity = |db: &Connection| {
+        db.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
+            .unwrap()
+    };
+    assert_eq!(
+        integrity(&meta),
+        "ok",
+        "fixture seeds must preserve the provider schema"
+    );
+    // Close all fixture connections before the native command. Only the database
+    // under a contention probe gets a writer held across that invocation.
+    drop((meta, logs, memory));
+    let number = |name: &str, sql: &str, id: &str| {
+        db(name)
+            .query_row(sql, [id], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    let thread_count = |id| number("state_5", "SELECT count(*) FROM threads WHERE id=?1", id);
+    let projection = |id| {
+        number(
+            "thread_history_1",
+            "SELECT count(*) FROM thread_turns WHERE thread_id=?1",
+            id,
+        )
+    };
+    let count_before = projection(other);
+    assert!(count_before > 0);
+    let files = snapshot(root).unwrap();
+    let delete = |n| {
+        let Session { id, folder, .. } = &lab.sessions[n];
+        lab.codex(
+            folder,
+            &["--disable=plugins", "--no-daemon", "delete", "--force", id],
+        )
+    };
+
+    for (n, lock) in [
+        None,
+        None,
+        Some("turn_metadata_1"),
+        Some("logs_2"),
+        Some("memories_1"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = lab.sessions[n].id.as_str();
+        let (keys, original_facts, log) = &seeds[n];
+        assert_eq!(thread_count(id), 1);
+        assert!(projection(id) > 0);
+        let writer = lock.map(|name| {
+            let writer = db(name);
+            writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+            writer
+        });
+        let success = !matches!(lock, Some("logs_2" | "memories_1"));
+        assert_eq!(delete(n).status.code(), Some(i32::from(!success)));
+        drop(writer);
+        let after = snapshot(root).unwrap();
+        assert!(rollouts(&after, id).is_empty());
+        assert_eq!(thread_count(id), i64::from(!success));
+        assert_eq!(projection(id), 0);
+        let mut meta = db("turn_metadata_1");
+        assert_eq!(integrity(&meta), "ok", "{}", lab.sessions[n].label);
+        if id == busy_turns {
+            assert_eq!(turns(&meta, id), *keys);
+            assert_eq!(facts(&meta, keys), *original_facts);
+            drop(meta);
+            assert_eq!(delete(n).status.code(), Some(1));
+            meta = db("turn_metadata_1");
+            assert_eq!(turns(&meta, id), *keys);
+            assert_eq!(facts(&meta, keys), *original_facts);
+            assert_eq!(integrity(&meta), "ok");
+        } else {
+            assert!(turns(&meta, id).is_empty(), "{}", lab.sessions[n].label);
+            assert!(facts(&meta, keys).iter().all(Vec::is_empty));
+        }
+        assert_eq!(log_rows(*log).is_some(), id == busy_logs);
+        assert_eq!(
+            memory_row(id).is_some(),
+            id == busy_logs || id == busy_memory
+        );
+        assert_eq!([null_log, protected_log].map(log_rows), log_survivors);
+        assert_eq!(rollouts(&files, other), rollouts(&after, other));
+        assert_eq!(thread_count(other), 1);
+        assert_eq!(projection(other), count_before);
+        assert_eq!(
+            (turns(&meta, other), facts(&meta, &seeds[5].0)),
+            (seeds[5].0.clone(), seeds[5].1.clone())
+        );
+        assert_eq!(
+            memory_row(other),
+            Some(("disposable stage one".into(), true))
+        );
+        drop(meta);
+        if !success {
+            assert!(
+                delete(n).status.success(),
+                "exact-ID retry should remove the retained thread"
+            );
+            assert_eq!(thread_count(id), 0);
+            assert!(log_rows(*log).is_none() && memory_row(id).is_none());
+        }
+    }
+    let index_after = fs::read_to_string(index).unwrap();
+    assert_eq!(
+        index_after, index_line,
+        "the neighbour's name contains deleted IDs"
+    );
+    assert_eq!(fs::read(history).unwrap(), history_before);
+    assert_eq!(fs::read(&cap).unwrap(), b"");
+    assert_eq!(
+        number(
+            "memories_1",
+            "SELECT count(*) FROM jobs WHERE kind='fixture' AND job_key=?1",
+            healthy
+        ),
+        1
+    );
+    assert_eq!(
+        number(
+            "memories_1",
+            "SELECT count(*) FROM jobs WHERE kind='memory_consolidate_global' AND job_key=?1 AND status='pending'",
+            "global"
+        ),
+        1
+    );
+    lab.assert_resumes(5);
+    let meta = db("turn_metadata_1");
+    assert_eq!(turns(&meta, busy_turns), seeds[2].0);
+    assert_eq!(facts(&meta, &seeds[2].0), seeds[2].1);
+    drop(meta);
     lab.finish();
 }

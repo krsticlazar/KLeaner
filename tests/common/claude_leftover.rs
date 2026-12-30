@@ -160,6 +160,11 @@ impl Home {
         if self.default {
             env.push(DEFAULT);
         }
+        let project_settings = || {
+            let data: Value = serde_json::from_slice(&fs::read(self.config()).unwrap()).unwrap();
+            data["projects"].as_object().cloned().unwrap_or_default()
+        };
+        let old_settings = project_settings();
         let old = self.shared();
         let before = settled(self.root());
         let answer = executor::run(
@@ -173,6 +178,18 @@ impl Home {
         let after = settled(self.root());
         print_diff("KLeaner", &before, &after);
         let new = self.shared();
+        for (key, mut entry) in project_settings() {
+            let mut prior = old_settings[&key].clone();
+            // The pinned native purge also clears this onboarding flag in other entries.
+            // The comparison still covers every unrelated MCP field and the synthetic token.
+            for project in [&mut prior, &mut entry] {
+                if let Some(project) = project.as_object_mut() {
+                    project.remove("hasCompletedProjectOnboarding");
+                }
+            }
+            assert_eq!(prior, entry, "retained project settings changed");
+        }
+
         // Claude Code can change its settings and copy them.
         let settings = |path: &Path| {
             let path = self.root().join(path);
@@ -280,6 +297,11 @@ fn claude_leftover_parts() {
         home.entry(&entry);
         home.entry(&prompt);
         home.prompt(&prompt);
+        let no_id = home.folder("prompt without session ID");
+        home.entry(&no_id);
+        let history = fs::read_to_string(home.history()).unwrap();
+        let line = json!({"display": "a project prompt", "pastedContents": {}, "timestamp": 1766400000000u64, "project": no_id});
+        fs::write(home.history(), format!("{history}{line}\n")).unwrap();
         home.entry(&empty);
         fs::create_dir_all(home.data(&empty)).unwrap();
         for folder in [&all, &parent, &parent2] {
@@ -287,6 +309,7 @@ fn claude_leftover_parts() {
         }
         home.purges(&entry, &[]);
         home.purges(&prompt, &[]);
+        home.purges(&no_id, &[]);
         home.purges(&all, &home.with_memory(&all));
         // `purges` proves that `parent2` keeps everything.
         home.purges(&parent, &home.with_memory(&parent));
@@ -368,10 +391,13 @@ fn claude_leftover_missing_folder() {
             home.memory(&folder);
         }
         fs::remove_dir(&folder).unwrap();
-        let data = home.with_memory(&folder);
-        let answer = home.purges(&folder, if memory { &data } else { &[] });
-        let unchecked = answer.accept.iter().any(|a| a == "MemoryUnchecked");
-        assert_eq!(unchecked, memory);
+        let data = if memory {
+            home.with_memory(&folder)
+        } else {
+            Vec::new()
+        };
+        let answer = home.purges(&folder, &data);
+        assert_eq!(answer.accept, ["ProjectPurge"]);
         assert!(!Path::new(&folder).exists());
     }
     home.end();
@@ -438,13 +464,18 @@ fn claude_leftover_git() {
         if missing {
             // Moved aside, not deleted, so Git's files need no cleanup here.
             fs::rename(main, home.root().join("temp/repo")).unwrap();
-            let (answer, gone) = home.purge(&repo);
-            answer.assert_deleted(1);
-            assert!(answer.accept.iter().any(|a| a == "MemoryUnchecked"));
-            assert_eq!(gone.entries, [slashes(&repo)]);
-            // The prompts of the subfolder go too, as the plan says.
-            assert_eq!(gone.prompts, [repo.clone(), sub]);
-            assert_eq!(gone.data, home.with_memory(&repo));
+            #[cfg(target_os = "linux")]
+            home.refuses(&repo, &format!("another project in subfolder {sub}"));
+            #[cfg(target_os = "linux")]
+            assert!(home.data(&repo).join("memory/MEMORY.md").is_file());
+            #[cfg(windows)]
+            {
+                let (answer, gone) = home.purge(&repo);
+                answer.assert_deleted(1);
+                assert_eq!(gone.data, home.with_memory(&repo));
+                assert_eq!(gone.entries, [slashes(&repo)]);
+                assert_eq!(gone.prompts, [repo.clone(), sub.clone()]);
+            }
         } else if real {
             home.refuses(&repo, "Transcripts stay for sessions in");
         } else {
@@ -476,11 +507,16 @@ fn claude_leftover_parent_folder() {
             home.session(&mock, &below);
             home.refuses(&parent, "is below this folder and has sessions");
         } else {
-            let (answer, gone) = home.purge(&parent);
-            answer.assert_deleted(1);
-            assert_eq!(gone.entries, [slashes(&parent)]);
-            assert_eq!(gone.prompts, [parent, below]);
-            assert_eq!(gone.data, [""; 0]);
+            #[cfg(target_os = "linux")]
+            home.refuses(&parent, &format!("another project in subfolder {below}"));
+            #[cfg(windows)]
+            {
+                let (answer, gone) = home.purge(&parent);
+                answer.assert_deleted(1);
+                assert_eq!(gone.entries, [slashes(&parent)]);
+                assert_eq!(gone.prompts, [parent, below]);
+                assert_eq!(gone.data, [""; 0]);
+            }
         }
         home.end();
     }
@@ -583,7 +619,7 @@ fn claude_leftover_files_in_use() {
     }
 }
 
-/// Purges with sessions whose last dry run adds notes to "No data found".
+/// Native purge follows the reviewed memory scope and keeps other sessions.
 #[test]
 #[ignore]
 fn claude_executor_purges_beside_a_similar_project_and_a_worktree() {
@@ -596,6 +632,15 @@ fn claude_executor_purges_beside_a_similar_project_and_a_worktree() {
         let url = case.mock.url();
         let mut env = crate::claude_env(&url);
         env.retain(|(key, _)| *key != "CLAUDE_CODE_DISABLE_AUTO_MEMORY");
+        let root = case.sandbox.root();
+        let memory = root.join(case.projects[0].data()).join("memory/MEMORY.md");
+        let memory_before = fs::read(&memory).unwrap();
+        let dry = run_purge(&case.sandbox, case.projects[0].path(), "--dry-run", &url);
+        assert!(dry.status.success());
+        let removes_memory = String::from_utf8(dry.stdout)
+            .unwrap()
+            .lines()
+            .any(|line| line.trim() == "project transcripts (.jsonl) and memory/");
         let answer = executor::run(
             &case.sandbox,
             Driver::Executor,
@@ -605,11 +650,21 @@ fn claude_executor_purges_beside_a_similar_project_and_a_worktree() {
             &env,
         );
         answer.assert_deleted(1);
-        let mut said = answer.leftovers.iter();
-        assert!(
-            said.any(|line| line.starts_with("Claude Code says: ") && line.contains(note)),
-            "{answer:?}"
-        );
+        if removes_memory {
+            assert!(worktree);
+            assert!(!memory.exists());
+        } else {
+            assert_eq!(fs::read(&memory).unwrap(), memory_before);
+        }
+        if !worktree {
+            assert!(
+                answer
+                    .leftovers
+                    .iter()
+                    .any(|line| line.starts_with("Claude Code says: ") && line.contains(note)),
+                "{answer:?}"
+            );
+        }
         let there = case.projects.each_ref().map(|project| {
             let transcript = project.session.transcript();
             case.sandbox.root().join(transcript).exists()
@@ -661,5 +716,144 @@ fn claude_leftover_files_in_use() {
         });
     }
     home.purges(&folder, &home.with_memory(&folder));
+    home.end();
+}
+
+/// E6. An independently known path lets the CLI name storage that KLeaner can't discover.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "pinned Claude Code in the disposable provider container"]
+fn claude_purge_without_sessions_characterization() {
+    let home = Home::new(false);
+    crate::pinned_provider_version(&home.sandbox, "claude", "2.1.358 (Claude Code)");
+    let neighbour = snapshot(&home.data(&home.other)).unwrap();
+    let url = "http://127.0.0.1:1";
+    for kind in [
+        "empty",
+        "empty-memory",
+        "memory",
+        "history",
+        "settings",
+        "arbitrary",
+        "backup",
+    ] {
+        let project = home.folder(kind);
+        fs::remove_dir(&project).unwrap();
+        let data = home.data(&project);
+        match kind {
+            "empty" => fs::create_dir_all(&data).unwrap(),
+            "empty-memory" => fs::create_dir_all(data.join("memory")).unwrap(),
+            "memory" => home.memory(&project),
+            "history" => home.prompt(&project),
+            "settings" => home.entry(&project),
+            "arbitrary" | "backup" => {
+                fs::create_dir_all(&data).unwrap();
+                let leaf = if kind == "backup" {
+                    "00000000-0000-4000-8000-00000000000a.jsonl.bak"
+                } else {
+                    "outside-the-manifest.txt"
+                };
+                fs::write(data.join(leaf), b"disposable bytes").unwrap();
+            }
+            _ => unreachable!(),
+        }
+        if kind != "settings" {
+            // Today there is no KLeaner project without a transcript or settings entry.
+            home.refuses(&project, "the project is not in the list");
+        }
+        let dry = run_purge(&home.sandbox, &project, "--dry-run", url);
+        assert!(dry.status.success(), "{kind}");
+        let preview = String::from_utf8(dry.stdout).unwrap();
+        if matches!(kind, "empty" | "empty-memory" | "arbitrary" | "backup") {
+            assert!(preview.contains("project transcripts (.jsonl)"), "{kind}");
+            assert!(!preview.contains("outside-the-manifest.txt"));
+            assert!(!preview.contains(".jsonl.bak"));
+            assert!(data.is_dir(), "the preview removed the directory");
+        }
+        assert!(
+            run_purge(&home.sandbox, &project, "--yes", url)
+                .status
+                .success()
+        );
+        assert!(!data.exists(), "{kind}");
+        let (entries, prompts) = home.shared();
+        assert_eq!(entries, std::slice::from_ref(&home.other));
+        assert_eq!(prompts, std::slice::from_ref(&home.other));
+        assert_eq!(snapshot(&home.data(&home.other)).unwrap(), neighbour);
+        assert!(!Path::new(&project).exists());
+    }
+    home.end();
+}
+
+/// Eight missing-checkout combinations. Deleting every session is still session deletion.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "pinned Claude Code in the disposable provider container"]
+fn claude_delete_last_session_and_probe_missing_project() {
+    let home = Home::new(false);
+    crate::pinned_provider_version(&home.sandbox, "claude", "2.1.358 (Claude Code)");
+    let mock = Mock::start().unwrap();
+    let url = mock.url();
+    let neighbour = snapshot(&home.data(&home.other)).unwrap();
+    for (has_session, has_settings, has_memory) in
+        (0..8).map(|bits| (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0))
+    {
+        let project = home.folder(&format!(
+            "missing-{has_session}-{has_settings}-{has_memory}"
+        ));
+        let session = has_session.then(|| home.session(&mock, &project));
+        let mut config: Value = serde_json::from_slice(&fs::read(home.config()).unwrap()).unwrap();
+        config["projects"].as_object_mut().unwrap().remove(&project);
+        fs::write(home.config(), config.to_string()).unwrap();
+        if has_settings {
+            home.entry(&project);
+        }
+        home.prompt(&project);
+        let data = home.data(&project);
+        fs::create_dir_all(&data).unwrap();
+        if has_memory {
+            fs::create_dir(data.join("memory")).unwrap();
+        }
+        fs::remove_dir(&project).unwrap();
+        let before = home.shared();
+        if !has_session && !has_settings {
+            home.refuses(&project, "the project is not in the list");
+        } else {
+            let mut env = crate::claude_env(&url);
+            env.retain(|(key, _)| *key != "CLAUDE_CODE_DISABLE_AUTO_MEMORY");
+            let answer = executor::run(
+                &home.sandbox,
+                Driver::Executor,
+                "claude",
+                &[&project],
+                Mode::Preview,
+                &env,
+            );
+            assert!(answer.blocked.is_empty(), "{answer:?}");
+            assert!(answer.accept.iter().any(|item| item == "ProjectPurge"));
+        }
+        if let Some(session) = session {
+            executor::run(
+                &home.sandbox,
+                Driver::Executor,
+                "claude",
+                &[&session.id],
+                Mode::Execute,
+                &crate::claude_env(&url),
+            )
+            .assert_deleted(1);
+            assert!(!home.root().join(session.transcript()).exists());
+            assert!(
+                !data.exists(),
+                "the last deletion prunes empty project storage"
+            );
+            assert_eq!(home.shared(), before);
+        }
+        // Reset the fixture with an explicit native purge of this known disposable path.
+        let output = run_purge(&home.sandbox, &project, "--yes", &url);
+        assert!(output.status.success());
+        assert_eq!(snapshot(&home.data(&home.other)).unwrap(), neighbour);
+        assert!(!data.exists());
+    }
     home.end();
 }

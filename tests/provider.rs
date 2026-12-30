@@ -1,4 +1,7 @@
 mod common;
+#[cfg(target_os = "linux")]
+#[path = "common/hand_test.rs"]
+mod kit;
 // KLeaner has no library, so the executor's tests compile its modules again.
 #[allow(dead_code)]
 #[path = "../src/claude.rs"]
@@ -21,10 +24,14 @@ mod plan;
 #[allow(dead_code)]
 #[path = "../src/proc.rs"]
 mod proc;
+#[path = "../src/residue.rs"]
+mod residue;
 #[allow(dead_code)]
 #[cfg_attr(target_os = "linux", allow(unused_imports))]
 #[path = "../src/run.rs"]
 mod run;
+#[path = "../src/shared.rs"]
+mod shared;
 #[allow(dead_code)]
 #[path = "../src/store.rs"]
 mod store;
@@ -436,6 +443,22 @@ fn version(name: &str) {
     );
     assert!(!output.timed_out && output.status.success());
     assert!(!output.stdout.is_empty() || !output.stderr.is_empty());
+}
+
+#[cfg(target_os = "linux")]
+fn pinned_provider_version(sandbox: &Sandbox, provider: &str, expected: &str) {
+    let output = common::process::run(
+        sandbox,
+        provider,
+        &["--version"],
+        std::time::Duration::from_secs(30),
+    )
+    .unwrap();
+    assert!(!output.timed_out && output.status.success());
+    assert_eq!(
+        std::str::from_utf8(&output.stdout).unwrap().trim(),
+        expected
+    );
 }
 
 #[test]

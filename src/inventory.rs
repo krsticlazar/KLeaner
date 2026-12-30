@@ -3,15 +3,15 @@
 use crate::{
     claude, codex,
     model::{
-        Inventory, Kept, Memory, Project, Provider, Root, RootKind, Session, SubagentLink,
-        ready_root,
+        EmptyStorage, Inventory, Kept, Memory, Project, Provider, Root, RootKind, Session,
+        SubagentLink, ready_root,
     },
     plan::purge_path,
     proc::{self, LiveRecord, Processes, Running},
     store::{self, Env, Memo},
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs, io,
     path::{Component, Path, PathBuf, Prefix},
 };
@@ -30,6 +30,8 @@ pub struct ProviderData {
     pub codex_state: codex::State,
     pub unassigned: Vec<Kept>,
     pub memories: Vec<Memory>,
+    pub empty_storage: Vec<EmptyStorage>,
+    pub other_owners: Vec<String>,
     pub case_sensitive_projects: bool,
     pub notes: Vec<&'static str>,
     /// Programs of the provider, which can have sessions open.
@@ -42,12 +44,20 @@ pub struct ProviderData {
     pub without_sessions: Vec<Project>,
 }
 
+impl ProviderData {
+    pub(crate) fn has_other_owner(&self, id: &str) -> bool {
+        self.other_owners
+            .iter()
+            .any(|owner| !owner.is_empty() && id.starts_with(owner))
+    }
+}
+
 /// The content of session files that do not change between two inventories. Reading them, above all
 /// whole Claude Code transcripts, is most of the work.
 #[derive(Clone, Default)]
 pub struct Cache {
     codex: Memo<codex::Header>,
-    claude: Memo<claude::Transcript>,
+    claude: claude::TranscriptMemo,
 }
 
 /// `processes` is called after the live records are read, see `Processes::set_claude_states`.
@@ -148,7 +158,40 @@ impl Found {
                 .push("the list of running programs cannot be read");
         }
         let target = |root: &Root| fs::canonicalize(root.ready()?).ok();
+        inventory
+            .other_owners
+            .extend(records.iter().map(|r| r.session_id.clone()));
         let projects = group(inventory.sessions);
+        let storage_name = |name: &str| {
+            if inventory.case_sensitive_projects {
+                name.to_owned()
+            } else {
+                name.to_ascii_lowercase()
+            }
+        };
+        let active_storage_names: HashSet<_> = projects
+            .iter()
+            .filter(|_| !inventory.empty_storage.is_empty())
+            .flat_map(|p| &p.sessions)
+            .filter_map(|session| session.cwd.as_deref().filter(|path| path.is_absolute()))
+            .map(|path| storage_name(&claude::folder_name(path)))
+            .collect();
+        let (protected, mut empty_storage): (Vec<_>, Vec<_>) =
+            inventory.empty_storage.into_iter().partition(|entry| {
+                entry
+                    .path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_none_or(|name| active_storage_names.contains(&storage_name(name)))
+            });
+        inventory
+            .unassigned
+            .extend(protected.into_iter().map(|entry| Kept {
+                size: Some(0),
+                path: entry.path,
+                reason: "a listed project can share this storage name",
+            }));
+        empty_storage.sort_by(|a, b| a.path.cmp(&b.path));
         ProviderData {
             provider,
             without_sessions: without_sessions(entries.as_deref().unwrap_or_default(), &projects),
@@ -160,6 +203,8 @@ impl Found {
             codex_state: state,
             unassigned: inventory.unassigned,
             memories: inventory.memories,
+            empty_storage,
+            other_owners: inventory.other_owners,
             case_sensitive_projects: inventory.case_sensitive_projects,
             notes: inventory.notes,
             running: processes.running(provider),
@@ -240,6 +285,48 @@ mod tests {
         proc::tests::{claude_app, none},
         store::tests::env,
     };
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "reads a 384 MiB synthetic profile to measure inventory cache cost"]
+    fn claude_inventory_cache_measurement() {
+        use std::{io::Write, time::Instant};
+        let scratch = tempfile::tempdir().unwrap();
+        let home = scratch.path().join("claude");
+        let project = scratch.path().join("checkout");
+        let storage = home.join("projects").join(claude::folder_name(&project));
+        fs::create_dir_all(&storage).unwrap();
+        let lookup = env(&[("CLAUDE_CONFIG_DIR", &home), ("TMPDIR", scratch.path())]);
+        let payload = "x".repeat(32768);
+        for i in 0..24 {
+            let id = format!("00000000-0000-4000-8000-{i:012x}");
+            let mut file = std::io::BufWriter::new(
+                fs::File::create(storage.join(format!("{id}.jsonl"))).unwrap(),
+            );
+            let row =
+                serde_json::json!({"type":"user","sessionId":id,"cwd":project,"ignored":payload});
+            for _ in 0..512 {
+                writeln!(file, "{row}").unwrap();
+            }
+        }
+        let bytes: u64 = fs::read_dir(&storage)
+            .unwrap()
+            .map(|entry| entry.unwrap().metadata().unwrap().len())
+            .sum();
+        let scan = |cache: &mut Cache| {
+            let started = Instant::now();
+            let data = collect_one(&lookup, Provider::Claude, cache, none);
+            assert_eq!(data.projects[0].sessions.len(), 24);
+            started.elapsed()
+        };
+        // Warm the filesystem before comparing parse time with metadata-only inventory.
+        scan(&mut Cache::default());
+        let mut cache = Cache::default();
+        let cold = (0..3).map(|_| scan(&mut Cache::default())).min().unwrap();
+        scan(&mut cache);
+        let warm = (0..3).map(|_| scan(&mut cache)).min().unwrap();
+        println!("{bytes} bytes, cold scan {cold:?}, cached scan {warm:?} (best of three)");
+    }
 
     #[cfg(windows)]
     #[test]
@@ -338,5 +425,75 @@ mod tests {
         };
         assert_eq!(blocked(none), [false, false]);
         assert_eq!(blocked(claude_app), [false, true]);
+    }
+}
+
+#[cfg(test)]
+mod empty_storage_tests {
+    use crate::{
+        claude,
+        plan::tests::{A, B, Fixture},
+        store,
+    };
+    use std::fs;
+
+    #[test]
+    fn physical_empty_storage_survives_missing_settings_and_name_collisions() {
+        let fixture = Fixture::new();
+        let bare = fixture.home("projects/-unknown-real-path");
+        let memory = fixture.home("projects/-unknown-with-memory/memory");
+        let active = fixture.path("my-app");
+        let shared_name = claude::folder_name(&active);
+        let shared = fixture.home("projects").join(&shared_name);
+        assert_eq!(shared_name, claude::folder_name(&fixture.path("my_app")));
+        let dotfile = fixture.home("projects/-hidden/.keep");
+        let populated = fixture.home("projects/-populated/memory/content");
+        for directory in [
+            &bare,
+            &memory,
+            &shared,
+            dotfile.parent().unwrap(),
+            populated.parent().unwrap(),
+        ] {
+            fs::create_dir_all(directory).unwrap();
+        }
+        fs::write(&dotfile, []).unwrap();
+        fs::write(&populated, b"private memory").unwrap();
+        fs::create_dir_all(fixture.home("projects/.protected")).unwrap();
+        fixture.claude("my-app", A);
+        fixture.claude("my_app", B);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&bare, fixture.home("projects/-link")).unwrap();
+            let parent = fixture.home("projects/-linked-memory");
+            fs::create_dir(&parent).unwrap();
+            symlink(&memory, parent.join("memory")).unwrap();
+        }
+        let [_, found] = fixture.collect();
+        assert!(found.entries.is_err());
+        assert!(found.without_sessions.is_empty());
+        assert_eq!(found.empty_storage.len(), 2);
+        for empty in &found.empty_storage {
+            assert_eq!(empty.root, fixture.home("projects"));
+            assert_eq!(
+                store::checked_directory(&empty.root, &empty.path)
+                    .unwrap()
+                    .1,
+                empty.identity
+            );
+            assert_eq!(
+                store::checked_directory(&empty.root, &empty.root)
+                    .unwrap()
+                    .1,
+                empty.root_identity
+            );
+        }
+        assert_eq!(found.empty_storage[0].path, bare);
+        assert!(found.empty_storage[0].memory_identity.is_none());
+        assert_eq!(found.empty_storage[1].path, memory.parent().unwrap());
+        assert!(found.empty_storage[1].memory_identity.is_some());
+        assert!(found.unassigned.iter().any(|item| item.path == shared));
+        assert!(dotfile.exists() && populated.exists() && bare.is_dir() && memory.is_dir());
     }
 }

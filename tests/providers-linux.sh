@@ -10,7 +10,7 @@ fi
 for program in "$claude" "$codex"; do
     [[ -x $program && $(head -c4 "$program") == $'\177ELF' ]]
 done
-export CARGO_BUILD_JOBS=4
+export CARGO_BUILD_JOBS=1
 testbin=$(nice -n 19 cargo test --locked --offline --test provider --no-run --message-format=json-render-diagnostics |
     python3 -c 'import sys,json
 for line in sys.stdin:
@@ -46,7 +46,7 @@ fi
 failed=()
 for case in "${cases[@]}"; do
     echo "Running $case"
-    nice -n 19 podman run --cpus=4 --rm --network=none --pid=private --user=1000:1000 --cap-drop=all \
+    nice -n 19 podman run --cpus=2 --rm --network=none --pid=private --user=1000:1000 --cap-drop=all \
         --security-opt=no-new-privileges --security-opt=label=disable --http-proxy=false \
         --read-only --tmpfs /tmp:rw,exec,mode=1777 --tmpfs /home:rw,mode=1777 \
         --env RUST_TEST_THREADS=1 --env HOME=/home --env PATH=/bin --volume "$testbin:/provider:ro" \
