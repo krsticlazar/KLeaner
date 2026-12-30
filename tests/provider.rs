@@ -21,10 +21,14 @@ mod plan;
 #[allow(dead_code)]
 #[path = "../src/proc.rs"]
 mod proc;
+#[path = "../src/residue.rs"]
+mod residue;
 #[allow(dead_code)]
 #[cfg_attr(target_os = "linux", allow(unused_imports))]
 #[path = "../src/run.rs"]
 mod run;
+#[path = "../src/shared.rs"]
+mod shared;
 #[allow(dead_code)]
 #[path = "../src/store.rs"]
 mod store;

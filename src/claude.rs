@@ -1,7 +1,7 @@
 use crate::{
     inventory::{
         key,
-        leftovers::{Leftovers, deserialize_projects, read_optional},
+        leftovers::{Leftovers, read_optional},
     },
     model::{
         EmptyStorage, Inventory, Kept, Memory, Origin, OwnedFile, ResidualLocation, Root, RootKind,
@@ -9,12 +9,12 @@ use crate::{
     },
     store::{self, Env, Memo},
 };
-use serde::{Deserialize, de::IgnoredAny};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     fs::{self, Metadata},
-    io::{self, BufReader, Read},
+    io::{self, BufReader},
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -71,15 +71,8 @@ fn settings(home: &Path) -> Option<Vec<String>> {
     }
 }
 
-/// The keys of `projects` in `.claude.json`, as they are written there, or why they are unknown. The
-/// file also has account data and secrets, so nothing else is kept, not even from an error.
-pub fn entries(roots: &[Root]) -> Result<Vec<String>, &'static str> {
-    #[derive(Deserialize)]
-    struct Settings {
-        #[serde(default)]
-        projects: HashMap<String, IgnoredAny>,
-    }
-    const UNREAD: &str = ".claude.json is missing or cannot be read";
+/// Resolve the one account file without following alternate settings or guessing its location.
+pub(crate) fn account_file(roots: &[Root]) -> Result<PathBuf, &'static str> {
     let mut homes = roots
         .iter()
         .filter(|root| root.kind == RootKind::ClaudeHome);
@@ -87,122 +80,65 @@ pub fn entries(roots: &[Root]) -> Result<Vec<String>, &'static str> {
         return Err("there may be a second Claude folder");
     };
     let home = root.ready().ok_or("the Claude home cannot be read")?;
-    // Claude Code uses it instead of `.claude.json`.
     match fs::symlink_metadata(home.join(".config.json")) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         _ => return Err("the Claude home has a .config.json, which KLeaner does not read"),
     }
     let folder = match root.origin {
-        Origin::Default => home.parent().ok_or(UNREAD)?,
+        Origin::Default => home.parent().ok_or(".claude.json has no verified parent")?,
         _ => home,
     };
-    let text = store::read_settings(folder, ".claude.json");
-    let text = text.ok().flatten().ok_or(UNREAD)?;
-    // Serde would also accept an array.
-    let text = Some(text).filter(|text| text.trim_start().starts_with('{'));
-    let settings: Option<Settings> = text.and_then(|text| serde_json::from_str(&text).ok());
-    let mut keys: Vec<_> = settings.ok_or(UNREAD)?.projects.into_keys().collect();
+    Ok(folder.join(".claude.json"))
+}
+
+/// Only project names leave the account-file parser.
+pub fn entries(roots: &[Root]) -> Result<Vec<String>, &'static str> {
+    let path = account_file(roots)?;
+    let unreadable = ".claude.json is missing or cannot be read";
+    let mut keys = store::inspect(path.parent().ok_or(unreadable)?, &path, |file| {
+        let text = crate::shared::config_bytes(file)?;
+        Ok(crate::shared::projects(&text)?
+            .into_iter()
+            .map(|p| p.key)
+            .collect::<Vec<_>>())
+    })
+    .map_err(|_| unreadable)?;
     keys.sort();
     Ok(keys)
 }
 
-/// Only the exact last-session pointer is evidence. Opaque settings are always protected.
 pub(crate) fn residual_settings(
     roots: &[Root],
     out: &mut Leftovers,
     excluded: &impl Fn(&str) -> bool,
     protection: Option<&'static str>,
 ) {
-    #[derive(Deserialize)]
-    struct Config {
-        #[serde(default, deserialize_with = "deserialize_projects")]
-        projects: BTreeMap<String, EntryPointer>,
-    }
-    struct EntryPointer(Option<String>);
-
-    impl<'de> Deserialize<'de> for EntryPointer {
-        fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
-            struct Pointer;
-            impl<'de> serde::de::Visitor<'de> for Pointer {
-                type Value = EntryPointer;
-
-                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    f.write_str("a project settings object")
-                }
-
-                fn visit_map<M: serde::de::MapAccess<'de>>(
-                    self,
-                    mut fields: M,
-                ) -> Result<Self::Value, M::Error> {
-                    let mut id = None;
-                    while let Some(key) = fields.next_key::<String>()? {
-                        if key == "lastSessionId" {
-                            if id.is_some() {
-                                return Err(serde::de::Error::duplicate_field("lastSessionId"));
-                            }
-                            id = Some(fields.next_value()?);
-                        } else {
-                            fields.next_value::<IgnoredAny>()?;
-                        }
-                    }
-                    Ok(EntryPointer(id.flatten()))
-                }
+    let path = match account_file(roots) {
+        Ok(path) => path,
+        Err(reason) => {
+            if let Some(home) = ready_root(roots, RootKind::ClaudeHome) {
+                out.unclear(home, None, reason);
             }
-            de.deserialize_map(Pointer)
-        }
-    }
-    let Some(root) = roots.iter().find(|r| r.kind == RootKind::ClaudeHome) else {
-        return;
-    };
-    let Some(home) = root.ready() else { return };
-    let alternate = home.join(".config.json");
-    match fs::symlink_metadata(&alternate) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        _ => {
-            out.unclear(&alternate, None, "alternate account settings are protected");
             return;
         }
-    }
-    let settings = if root.origin == Origin::Default {
-        home.parent().unwrap_or(home)
-    } else {
-        home
     };
-    let path = settings.join(".claude.json");
-    let Some(config) = read_optional(
-        settings,
+    let Some(pointers) = read_optional(
+        path.parent().expect("account file has a parent"),
         &path,
         |file| {
-            if file.metadata()?.len() > 8 * 1024 * 1024 {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            // Use an entry point that requires an object. Derived structs also accept arrays.
-            let mut reader = BufReader::new(file.take(8 * 1024 * 1024 + 1));
-            use std::io::BufRead;
-            loop {
-                let bytes = reader.fill_buf()?;
-                let start = bytes.iter().position(|b| !b.is_ascii_whitespace());
-                if let Some(start) = start {
-                    if bytes[start] != b'{' {
-                        return Err(io::ErrorKind::InvalidData.into());
-                    }
-                    break;
-                }
-                let count = bytes.len();
-                if count == 0 {
-                    return Err(io::ErrorKind::InvalidData.into());
-                }
-                reader.consume(count);
-            }
-            serde_json::from_reader::<_, Config>(reader).map_err(io::Error::from)
+            let text = crate::shared::config_bytes(file)?;
+            Ok(crate::shared::projects(&text)?
+                .into_iter()
+                .filter_map(|p| Some((p.key, p.last?)))
+                .collect::<Vec<_>>())
         },
         out,
     ) else {
         return;
     };
-    for (project, entry) in config.projects {
-        if let Some(id) = entry.0.filter(|id| !excluded(id)) {
-            if is_session_id(&id) && Path::new(&project).is_absolute() {
+    for (project, id) in pointers {
+        if !excluded(&id) {
+            if Path::new(&project).is_absolute() {
                 out.add(
                     id,
                     ResidualLocation::ClaudeSettings {
@@ -216,7 +152,7 @@ pub(crate) fn residual_settings(
                 out.unclear(
                     &path,
                     Some(1),
-                    "a last-session pointer has an unexpected key or ID",
+                    "a last-session pointer has an unexpected key",
                 );
             }
         }
@@ -1477,7 +1413,7 @@ pub mod tests {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join(".claude");
         fs::create_dir(&home).unwrap();
-        let text = r#"{"token": "SECRET", "projects": {"D:/b": {"env": "SECRET"}, "d:/b": 1}}"#;
+        let text = r#"{"token": "SECRET", "projects": {"D:/b": {"env": "SECRET"}, "d:/b": {}}}"#;
         fs::write(temp.path().join(".claude.json"), text).unwrap();
         let profile = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
         let default = || {

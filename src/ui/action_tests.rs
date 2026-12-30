@@ -1020,6 +1020,17 @@ fn the_buttons_and_boxes_stay_in_the_smallest_window() {
         lab.fixture.claude("my app", &id);
     }
     fs::remove_dir_all(lab.fixture.path("my app")).unwrap();
+    // This layout fixture exercises the newer-version acknowledgement without claiming
+    // approval to purge any shared records on an untested provider.
+    lab.fixture.settings(&[]);
+    let text = lab.fixture.dry_run(" and memory/", &[], "");
+    let (before, tail) = text.split_once("  config: ").unwrap();
+    let (_, after) = tail.split_once("  filter: ").unwrap();
+    fs::write(
+        lab.fixture.path("bin/plan"),
+        format!("{before}  filter: {after}").replace("Dry run: 5", "Dry run: 4"),
+    )
+    .unwrap();
     lab.version.set(Version(2, 2, 0));
     let (mut harness, _go) = window(&lab);
     let size = egui::vec2(680.0, 400.0);

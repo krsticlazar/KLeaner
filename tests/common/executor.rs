@@ -33,6 +33,7 @@ pub enum Mode {
     /// Only makes the plan.
     Preview,
     Execute,
+    CleanOrphans,
     /// Executes a plan to archive, or to bring back from the archive.
     Archive,
     Unarchive,
@@ -97,6 +98,7 @@ pub fn run(
         "targets": targets,
         "preview": mode == Mode::Preview,
         "wait": mode == Mode::Wait,
+        "orphans": mode == Mode::CleanOrphans,
         "archive": match mode {
             Mode::Archive => Some(true),
             Mode::Unarchive => Some(false),
@@ -217,10 +219,12 @@ fn executor_process() {
     let mut cache = Cache::default();
     let data = inventory::collect_one(&lookup, provider, &mut cache, processes);
     let project = Path::new(&targets[0]);
-    let request_for_plan = if project.is_absolute() {
+    let request_for_plan = if request["orphans"] == true {
+        Request::CleanOrphans(&targets)
+    } else if project.is_absolute() {
         Request::Purge {
             project,
-            dry_run: execute::dry_run(&program, &data, project, &folder, timeout),
+            dry_run: execute::dry_run(&program, &data, project, &folder, timeout, &processes),
         }
     } else {
         match request["archive"].as_bool() {

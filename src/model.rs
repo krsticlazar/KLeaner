@@ -18,6 +18,7 @@ pub enum Subject {
         primary_id: String,
     },
     Project(PathBuf),
+    Orphan(String),
     /// An immediate child of the provider's storage root.
     /// Discovery and execution of these subjects are gated separately.
     #[allow(dead_code)]
@@ -48,6 +49,7 @@ impl fmt::Display for Subject {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::SessionGroup { primary_id } => f.write_str(primary_id),
+            Self::Orphan(id) => write!(f, "old orphan records for {id}"),
             Self::Project(path) | Self::StorageDirectory { path, .. } => path.display().fmt(f),
             Self::Residual(records) => {
                 write!(

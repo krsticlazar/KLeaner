@@ -289,31 +289,6 @@ impl<'de> Deserialize<'de> for HistoryRow {
     }
 }
 
-/// Read projects by exact key and refuse duplicate keys before reporting a last-session reference.
-pub(crate) fn deserialize_projects<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
-    de: D,
-) -> Result<BTreeMap<String, T>, D::Error> {
-    struct Projects<T>(std::marker::PhantomData<T>);
-    impl<'de, T: Deserialize<'de>> Visitor<'de> for Projects<T> {
-        type Value = BTreeMap<String, T>;
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("a projects object with unique keys")
-        }
-
-        fn visit_map<M: MapAccess<'de>>(self, mut fields: M) -> Result<Self::Value, M::Error> {
-            let mut projects = BTreeMap::new();
-            while let Some(key) = fields.next_key::<String>()? {
-                if projects.contains_key(&key) {
-                    return Err(de::Error::custom("duplicate project key"));
-                }
-                projects.insert(key, fields.next_value()?);
-            }
-            Ok(projects)
-        }
-    }
-    de.deserialize_map(Projects(std::marker::PhantomData))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

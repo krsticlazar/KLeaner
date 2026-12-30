@@ -1,5 +1,5 @@
-//! Decides exactly what an action would do. Nothing here changes a file or starts a program: the
-//! planner works on a fresh inventory, and the only function that looks at the disk is `check_paths`.
+//! Decides exactly what an action would do from a fresh inventory and read-only storage checks.
+//! Planning never changes a file or starts a program.
 
 use crate::{
     claude::{folder_name, same_folder_name},
@@ -10,7 +10,7 @@ use crate::{
         Subject, is_session_id, ready_root,
     },
     proc::{RunningKind, running_texts},
-    store,
+    residue, store,
 };
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -60,6 +60,8 @@ impl fmt::Display for Version {
 /// The selected sessions, by ID, or the selected project.
 pub enum Request<'a> {
     Delete(&'a [String]),
+    /// Explicit IDs in this provider home, without a surviving session.
+    CleanOrphans(&'a [String]),
     /// Every session of the project. Its memory stays.
     DeleteProject(&'a Path),
     /// `claude purge`, with the result of a dry run for the same project.
@@ -222,27 +224,32 @@ impl fmt::Display for MemoryEffect {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SharedEffect {
     CodexUnusedLocks,
+    Cleanup(residue::Edit),
     ClaudeProjectSettings {
         entry: String,
+        fingerprint: crate::shared::Fingerprint,
     },
     ClaudePromptFilter {
         history: PathBuf,
         reported_count: String,
+        fingerprints: Vec<crate::shared::Fingerprint>,
     },
 }
 
 impl fmt::Display for SharedEffect {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Cleanup(edit) => edit.fmt(f),
             Self::CodexUnusedLocks => f.write_str(
                 "Codex may also remove unused lock files of other sessions in thread-writer-locks",
             ),
-            Self::ClaudeProjectSettings { .. } => f.write_str(
-                "the project's entry in .claude.json is removed: trust, history, MCP servers",
-            ),
+            Self::ClaudeProjectSettings { .. } => {
+                f.write_str("the reviewed project entry in .claude.json is removed")
+            }
             Self::ClaudePromptFilter {
                 history,
                 reported_count,
+                ..
             } => write!(
                 f,
                 "{reported_count} prompt(s) typed in this folder and in every folder below it are removed from {}",
@@ -260,6 +267,7 @@ pub enum Exclusion {
     Unverified(String),
     /// An inventoried path outside the native command's scope.
     Path(PathBuf),
+    InterruptedStage(PathBuf),
 }
 
 impl fmt::Display for Exclusion {
@@ -270,6 +278,11 @@ impl fmt::Display for Exclusion {
             | Self::ProviderManaged(text)
             | Self::Unverified(text) => f.write_str(text),
             Self::Path(path) => write!(f, "{} stays", path.display()),
+            Self::InterruptedStage(path) => write!(
+                f,
+                "{} may be a staged copy from an interrupted edit. It does not block new edits. Verify that KLeaner created it before removing it; it can contain private data.",
+                path.display()
+            ),
         }
     }
 }
@@ -278,6 +291,8 @@ impl fmt::Display for Exclusion {
 pub enum Method {
     /// KLeaner deletes exactly `files`, then the empty `folders`.
     DeleteFiles,
+    /// Only the independently reviewed shared records of an explicitly selected orphan.
+    CleanOrphan,
     /// The provider's program does the work, and `files` are what it is expected to change. Each
     /// command is an argument list that starts with the program's name. The first failure ends the
     /// operation, so a session is kept if one of its side chats could not be deleted.
@@ -398,7 +413,7 @@ pub fn check_paths(files: &[PlannedFile], folders: &[PlannedFolder]) -> Result<(
     Ok(())
 }
 
-/// `check_paths`, passed in so that the planner itself does not touch the disk.
+/// The path checks applied to the private files and directories of the operation.
 pub type PathCheck<'a> = &'a dyn Fn(&[PlannedFile], &[PlannedFolder]) -> Result<(), String>;
 
 /// The same for a session file and its compressed form. Codex keeps the first name for both.
@@ -511,6 +526,14 @@ impl<'a> Graph<'a> {
     /// The one rule for what may be archived or deleted, for the planner and the executor: the
     /// session with all its subagents and side chats, or every reason against it.
     pub fn check(&self, id: &'a str) -> Result<Vec<Member<'a>>, Vec<String>> {
+        self.check_after(id, &HashSet::new())
+    }
+
+    fn check_after(
+        &self,
+        id: &'a str,
+        planned_first: &HashSet<&str>,
+    ) -> Result<Vec<Member<'a>>, Vec<String>> {
         let mut reasons = Vec::new();
         if self.is_subagent(id) {
             reasons.push("it is a subagent, which cannot be handled without its session".into());
@@ -547,7 +570,9 @@ impl<'a> Graph<'a> {
             for &fork in self.forks.get(member).into_iter().flatten() {
                 // Codex deletes its own subagents too, also one that started with its history.
                 let mut children = self.children.get(member).into_iter().flatten();
-                if !children.any(|child| *child == (fork, Role::Subagent)) {
+                if !planned_first.contains(fork)
+                    && !children.any(|child| *child == (fork, Role::Subagent))
+                {
                     add(format!("{fork} is a fork that uses its history"));
                 }
             }
@@ -618,6 +643,29 @@ impl<'a> Graph<'a> {
         } else {
             Err(reasons)
         }
+    }
+
+    fn pending_fork(&self, id: &'a str, pending: &HashSet<&str>) -> bool {
+        let mut todo = vec![id];
+        let mut seen = HashSet::new();
+        while let Some(member) = todo.pop() {
+            if !seen.insert(member) {
+                continue;
+            }
+            let children = self.children_of(member);
+            let forks = self.forks.get(member).into_iter().flatten();
+            if forks
+                .filter(|&&fork| !children.contains(&(fork, Role::Subagent)))
+                .any(|&fork| {
+                    let owner = self.covered_by(fork, pending).unwrap_or(fork);
+                    owner != id && pending.contains(owner)
+                })
+            {
+                return true;
+            }
+            todo.extend(children.into_iter().map(|(child, _)| child));
+        }
+        false
     }
 
     /// The subagents and side chats directly below this session.
@@ -743,6 +791,38 @@ pub fn plan(
 
     let (action, selected): (_, Vec<&str>) = match request {
         Request::Delete(ids) => (Action::Delete, ids.iter().map(String::as_str).collect()),
+        Request::CleanOrphans(ids) => {
+            let mut seen = HashSet::new();
+            for id in ids.iter().filter(|id| seen.insert(id.as_str())) {
+                let subject = Subject::Orphan(id.clone());
+                let review = match &obstacle {
+                    Some((kind, reason)) => Err((*kind, reason.clone())),
+                    None => residue::orphan(data, version, id)
+                        .map_err(|reason| (BlockKind::Scope, reason)),
+                };
+                match review {
+                    Ok((shared_changes, mut exclusions)) => {
+                        exclusions.push(Exclusion::Unverified(
+                            "no restorable session was found in the inspected storage; only the corroborated records shown here are in scope".into(),
+                        ));
+                        plan.operations.push(Operation {
+                            subject,
+                            sessions: Vec::new(),
+                            method: Method::CleanOrphan,
+                            files: Vec::new(),
+                            folders: Vec::new(),
+                            reclaimed: 0,
+                            memory: MemoryEffect::Unchanged,
+                            shared_changes,
+                            kept: Vec::new(),
+                            exclusions,
+                        });
+                    }
+                    Err((kind, reason)) => block(subject, kind, vec![reason]),
+                }
+            }
+            return Plan(plan);
+        }
         Request::Archive(ids) => (Action::Archive, ids.iter().map(String::as_str).collect()),
         Request::Unarchive(ids) => (Action::Unarchive, ids.iter().map(String::as_str).collect()),
         Request::DeleteProject(path) => match find(path) {
@@ -769,7 +849,7 @@ pub fn plan(
                 (None, None, _) => Err((BlockKind::Selection, vec![NO_PROJECT.into()])),
                 (None, _, Err(reason)) => Err((BlockKind::Scope, vec![reason.clone()])),
                 (None, Some(found), Ok(dry_run)) => {
-                    purge(data, &graph, project, found, dry_run, check_paths)
+                    purge(data, &graph, project, found, dry_run, check_paths, version)
                         .map_err(|reasons| (BlockKind::Scope, reasons))
                 }
             };
@@ -803,11 +883,29 @@ pub fn plan(
         ));
     }
 
-    let set: HashSet<&str> = selected.iter().copied().collect();
-    let mut seen = HashSet::new();
+    let mut set = HashSet::new();
+    let mut selected: Vec<_> = selected.into_iter().filter(|id| set.insert(*id)).collect();
+    if data.provider == Provider::Codex && action == Action::Delete {
+        let (mut queue, covered): (Vec<_>, Vec<_>) = selected
+            .into_iter()
+            .partition(|id| graph.covered_by(id, &set).is_none());
+        selected = Vec::new();
+        let mut pending: HashSet<_> = queue.iter().copied().collect();
+        while !queue.is_empty() {
+            let at = queue
+                .iter()
+                .position(|id| !graph.pending_fork(id, &pending))
+                .unwrap_or(0);
+            let id = queue.remove(at);
+            pending.remove(id);
+            selected.push(id);
+        }
+        selected.extend(covered);
+    }
+    let mut planned_first = HashSet::new();
     let mut failed = HashSet::new();
     let mut covered = Vec::new();
-    for id in selected.into_iter().filter(|id| seen.insert(*id)) {
+    for id in selected {
         if let Some((kind, reason)) = &obstacle {
             block(Subject::session(id), *kind, vec![reason.clone()]);
             continue;
@@ -827,7 +925,7 @@ pub fn plan(
             })
             .and_then(|known| {
                 graph
-                    .check(known)
+                    .check_after(known, &planned_first)
                     .map_err(|reasons| (BlockKind::Scope, reasons))
             })
             .and_then(|members| {
@@ -842,11 +940,19 @@ pub fn plan(
                         ],
                     ));
                 }
-                session_operation(data, action, &members, check_paths)
+                session_operation(data, action, &members, check_paths, version)
                     .map_err(|e| (BlockKind::Scope, vec![e]))
             });
         match result {
             Ok(operation) => {
+                if data.provider == Provider::Codex && action == Action::Delete {
+                    planned_first.extend(operation.sessions.iter().filter_map(|member| {
+                        graph
+                            .sessions
+                            .get_key_value(member.id.as_str())
+                            .map(|(&id, _)| id)
+                    }));
+                }
                 let project = |s: &PlannedSession| s.project.as_deref().map(key);
                 if let Some((main, dependents)) = operation.sessions.split_first() {
                     for other in dependents
@@ -1019,6 +1125,7 @@ fn session_operation(
     action: Action,
     members: &[Member],
     check_paths: PathCheck,
+    version: Option<Version>,
 ) -> Result<Operation, String> {
     let first = members.first().ok_or("there is no selected session")?;
     let main = first.session;
@@ -1027,7 +1134,7 @@ fn session_operation(
         .iter()
         .flat_map(|member| member.session.kept.iter().cloned())
         .collect();
-    let (method, memory, exclusions);
+    let (method, memory, mut exclusions);
     let mut shared_changes = Vec::new();
     match data.provider {
         Provider::Claude => {
@@ -1085,7 +1192,7 @@ fn session_operation(
             method = Method::Run(own_command.map(command).collect());
             if action == Action::Delete {
                 memory = MemoryEffect::ProviderManaged;
-                exclusions = codex_leftovers(data, members);
+                exclusions = codex_leftovers(data);
                 shared_changes.push(SharedEffect::CodexUnusedLocks);
             } else {
                 memory = MemoryEffect::Unchanged;
@@ -1094,9 +1201,15 @@ fn session_operation(
         }
     }
     check_paths(&files, &folders)?;
+    let sessions = planned(members);
+    if action == Action::Delete {
+        let (edits, kept) = residue::plan(data, version, &sessions);
+        shared_changes.extend(edits);
+        exclusions.extend(kept);
+    }
     Ok(Operation {
         subject: Subject::session(&main.id),
-        sessions: planned(members),
+        sessions,
         method,
         reclaimed: if action == Action::Delete {
             total(&files)
@@ -1118,14 +1231,9 @@ const CLAUDE_OTHER_PLACES: &str = "usage reports and their data (usage-data), re
 
 fn claude_leftovers(data: &ProviderData, id: &str) -> Vec<Exclusion> {
     use Exclusion::{OutsideScope, ProviderManaged, Shared, Unverified};
-    let home = ready_root(&data.roots, RootKind::ClaudeHome).unwrap_or(Path::new(""));
     let mut exclusions = vec![
-        OutsideScope(format!(
-            "{} keeps the full text of prompts typed in this session",
-            home.join("history.jsonl").display()
-        )),
         ProviderManaged(format!(
-            "the session ID {id} can stay in .claude.json, debug/latest and plugins/store, \
+            "the session ID {id} can stay in debug/latest and plugins/store, \
              and after a crash in sessions until Claude Code starts again"
         )),
         Shared(
@@ -1151,13 +1259,9 @@ fn claude_leftovers(data: &ProviderData, id: &str) -> Vec<Exclusion> {
     exclusions
 }
 
-fn codex_leftovers(data: &ProviderData, members: &[Member]) -> Vec<Exclusion> {
+fn codex_leftovers(data: &ProviderData) -> Vec<Exclusion> {
     use Exclusion::{OutsideScope, ProviderManaged, Unverified};
-    let home = ready_root(&data.roots, RootKind::CodexHome).unwrap_or(Path::new(""));
-    let mut exclusions = vec![OutsideScope(format!(
-        "{} keeps the full text of prompts typed in this session",
-        home.join("history.jsonl").display()
-    ))];
+    let mut exclusions = Vec::new();
     let databases = data
         .roots
         .iter()
@@ -1166,16 +1270,6 @@ fn codex_leftovers(data: &ProviderData, members: &[Member]) -> Vec<Exclusion> {
         exclusions.push(Unverified(format!(
             "deleted text can stay readable in the .sqlite and .sqlite-wal files in {}",
             folder.display()
-        )));
-    }
-    exclusions.push(ProviderManaged(
-        "rows in turn_metadata_1.sqlite and one log row can stay".into(),
-    ));
-    for member in members {
-        let entry = home.join("tui-thread-reference-capabilities");
-        exclusions.push(OutsideScope(format!(
-            "{} stays if it exists",
-            entry.join(&member.session.id).display()
         )));
     }
     exclusions.push(ProviderManaged(
@@ -1356,6 +1450,7 @@ fn purge(
     project: &Project,
     dry_run: &DryRun,
     check_paths: PathCheck,
+    version: Option<Version>,
 ) -> Result<(Operation, PurgeWarnings), Vec<String>> {
     let mut members = Vec::new();
     // Each reason once, with the sessions that have it.
@@ -1414,6 +1509,20 @@ fn purge(
     let home = ready_root(&data.roots, RootKind::ClaudeHome)
         .ok_or_else(|| one("the Claude home cannot be read".into()))?;
     let (mut files, mut folders) = owned(data, &members).map_err(one)?;
+    let ids: Vec<_> = members
+        .iter()
+        .map(|member| member.session.id.as_str())
+        .collect();
+    let review = residue::purge(&data.roots, Path::new(argument), &ids);
+    if let Ok(review) = &review
+        && version != Some(Version(2, 1, 358))
+        && (!review.prompts.is_empty() || !review.projects.is_empty())
+    {
+        reasons
+            .push("purging shared records has been checked only with Claude Code 2.1.358".into());
+    }
+    let mut config_listed = Vec::new();
+    let mut prompts_listed = 0;
 
     let is = |a: &Path, b: &Path| key(a) == key(b);
     let entries = data.entries.iter().flatten().map(Path::new);
@@ -1492,9 +1601,16 @@ fn purge(
             ItemKind::Config => {
                 let name = item.value.strip_prefix("projects[\"");
                 let name = name.and_then(|name| name.strip_suffix("\"]"));
-                shared_changes.push(SharedEffect::ClaudeProjectSettings {
-                    entry: item.value.clone(),
-                });
+                if let Some((_, fingerprint)) = review.as_ref().ok().and_then(|r| {
+                    r.projects
+                        .iter()
+                        .find(|(key, _)| Some(key.as_str()) == name)
+                }) {
+                    shared_changes.push(SharedEffect::ClaudeProjectSettings {
+                        entry: item.value.clone(),
+                        fingerprint: *fingerprint,
+                    });
+                }
                 if let Some(other) = name.filter(|name| {
                     #[cfg(target_os = "linux")]
                     {
@@ -1512,14 +1628,22 @@ fn purge(
                     ));
                     continue;
                 }
+                if let Some(name) = name {
+                    config_listed.push(name);
+                }
                 name.is_some()
             }
             ItemKind::Filter => {
                 let count = item.description.split_once(" prompt(s)");
                 let count = count.map_or("all", |(count, _)| count);
+                prompts_listed = count.parse().unwrap_or(usize::MAX);
                 shared_changes.push(SharedEffect::ClaudePromptFilter {
                     history: value.into(),
                     reported_count: count.into(),
+                    fingerprints: review
+                        .as_ref()
+                        .map(|r| r.prompts.clone())
+                        .unwrap_or_default(),
                 });
                 is(value, &home.join("history.jsonl"))
             }
@@ -1545,6 +1669,22 @@ fn purge(
             ));
         }
         listed.push(value);
+    }
+
+    match review {
+        Ok(review) => {
+            let mut expected_configs: Vec<_> = review
+                .projects
+                .iter()
+                .map(|(key, _)| key.as_str())
+                .collect();
+            config_listed.sort_unstable();
+            expected_configs.sort_unstable();
+            if config_listed != expected_configs || prompts_listed != review.prompts.len() {
+                reasons.push("the dry run and the inspected shared records disagree".into());
+            }
+        }
+        Err(reason) => reasons.push(reason),
     }
 
     let mut kept: Vec<Kept> = Vec::new();
@@ -1772,9 +1912,13 @@ fn purge(
             )
         }));
     }
+    let sessions = planned(&members);
+    let (edits, unverified) = residue::plan(data, version, &sessions);
+    shared_changes.extend(edits);
+    exclusions.extend(unverified);
     let operation = Operation {
         subject: Subject::Project(PathBuf::from(argument)),
-        sessions: planned(&members),
+        sessions,
         method: Method::Purge {
             command: ["claude", "purge", argument, "--yes"]
                 .map(String::from)
@@ -1958,9 +2102,9 @@ pub mod tests {
             write(&path, &format!("{row}\n"));
         }
 
-        /// `.claude.json` with these projects, and with a secret in each.
+        /// Account data stays private. These project entries contain only supported settings.
         pub fn settings(&self, projects: &[&str]) {
-            let entry = serde_json::json!({"mcpServers": {"x": {"env": {"TOKEN": "SECRET"}}}});
+            let entry = serde_json::json!({"mcpServers": {}, "hasTrustDialogAccepted": true});
             let entries = projects
                 .iter()
                 .map(|path| (path.to_string(), entry.clone()));
@@ -1972,7 +2116,7 @@ pub mod tests {
         /// A with a subagent and data in every place, and B in the same project.
         pub fn claude_project(&self) {
             fs::create_dir_all(self.path("my app")).unwrap();
-            self.settings(&[]);
+            self.settings(&[&settings_path(self.path("my app").to_str().unwrap())]);
             self.claude("my app", A);
             self.claude("my app", B);
             let agent = serde_json::json!({"type": "user", "sessionId": A, "agentId": "a1"});
@@ -1990,12 +2134,11 @@ pub mod tests {
             fs::create_dir_all(self.home(&format!("session-env/{A}"))).unwrap();
         }
 
-        /// "my app" with a settings entry, prompts and memory, but without sessions.
+        /// "my app" with a settings entry and memory, but without sessions.
         pub fn bare_project(&self) {
             let project = self.path("my app");
             fs::create_dir_all(&project).unwrap();
             self.settings(&[&settings_path(project.to_str().unwrap())]);
-            write(&self.home("history.jsonl"), "{}\n{}\n");
             write(&self.bare_folder().join("memory/MEMORY.md"), "12345");
         }
 
@@ -2019,7 +2162,7 @@ pub mod tests {
                 settings_path(&project)
             );
             let prompts = self.home("history.jsonl");
-            let prompts = format!("  filter: {}\n           2 prompt(s)", prompts.display());
+            let prompts = format!("  filter: {}\n           0 prompt(s)", prompts.display());
             let items = items.iter().map(|item| item.to_string());
             let all: Vec<_> = folder
                 .into_iter()
@@ -2055,7 +2198,7 @@ pub mod tests {
                     settings_path(&project)
                 ),
                 format!(
-                    "  filter: {}\n           2 prompt(s)",
+                    "  filter: {}\n           0 prompt(s)",
                     shown("history.jsonl")
                 ),
             ];
@@ -2087,7 +2230,7 @@ pub mod tests {
             .flat_map(|method| match method {
                 Method::Run(commands) => commands.clone(),
                 Method::Purge { command, .. } => vec![command.clone()],
-                Method::DeleteFiles => Vec::new(),
+                Method::DeleteFiles | Method::CleanOrphan => Vec::new(),
             })
             .collect()
     }
@@ -2217,13 +2360,7 @@ pub mod tests {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join("\n");
-        for expected in [
-            "history.jsonl",
-            "-wal",
-            "turn_metadata",
-            "capabilities",
-            "desktop",
-        ] {
+        for expected in ["-wal", "desktop"] {
             assert!(leftovers.contains(expected), "{expected}");
         }
 
@@ -2303,13 +2440,15 @@ pub mod tests {
     }
 
     #[test]
-    fn forks_block_their_source() {
+    fn only_unselected_forks_block_their_source() {
         let fixture = Fixture::new();
         fixture.codex(A, false, "", "");
         fixture.codex(B, false, "fork", A);
         let [data, _] = fixture.collect();
         let plan = tested(&data, Request::Delete(&ids(&[A, B])));
-        assert_eq!(targets(&plan), [B]);
+        assert_eq!(targets(&plan), [B, A]);
+        assert!(plan.blocked.is_empty());
+        let plan = tested(&data, Request::Delete(&ids(&[A])));
         assert_blocked(&plan, A, B);
     }
 
@@ -2735,11 +2874,6 @@ pub mod tests {
             let path = fixture.home(kept);
             assert!(operation.kept.iter().any(|k| k.path == path), "{kept}");
         }
-        assert!(
-            operation.exclusions[0]
-                .to_string()
-                .contains("history.jsonl")
-        );
         for stays in [
             "keeps its own copy",
             "plans",
@@ -3010,10 +3144,10 @@ pub mod tests {
         #[cfg(not(windows))]
         {
             #[cfg(target_os = "linux")]
-            for (suffix, ok) in [("/", true), ("//", false), ("/.", false)] {
+            for suffix in ["/", "//", "/."] {
                 let text = good.replace(&config(&known), &config(&format!("{known}{suffix}")));
                 let result = purge(&data, TESTED_CLAUDE[1], &text);
-                assert_eq!(result.blocked.is_empty(), ok, "{result:?}");
+                assert!(!result.blocked.is_empty(), "{result:?}");
             }
             let other = known.replace("my app", "My app");
             let text = fixture.dry_run(" and memory/", &[&config(&other)], "");
@@ -3176,7 +3310,7 @@ pub mod tests {
                 && operation.memory.to_string().contains("my_app")
         );
         let prompts = operation.shared_changes[1].to_string();
-        assert!(prompts.starts_with("2 prompt(s) typed in this folder and in every folder below"));
+        assert!(prompts.starts_with("0 prompt(s) typed in this folder and in every folder below"));
 
         // What blocks every session blocks the project once.
         data.blocked = vec!["reason".into(), "reason".into()];
@@ -3186,7 +3320,12 @@ pub mod tests {
 
         // A similar name matters only if the memory goes, a longer one never.
         let similar = if cfg!(windows) { "MY-APP" } else { "my_app" };
-        fixture.settings(&[&shown(similar), &shown("my app 2"), &shown("my")]);
+        fixture.settings(&[
+            &settings_path(item),
+            &shown(similar),
+            &shown("my app 2"),
+            &shown("my"),
+        ]);
         let [_, data] = fixture.collect();
         assert_blocked(&purge(&data, gone), item, &format!("{similar} shares"));
         assert_eq!(purge(&data, "").blocked, []);
@@ -3199,7 +3338,7 @@ pub mod tests {
         } else {
             format!("{below}/")
         };
-        fixture.settings(&[&below, &second]);
+        fixture.settings(&[&settings_path(item), &below, &second]);
         let [_, data] = fixture.collect();
         let plan = purge(&data, gone);
         assert_eq!((plan.operations.len(), plan.warnings.len()), (1, 2));
@@ -3223,11 +3362,11 @@ pub mod tests {
         write(&fixture.home(".claude.json"), "{\"projects\": SECRET");
         let [_, data] = fixture.collect();
         let plan = purge(&data, "");
-        assert_eq!((plan.operations.len(), plan.warnings.len()), (1, 2));
-        assert!(plan.warnings[1].contains("could not check completely"));
+        assert!(plan.operations.is_empty());
+        assert!(plan.blocked[0].reasons[0].detail.contains("unrecognized"));
         assert!(!format!("{plan:?}").contains("SECRET"));
 
-        fixture.settings(&[]);
+        fixture.settings(&[&settings_path(project.to_str().unwrap())]);
         fs::remove_dir(project).unwrap();
         let [_, mut data] = fixture.collect();
         let both = [
@@ -3618,11 +3757,15 @@ pub mod tests {
         let memory = fixture.home("projects/p/memory");
         fs::remove_file(memory.join("MEMORY.md")).unwrap();
         let project = &fixture.path("my app");
-        fixture.settings(&[&settings_path(fixture.path("my-app").to_str().unwrap())]);
+        let exact = settings_path(project.to_str().unwrap());
+        fixture.settings(&[
+            &exact,
+            &settings_path(fixture.path("my-app").to_str().unwrap()),
+        ]);
         for sessions in [false, true] {
             let mut note = String::new();
             if sessions {
-                fixture.settings(&[]);
+                fixture.settings(&[&exact]);
                 fixture.claude("other", C);
                 note = format!(
                     "Sessions stay for a folder with a similar name: {}\n",

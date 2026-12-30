@@ -22,6 +22,7 @@ KLeaner prints a plan; it archives and deletes nothing. Usage:
   kleaner --plan claude delete-project FOLDER
   kleaner --plan codex delete|archive|unarchive SESSION-ID...
   kleaner --plan codex delete-project FOLDER
+  kleaner --plan claude|codex clean-orphans SESSION-ID...
 The preview of a purge is only in the app.
 ";
 
@@ -49,6 +50,7 @@ fn make(arguments: &[String]) -> Option<String> {
     };
     let request = match (action.as_str(), items) {
         ("delete-project", [folder]) => Request::DeleteProject(Path::new(folder)),
+        ("clean-orphans", [_, ..]) => Request::CleanOrphans(items),
         ("delete", [_, ..]) => Request::Delete(items),
         ("archive", [_, ..]) => Request::Archive(items),
         ("unarchive", [_, ..]) => Request::Unarchive(items),
@@ -114,6 +116,7 @@ fn describe(plan: &Plan, _program: Option<Program>) -> String {
             line(format!("  {role}: {id}, {size} bytes, project {project}"));
         }
         match &operation.method {
+            Method::CleanOrphan => line("  Separate cleanup of the reviewed orphan records".into()),
             Method::DeleteFiles => {
                 line("  KLeaner deletes these files, then the empty folders".into());
             }

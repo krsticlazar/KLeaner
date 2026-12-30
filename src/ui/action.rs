@@ -851,9 +851,14 @@ fn prepare(world: &World, provider: Provider, request: &Request, cache: &mut Cac
         Request::Purge(project) => plan::Request::Purge {
             project,
             dry_run: match &program {
-                Ok(program) => {
-                    execute::dry_run(program, &collect(), project, &world.folder, TIMEOUT)
-                }
+                Ok(program) => execute::dry_run(
+                    program,
+                    &collect(),
+                    project,
+                    &world.folder,
+                    TIMEOUT,
+                    &world.processes,
+                ),
                 Err(error) => Err(format!("the program was not found: {error}")),
             },
         },
@@ -1109,6 +1114,7 @@ fn describe(request: &Request, preview: &Preview) -> Vec<Line> {
     for operation in &plan.operations {
         lines.push(Line::item(preview.subject_label(&operation.subject)));
         match &operation.method {
+            Method::CleanOrphan => lines.push(Line::text("Cleanup of the reviewed orphan records")),
             Method::DeleteFiles => lines.push(Line::text(
                 "KLeaner deletes these files, then these folders once they are empty:",
             )),

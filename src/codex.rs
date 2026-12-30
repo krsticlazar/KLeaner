@@ -1814,3 +1814,6 @@ mod tests {
         assert_eq!(read(&[&first, &second]), 4);
     }
 }
+
+#[path = "codex/cleanup.rs"]
+pub(crate) mod cleanup;

@@ -24,7 +24,7 @@ const DIALOGS: [&str; 2] = ["Yes,Itrustthisfolder", "DoyouwanttousethisAPIkey?"]
 
 /// Answers the first-run screens in advance, in the sandbox only.
 fn seed_config(sandbox: &Sandbox, folders: [&Path; 2]) {
-    let trusted: Vec<_> = folders
+    let trusted: std::collections::BTreeSet<_> = folders
         .iter()
         .flat_map(|folder| {
             let native = folder.to_str().unwrap().to_owned();
@@ -40,7 +40,7 @@ fn seed_config(sandbox: &Sandbox, folders: [&Path; 2]) {
         sandbox.root().join("claude/.claude.json"),
         format!(
             r#"{{"hasCompletedOnboarding":true,"theme":"dark","customApiKeyResponses":{{"approved":["mock-key"],"rejected":[]}},"projects":{{{}}}}}"#,
-            trusted.join(",")
+            trusted.into_iter().collect::<Vec<_>>().join(",")
         ),
     )
     .unwrap();
@@ -544,6 +544,88 @@ fn delete_interactive_session(shell: bool) {
         [],
         "unknown leftovers after all resumes"
     );
+}
+
+/// Exercises the exact history and settings produced by the pinned interactive provider.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "pinned Claude Code in the disposable provider container"]
+fn claude_executor_cleans_interactive_history_and_settings() {
+    use super::executor::{self, Driver, Mode};
+    use serde_json::Value;
+    let sandbox = Sandbox::new().unwrap();
+    crate::pinned_provider_version(&sandbox, "claude", "2.1.358 (Claude Code)");
+    let root = sandbox.root();
+    let [target, other] = ["target", "other"].map(|name| root.join("project").join(name));
+    for folder in [&target, &other] {
+        fs::create_dir(folder).unwrap();
+    }
+    seed_config(&sandbox, [&target, &other]);
+    let (mock, _) = scripted_mock([
+        ("history-target".into(), Vec::new()),
+        ("history-survivor".into(), Vec::new()),
+        ("unused".into(), Vec::new()),
+    ]);
+    let url = mock.url();
+    let before = snapshot(root).unwrap();
+    interactive(&sandbox, &other, &url, &[], "history-survivor", false);
+    let middle = snapshot(root).unwrap();
+    let survivor = new_session("survivor", root, &before, &middle);
+    interactive(&sandbox, &target, &url, &[], "history-target", false);
+    let after = snapshot(root).unwrap();
+    let session = new_session("target", root, &middle, &after);
+
+    let history = root.join("claude/history.jsonl");
+    let bytes = fs::read(&history).unwrap();
+    let mut surviving_bytes = Vec::new();
+    let mut removed = 0;
+    for line in bytes.split_inclusive(|&byte| byte == b'\n') {
+        let row: Value = serde_json::from_slice(line).unwrap();
+        if row["sessionId"] == session.id {
+            removed += 1;
+        } else {
+            surviving_bytes.extend_from_slice(line);
+        }
+    }
+    assert!(removed > 0 && !surviving_bytes.is_empty());
+    let config = root.join("claude/.claude.json");
+    let config_before = fs::read_to_string(&config).unwrap();
+    let mut expected: Value = serde_json::from_str(&config_before).unwrap();
+    let key = target.to_str().unwrap();
+    assert_eq!(expected["projects"][key]["lastSessionId"], session.id);
+    expected["projects"][key]
+        .as_object_mut()
+        .unwrap()
+        .remove("lastSessionId");
+    let transcript = fs::read(root.join(survivor.transcript())).unwrap();
+
+    let env = crate::claude_env(&url);
+    let answer = executor::run(
+        &sandbox,
+        Driver::Executor,
+        "claude",
+        &[&session.id],
+        Mode::Execute,
+        &env,
+    );
+    answer.assert_deleted(1);
+    assert_eq!(fs::read(history).unwrap(), surviving_bytes);
+    let config_after = fs::read_to_string(config).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&config_after).unwrap(),
+        expected
+    );
+    let (expected, count) = crate::shared::without_pointers(&config_before, |project, id| {
+        project == key && id == session.id
+    })
+    .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(config_after, expected);
+    assert_eq!(
+        fs::read(root.join(survivor.transcript())).unwrap(),
+        transcript
+    );
+    assert!(!root.join(session.transcript()).exists());
 }
 
 /// An interactive Claude Code is killed while it waits for an answer. KLeaner deletes its session.

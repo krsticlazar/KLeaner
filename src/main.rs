@@ -13,7 +13,9 @@ mod model;
 mod plan;
 mod preview;
 mod proc;
+mod residue;
 mod run;
+mod shared;
 mod store;
 mod ui;
 #[cfg(any(windows, target_os = "linux"))]

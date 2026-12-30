@@ -209,15 +209,7 @@ pub(crate) fn replace(
 ) -> Result<(), ReplaceError> {
     let closed = |file: &File| {
         provider_locks()?;
-        let processes = Processes::read();
-        if !processes.readable()
-            || !processes.running(provider).is_empty()
-            || (provider == Provider::Claude && processes.claude_running().is_some())
-            || OpenFiles::read_for_write(file.as_raw_fd())?.contains(&file.metadata()?)
-        {
-            return Err(refused("the provider or the file may be open"));
-        }
-        Ok(())
+        closed_file(provider, file)
     };
     replace_with(
         lock,
@@ -230,8 +222,95 @@ pub(crate) fn replace(
     )
 }
 
+pub(crate) fn provider_closed(provider: Provider) -> io::Result<()> {
+    let processes = Processes::read();
+    if !processes.readable()
+        || !processes.running(provider).is_empty()
+        || processes.desktop_app(provider).is_some()
+        || (provider == Provider::Claude && processes.claude_running().is_some())
+    {
+        return Err(refused("the provider may be open"));
+    }
+    Ok(())
+}
+
+pub(crate) fn closed_file(provider: Provider, file: &File) -> io::Result<()> {
+    provider_closed(provider)?;
+    if OpenFiles::read_for_write(file.as_raw_fd())?.contains(&file.metadata()?) {
+        return Err(refused("the file may be open"));
+    }
+    Ok(())
+}
+
+/// No replacement or recursive removal: only the still-empty, exact same reviewed inode.
+pub(crate) fn remove_marker(
+    lock: &StorageLock,
+    path: &Path,
+    expected: &Snapshot,
+    check: impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
+    let dir = lock.directory(path)?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| refused("missing file name"))?;
+    let open = || checked_file_at(&dir.file, dir.identity, name);
+    let (file, id) = open()?;
+    check()?;
+    closed_file(Provider::Codex, &file)?;
+    dir.check()?;
+    let (now, identity) = open()?;
+    if expected.directory != dir.identity
+        || expected.file != id
+        || id != identity
+        || !unchanged(&expected.stamp, &file.metadata()?)
+        || !unchanged(&expected.stamp, &now.metadata()?)
+        || expected.stamp.len() != 0
+    {
+        return Err(refused("the capability marker changed"));
+    }
+    sys::unlinkat(&dir.file, name, AtFlags::empty())?;
+    dir.file.sync_all()?;
+    if !open().is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
+        return Err(refused("the capability marker did not stay removed"));
+    }
+    Ok(())
+}
+
+pub(crate) fn database_file(lock: &StorageLock, path: &Path) -> io::Result<(File, Identity)> {
+    let dir = lock.directory(path)?;
+    dir.check()?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| refused("missing database name"))?;
+    let (file, identity) = checked_file_at(&dir.file, dir.identity, name)?;
+    security(&file)?;
+    closed_file(Provider::Codex, &file)?;
+    Ok((file, identity))
+}
+
+/// During SQLite's transaction never open and close an extra descriptor on the database:
+/// on Unix this can release the process's SQLite locks.
+pub(crate) fn database_unchanged(
+    lock: &StorageLock,
+    path: &Path,
+    identity: Identity,
+) -> io::Result<()> {
+    let dir = lock.directory(path)?;
+    dir.check()?;
+    let leaf = store::entry_metadata(path)?;
+    if !leaf.is_file()
+        || !owned(&leaf)
+        || leaf.nlink() != 1
+        || u128::from(leaf.ino()) != identity.file
+        || leaf.dev() != identity.device
+    {
+        return Err(refused("the database was replaced"));
+    }
+    provider_closed(Provider::Codex)
+}
+
 type Check = fn(&File) -> io::Result<()>;
-type Rename = fn(&File, &std::ffi::OsStr) -> io::Result<()>;
+type Rename = fn(&File, &std::ffi::OsStr, &std::ffi::OsStr) -> io::Result<()>;
 
 struct Steps {
     stage_sync: Check,
@@ -243,7 +322,7 @@ impl Default for Steps {
     fn default() -> Self {
         Self {
             stage_sync: File::sync_all,
-            rename: |dir, name| Ok(sys::renameat(dir, STAGE, dir, name)?),
+            rename: |dir, stage, name| Ok(sys::renameat(dir, stage, dir, name)?),
             directory_sync: File::sync_all,
         }
     }
@@ -262,7 +341,10 @@ fn replace_with(
     let name = path
         .file_name()
         .ok_or_else(|| refused("missing file name"))?;
-    if dir.identity != expected.directory || name == STAGE || store::is_secret(Path::new(name)) {
+    if dir.identity != expected.directory
+        || name.to_str().is_some_and(|name| name.starts_with(STAGE))
+        || store::is_secret(Path::new(name))
+    {
         return Err(refused("the source is outside the reviewed storage").into());
     }
     let open = || checked_file_at(&dir.file, dir.identity, name);
@@ -313,23 +395,30 @@ fn replace_with(
     closed(&input)?;
     check_location(&input)?;
     let stage_identity = physical(&stage)?;
-    // /proc/self/fd lets an unprivileged owner publish its O_TMPFILE inode. linkat is exclusive.
-    // A crash in the two-syscall publish window can leave the sibling. A future attempt
-    // refuses to replace that name because it cannot prove what created it.
+    // Publish under a unique inode-specific name. A crash after linkat can leave this
+    // name, but a later edit need not guess who made it or replace that entry.
+    let published = format!("{STAGE}-{}-{}", std::process::id(), stage_identity.file);
+    let published = std::ffi::OsStr::new(&published);
     sys::linkat(
         CWD,
         format!("/proc/self/fd/{}", stage.as_raw_fd()),
         &dir.file,
-        STAGE,
+        published,
         AtFlags::SYMLINK_FOLLOW,
     )
     .map_err(io::Error::from)?;
-    if let Err(error) = (steps.rename)(&dir.file, name) {
-        // A replaced staging name is somebody else's entry. Leave it alone.
-        if checked_file_at(&dir.file, dir.identity, STAGE.as_ref())
+    let rename = || {
+        check_location(&input)?;
+        if checked_file_at(&dir.file, dir.identity, published)?.1 != stage_identity {
+            return Err(refused("the staged file was replaced"));
+        }
+        (steps.rename)(&dir.file, published, name)
+    };
+    if let Err(error) = rename() {
+        if checked_file_at(&dir.file, dir.identity, published)
             .is_ok_and(|(_, id)| id == stage_identity)
         {
-            sys::unlinkat(&dir.file, STAGE, AtFlags::empty()).map_err(io::Error::from)?;
+            sys::unlinkat(&dir.file, published, AtFlags::empty()).map_err(io::Error::from)?;
         }
         return Err(error.into());
     }
@@ -404,13 +493,22 @@ mod tests {
             return;
         }
         let old = Snapshot::read(root, path).unwrap();
-        let steps = Steps {
-            stage_sync: |file| {
-                file.sync_all()?;
-                // A process exit skips Rust destructors, including stage cleanup.
-                std::process::exit(42);
-            },
-            ..Steps::default()
+        let steps = if std::env::var_os("KLEANER_MUTATION_INTERRUPT").as_deref()
+            == Some("published".as_ref())
+        {
+            Steps {
+                // A process exit here leaves the exclusive publish name behind.
+                rename: |_, _, _| std::process::exit(43),
+                ..Steps::default()
+            }
+        } else {
+            Steps {
+                stage_sync: |file| {
+                    file.sync_all()?;
+                    std::process::exit(42);
+                },
+                ..Steps::default()
+            }
         };
         replace_with(
             &lock.unwrap(),
@@ -456,6 +554,28 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"keep\r\nlast");
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o640);
         assert_eq!(temp.path().read_dir().unwrap().count(), 2);
+    }
+
+    #[test]
+    fn an_interrupted_publication_does_not_block_the_next_edit() {
+        let (temp, path, before) = fixture();
+        assert_eq!(
+            child_process(&path)
+                .env("KLEANER_MUTATION_INTERRUPT", "published")
+                .status()
+                .unwrap()
+                .code(),
+            Some(43)
+        );
+        let staged: Vec<_> = crate::residue::interrupted(temp.path()).collect();
+        assert_eq!(staged.len(), 1);
+        assert_eq!(fs::read(&path).unwrap(), b"keep\r\nremove\nlast");
+        edit(&path, &before, &Steps::default()).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"keep\r\nlast");
+        assert_eq!(
+            crate::residue::interrupted(temp.path()).collect::<Vec<_>>(),
+            staged
+        );
     }
 
     #[test]
@@ -621,7 +741,7 @@ mod tests {
                 ..Steps::default()
             },
             Steps {
-                rename: |_, _| Err(io::Error::other("rename failed")),
+                rename: |_, _, _| Err(io::Error::other("rename failed")),
                 ..Steps::default()
             },
         ] {
@@ -633,12 +753,6 @@ mod tests {
             assert!(!temp.path().join(STAGE).exists());
         }
         fs::write(temp.path().join(STAGE), b"foreign").unwrap();
-        assert!(matches!(
-            edit(&path, &before, &Steps::default()),
-            Err(ReplaceError::Before(_))
-        ));
-        assert_eq!(fs::read(temp.path().join(STAGE)).unwrap(), b"foreign");
-        fs::remove_file(temp.path().join(STAGE)).unwrap();
         let steps = Steps {
             directory_sync: fail,
             ..Steps::default()
@@ -648,5 +762,6 @@ mod tests {
             Err(ReplaceError::After(_))
         ));
         assert_eq!(fs::read(path).unwrap(), b"keep\r\nlast");
+        assert_eq!(fs::read(temp.path().join(STAGE)).unwrap(), b"foreign");
     }
 }
