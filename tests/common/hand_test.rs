@@ -8,8 +8,6 @@ use crate::{
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path, process::Command};
 
-const ORPHAN: &str = "dddddddd-0000-4000-8000-000000000001";
-const WEAK: &str = "dddddddd-0000-4000-8000-000000000002";
 const CLAUDE_PROJECTS: [(&str, usize); 4] = [
     ("Claude-Alpha", 3),
     ("Claude-Beta-missing", 2),
@@ -69,10 +67,6 @@ fn seed_claude(home: &Path) {
         }
         settings.insert(project.to_str().unwrap().to_owned(), entry);
     }
-    history.push_str(&format!(
-        "{}\n",
-        json!({"sessionId":WEAK,"project":"/home/projects/unknown","display":"Synthetic orphan"})
-    ));
     fs::write(home.join(".claude/history.jsonl"), history).unwrap();
     fs::write(
         home.join(".claude.json"),
@@ -193,16 +187,10 @@ requires_openai_auth = false
             json!({"session_id":main,"text":"Synthetic review","ts":1767614400})
         ));
     }
-    for orphan in [ORPHAN, WEAK] {
-        history.push_str(&format!(
-            "{}\n",
-            json!({"session_id":orphan,"text":"Synthetic old prompt","ts":1767614400})
-        ));
-    }
     fs::write(codex.join("history.jsonl"), history).unwrap();
     let markers = codex.join("tui-thread-reference-capabilities");
     fs::create_dir_all(&markers).unwrap();
-    fs::write(markers.join(ORPHAN), []).unwrap();
+    fs::write(markers.join(&parent), []).unwrap();
     (parent, children)
 }
 
@@ -268,9 +256,6 @@ fn seed_and_check() {
                 .any(|command| command.last() == Some(&child))
         );
     }
-    let orphans = plan(&codex, Request::CleanOrphans(&[ORPHAN.into(), WEAK.into()]));
-    assert_eq!(orphans.operations.len(), 1, "{orphans:?}");
-    assert_eq!(orphans.blocked.len(), 1, "{orphans:?}");
     let access = Access {
         env: &lookup,
         processes: &proc::Processes::read,
@@ -300,6 +285,6 @@ fn seed_and_check() {
     assert!(preview.contains("allowedTools (1 saved entries)"));
     assert!(!preview.contains("example-only"));
     println!(
-        "Verified three eligible Claude projects, including MCP settings, two empty folders, one eligible Codex orphan and two child-first deletes."
+        "Verified three eligible Claude projects, including MCP settings, two empty folders and two child-first deletes. Typed prompts and other shared records can stay after Delete."
     );
 }

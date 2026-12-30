@@ -1,8 +1,8 @@
 use crate::{
-    inventory::{key, leftovers::Leftovers},
+    inventory::key,
     model::{
-        Inventory, Kept, Origin, OwnedFile, ResidualLocation, Root, RootKind, RootState, Session,
-        SubagentLink, is_session_id, ready_root, record_time,
+        Inventory, Kept, Origin, OwnedFile, Root, RootKind, RootState, Session, SubagentLink,
+        is_session_id, ready_root, record_time,
     },
     store::{self, Env, Memo},
 };
@@ -577,140 +577,6 @@ fn read_databases(roots: &[Root], found: &mut Found) {
     }
     if !any {
         notes.push("no Codex state database was found");
-    }
-}
-
-pub(crate) fn residual_markers(
-    home: &Path,
-    out: &mut Leftovers,
-    excluded: &impl Fn(&str) -> bool,
-    protection: Option<&'static str>,
-) {
-    let folder = home.join("tui-thread-reference-capabilities");
-    let names = match store::checked_entries(home, &folder) {
-        Ok((_, names)) => names,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return,
-        Err(_) => {
-            out.unclear(
-                &folder,
-                None,
-                "the capability marker folder could not be verified",
-            );
-            return;
-        }
-    };
-    for name in names {
-        let path = folder.join(&name);
-        if let Some(id) = name
-            .to_str()
-            .filter(|id| is_session_id(id) && !excluded(id))
-        {
-            let empty = store::inspect(home, &path, |file| Ok(file.metadata()?.len() == 0));
-            if matches!(empty, Ok(true)) {
-                out.add(id.into(), ResidualLocation::File(path), 1, protection);
-            } else {
-                out.unclear(
-                    &path,
-                    Some(1),
-                    "the capability marker is not a verified empty file",
-                );
-            }
-        }
-    }
-}
-
-pub(crate) fn residual_databases(
-    roots: &[Root],
-    out: &mut Leftovers,
-    excluded: &impl Fn(&str) -> bool,
-) {
-    const TURNS: &str = "SELECT rollout, count(*) FROM turns WHERE typeof(rollout) = 'text' GROUP BY rollout COLLATE BINARY";
-    const FACTS: &str = "SELECT turns.rollout, count(*) FROM facts JOIN turns ON facts.turn = turns.id WHERE typeof(turns.rollout) = 'text' AND typeof(facts.turn) = 'integer' AND typeof(turns.id) = 'integer' GROUP BY turns.rollout COLLATE BINARY";
-    const LOGS: &str = "SELECT thread_id, count(*) FROM logs WHERE typeof(thread_id) = 'text' GROUP BY thread_id COLLATE BINARY";
-    const MEMORIES: &str = "SELECT thread_id, count(*) FROM stage1_outputs WHERE typeof(thread_id) = 'text' GROUP BY thread_id COLLATE BINARY";
-    let mut notes = Vec::new();
-    for folder in database_folders(roots, &mut notes) {
-        for (name, tables) in [
-            (
-                "turn_metadata_1.sqlite",
-                &[("turns", TURNS), ("facts", FACTS)][..],
-            ),
-            ("logs_2.sqlite", &[("logs", LOGS)][..]),
-            ("memories_1.sqlite", &[("stage1_outputs", MEMORIES)][..]),
-        ] {
-            let path = folder.join(name);
-            let read = store::inspect(folder, &path, |_| {
-                let no_sidecars = || {
-                    ["-wal", "-shm", "-journal"].iter().all(|suffix| {
-                        matches!(fs::symlink_metadata(folder.join(format!("{name}{suffix}"))),
-                        Err(e) if e.kind() == io::ErrorKind::NotFound)
-                    })
-                };
-                if !no_sidecars() {
-                    return Err(io::Error::other("the database has sidecars"));
-                }
-                // Immutable reads only. Do not use the general any-column counter for ownership.
-                let rows = query_database(&path, false, |tx| {
-                    tx.pragma_update(None, "trusted_schema", false)?;
-                    let mut rows = Vec::new();
-                    for (table, query) in tables {
-                        let normal: bool = tx.query_row(
-                            "SELECT EXISTS (SELECT 1 FROM pragma_table_list WHERE schema='main' AND name=?1 AND type='table')",
-                            [table], |row| row.get(0),
-                        )?;
-                        if !normal {
-                            return Err(rusqlite::Error::InvalidQuery);
-                        }
-                        let mut stmt = tx.prepare(query)?;
-                        let mut found = stmt.query([])?;
-                        while let Some(row) = found.next()? {
-                            let id = row.get_ref(0)?.as_str().ok();
-                            if let Some(id) = id.filter(|id| is_session_id(id) && !excluded(id)) {
-                                let count = usize::try_from(row.get::<_, i64>(1)?)
-                                    .map_err(|_| rusqlite::Error::InvalidQuery)?;
-                                rows.push((*table, id.to_owned(), count));
-                            }
-                        }
-                    }
-                    Ok(rows)
-                }).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "unknown database structure"))?;
-                if !no_sidecars() {
-                    return Err(io::Error::other("the database changed"));
-                }
-                Ok(rows)
-            });
-            match read {
-                Ok(rows) => {
-                    for (table, id, count) in rows {
-                        let reason = if table == "stage1_outputs" {
-                            "managed by Codex"
-                        } else {
-                            "database ownership and prior deletion require separate corroboration"
-                        };
-                        out.add(
-                            id,
-                            ResidualLocation::Sqlite {
-                                database: path.clone(),
-                                table: table.into(),
-                            },
-                            count,
-                            Some(reason),
-                        );
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                Err(_) => out.unclear(
-                    &path,
-                    None,
-                    "the database or its sidecars could not be verified",
-                ),
-            }
-        }
-    }
-    for reason in notes {
-        if let Some(home) = ready_root(roots, RootKind::CodexHome) {
-            out.unclear(home, None, reason);
-        }
     }
 }
 
@@ -1822,6 +1688,3 @@ mod tests {
         assert_eq!(read(&[&first, &second]), 4);
     }
 }
-
-#[path = "codex/cleanup.rs"]
-pub(crate) mod cleanup;

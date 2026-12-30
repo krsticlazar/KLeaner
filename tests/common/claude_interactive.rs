@@ -550,7 +550,7 @@ fn delete_interactive_session(shell: bool) {
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "pinned Claude Code in the disposable provider container"]
-fn claude_executor_cleans_interactive_history_and_settings() {
+fn claude_executor_keeps_interactive_history_and_settings() {
     use super::executor::{self, Driver, Mode};
     use serde_json::Value;
     let sandbox = Sandbox::new().unwrap();
@@ -577,32 +577,16 @@ fn claude_executor_cleans_interactive_history_and_settings() {
 
     let history = root.join("claude/history.jsonl");
     let bytes = fs::read(&history).unwrap();
-    let mut surviving_bytes = Vec::new();
-    let mut removed = 0;
-    for line in bytes.split_inclusive(|&byte| byte == b'\n') {
+    let has_target = bytes.split_inclusive(|&byte| byte == b'\n').any(|line| {
         let row: Value = serde_json::from_slice(line).unwrap();
-        if row["sessionId"] == session.id {
-            removed += 1;
-        } else {
-            surviving_bytes.extend_from_slice(line);
-        }
-    }
-    assert!(removed > 0 && !surviving_bytes.is_empty());
+        row["sessionId"] == session.id
+    });
+    assert!(has_target);
     let config = root.join("claude/.claude.json");
-    let config_before = fs::read_to_string(&config).unwrap();
-    let mut expected: Value = serde_json::from_str(&config_before).unwrap();
+    let config_before = fs::read(&config).unwrap();
+    let settings: Value = serde_json::from_slice(&config_before).unwrap();
     let key = target.to_str().unwrap();
-    let fields: Vec<_> = expected["projects"][key]
-        .as_object()
-        .unwrap()
-        .keys()
-        .collect();
-    println!("pinned interactive Claude project fields: {fields:?}");
-    assert_eq!(expected["projects"][key]["lastSessionId"], session.id);
-    expected["projects"][key]
-        .as_object_mut()
-        .unwrap()
-        .remove("lastSessionId");
+    assert_eq!(settings["projects"][key]["lastSessionId"], session.id);
     let transcript = fs::read(root.join(survivor.transcript())).unwrap();
     let debug = root.join("claude/debug");
     assert_eq!(
@@ -620,18 +604,8 @@ fn claude_executor_cleans_interactive_history_and_settings() {
         &env,
     );
     answer.assert_deleted(1);
-    assert_eq!(fs::read(history).unwrap(), surviving_bytes);
-    let config_after = fs::read_to_string(config).unwrap();
-    assert_eq!(
-        serde_json::from_str::<Value>(&config_after).unwrap(),
-        expected
-    );
-    let (expected, count) = crate::shared::without_pointers(&config_before, |project, id| {
-        project == key && id == session.id
-    })
-    .unwrap();
-    assert_eq!(count, 1);
-    assert_eq!(config_after, expected);
+    assert_eq!(fs::read(history).unwrap(), bytes);
+    assert_eq!(fs::read(config).unwrap(), config_before);
     assert_eq!(
         fs::read(root.join(survivor.transcript())).unwrap(),
         transcript

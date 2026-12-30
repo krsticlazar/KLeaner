@@ -248,6 +248,7 @@ pub fn read_lines(
 }
 
 /// Bounded records for read-only evidence, including a valid final line without a newline.
+#[cfg(target_os = "linux")]
 pub fn inspect_records(reader: impl BufRead, mut feed: impl FnMut(Option<&str>)) -> io::Result<()> {
     inspect_raw_records(reader, |line| {
         feed(line.and_then(|line| std::str::from_utf8(line).ok()));

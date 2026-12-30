@@ -1,8 +1,5 @@
 //! Joins what the providers' adapters found into one list of projects.
 
-#[path = "inventory/leftovers.rs"]
-pub(crate) mod leftovers;
-
 use crate::{
     claude, codex,
     model::{
@@ -48,10 +45,6 @@ pub struct ProviderData {
 }
 
 impl ProviderData {
-    pub(crate) fn leftovers(&self) -> leftovers::Leftovers {
-        leftovers::Leftovers::read(self)
-    }
-
     pub(crate) fn has_other_owner(&self, id: &str) -> bool {
         self.other_owners
             .iter()
@@ -432,5 +425,75 @@ mod tests {
         };
         assert_eq!(blocked(none), [false, false]);
         assert_eq!(blocked(claude_app), [false, true]);
+    }
+}
+
+#[cfg(test)]
+mod empty_storage_tests {
+    use crate::{
+        claude,
+        plan::tests::{A, B, Fixture},
+        store,
+    };
+    use std::fs;
+
+    #[test]
+    fn physical_empty_storage_survives_missing_settings_and_name_collisions() {
+        let fixture = Fixture::new();
+        let bare = fixture.home("projects/-unknown-real-path");
+        let memory = fixture.home("projects/-unknown-with-memory/memory");
+        let active = fixture.path("my-app");
+        let shared_name = claude::folder_name(&active);
+        let shared = fixture.home("projects").join(&shared_name);
+        assert_eq!(shared_name, claude::folder_name(&fixture.path("my_app")));
+        let dotfile = fixture.home("projects/-hidden/.keep");
+        let populated = fixture.home("projects/-populated/memory/content");
+        for directory in [
+            &bare,
+            &memory,
+            &shared,
+            dotfile.parent().unwrap(),
+            populated.parent().unwrap(),
+        ] {
+            fs::create_dir_all(directory).unwrap();
+        }
+        fs::write(&dotfile, []).unwrap();
+        fs::write(&populated, b"private memory").unwrap();
+        fs::create_dir_all(fixture.home("projects/.protected")).unwrap();
+        fixture.claude("my-app", A);
+        fixture.claude("my_app", B);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&bare, fixture.home("projects/-link")).unwrap();
+            let parent = fixture.home("projects/-linked-memory");
+            fs::create_dir(&parent).unwrap();
+            symlink(&memory, parent.join("memory")).unwrap();
+        }
+        let [_, found] = fixture.collect();
+        assert!(found.entries.is_err());
+        assert!(found.without_sessions.is_empty());
+        assert_eq!(found.empty_storage.len(), 2);
+        for empty in &found.empty_storage {
+            assert_eq!(empty.root, fixture.home("projects"));
+            assert_eq!(
+                store::checked_directory(&empty.root, &empty.path)
+                    .unwrap()
+                    .1,
+                empty.identity
+            );
+            assert_eq!(
+                store::checked_directory(&empty.root, &empty.root)
+                    .unwrap()
+                    .1,
+                empty.root_identity
+            );
+        }
+        assert_eq!(found.empty_storage[0].path, bare);
+        assert!(found.empty_storage[0].memory_identity.is_none());
+        assert_eq!(found.empty_storage[1].path, memory.parent().unwrap());
+        assert!(found.empty_storage[1].memory_identity.is_some());
+        assert!(found.unassigned.iter().any(|item| item.path == shared));
+        assert!(dotfile.exists() && populated.exists() && bare.is_dir() && memory.is_dir());
     }
 }

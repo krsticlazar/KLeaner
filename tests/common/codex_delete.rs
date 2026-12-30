@@ -998,88 +998,6 @@ fn codex_delete_with_custom_sqlite_home() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "pinned Codex in the disposable provider container"]
-fn codex_custom_log_location_matches_the_cleanup_scope() {
-    let mut lab = Lab::new(
-        |sandbox| {
-            let logs = sandbox.root().join("custom-logs");
-            fs::create_dir(&logs).unwrap();
-            format!("log_dir = '{}'\n", logs.display())
-        },
-        |_| None,
-    );
-    crate::pinned_provider_version(&lab.sandbox, "codex", "codex-cli 0.180.0");
-    lab.create("target", "one", &[]);
-    let root = lab.sandbox.root();
-    let files = snapshot(root).unwrap();
-    assert!(files.contains_key(Path::new("sqlite/turn_metadata_1.sqlite")));
-    let locations: Vec<_> = files
-        .keys()
-        .filter(|path| path.ends_with("logs_2.sqlite"))
-        .collect();
-    assert_eq!(locations, [&PathBuf::from("custom-logs/logs_2.sqlite")]);
-    let id = "aaaaaaaa-0000-4000-8000-000000000001";
-    let history = serde_json::json!({"session_id":id,"ts":1,"text":"old prompt"});
-    fs::write(root.join("codex/history.jsonl"), format!("{history}\n")).unwrap();
-    let markers = root.join("codex/tui-thread-reference-capabilities");
-    fs::create_dir_all(&markers).unwrap();
-    fs::write(markers.join(id), "").unwrap();
-    let database = root.join("custom-logs/logs_2.sqlite");
-    let duplicate = root.join("sqlite/logs_2.sqlite");
-    let open = || {
-        rusqlite::Connection::open_with_flags(
-            &database,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
-        )
-        .unwrap()
-    };
-    let db = open();
-    seed_log_for_repair(&db, id, 1);
-    db.execute(
-        "INSERT INTO logs(ts, ts_nanos, level, target, thread_id, feedback_log_body)
-         VALUES(1, 0, 'INFO', 'body-only control', ?1, ?2)",
-        [&lab.sessions[A].id, id],
-    )
-    .unwrap();
-    let neighbour = db.last_insert_rowid();
-    db.execute("VACUUM INTO ?1", [duplicate.to_str().unwrap()])
-        .unwrap();
-    drop(db);
-    let other_home = fs::read(&duplicate).unwrap();
-    let transcript = lab.state().files;
-    executor::run(
-        &lab.sandbox,
-        Driver::Executor,
-        "codex",
-        &[id],
-        Mode::CleanOrphans,
-        &[],
-    )
-    .assert_deleted(1);
-    assert_eq!(fs::read(&duplicate).unwrap(), other_home);
-    assert_eq!(
-        rollouts(&lab.state().files, &lab.sessions[A].id),
-        rollouts(&transcript, &lab.sessions[A].id)
-    );
-    let count = open()
-        .query_row("SELECT count(*) FROM logs WHERE thread_id=?1", [id], |r| {
-            r.get::<_, i64>(0)
-        })
-        .unwrap();
-    assert_eq!(count, 0);
-    let other: (String, String) = open()
-        .query_row(
-            "SELECT thread_id, feedback_log_body FROM logs WHERE id=?1",
-            [neighbour],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .unwrap();
-    assert_eq!(other, (lab.sessions[A].id.clone(), id.into()));
-    lab.finish();
-}
-
-#[cfg(target_os = "linux")]
-#[test]
 #[ignore = "pinned Codex in a disposable provider container"]
 fn codex_executor_keeps_native_delete_with_optional_storage_errors() {
     for malformed_index in [true, false] {
@@ -1122,12 +1040,6 @@ fn codex_executor_keeps_native_delete_with_optional_storage_errors() {
                 )
                 .unwrap();
             assert_eq!(count, 1);
-            assert!(
-                answer
-                    .leftovers
-                    .iter()
-                    .any(|left| left.contains("unverified Codex database schema"))
-            );
         }
         lab.finish();
     }
@@ -1769,7 +1681,7 @@ fn codex_interactive_session_delete() {
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "pinned Codex in the disposable provider container"]
-fn codex_executor_cleans_interactive_history_and_marker() {
+fn codex_executor_keeps_interactive_history_and_removes_marker() {
     let mut lab = Lab::new(trust, |_| None);
     crate::pinned_provider_version(&lab.sandbox, "codex", "codex-cli 0.180.0");
     for label in ["target", "survivor"] {
@@ -1780,28 +1692,28 @@ fn codex_executor_cleans_interactive_history_and_marker() {
     let root = lab.sandbox.root().join("codex");
     let target = &lab.sessions[A].id;
     let other = &lab.sessions[B].id;
-    let remaining = |name: &str, key: &str| {
-        let input = fs::read(root.join(name)).unwrap();
-        let mut bytes = Vec::new();
-        let mut matched = 0;
-        for line in input.split_inclusive(|&b| b == b'\n') {
+    let history_path = root.join("history.jsonl");
+    let history = fs::read(&history_path).unwrap();
+    let index_path = root.join("session_index.jsonl");
+    let index = fs::read(&index_path).unwrap();
+    let mut has_target = false;
+    let surviving_index: Vec<u8> = index
+        .split_inclusive(|&byte| byte == b'\n')
+        .filter(|line| {
             let row: serde_json::Value = serde_json::from_slice(line).unwrap();
-            if row[key] == target.as_str() {
-                matched += 1;
-            } else {
-                bytes.extend_from_slice(line);
-            }
-        }
-        assert!(matched > 0 && !bytes.is_empty());
-        bytes
-    };
-    let history = remaining("history.jsonl", "session_id");
-    let index = remaining("session_index.jsonl", "id");
+            let selected = row["id"] == target.as_str();
+            has_target |= selected;
+            !selected
+        })
+        .flatten()
+        .copied()
+        .collect();
+    assert!(has_target && !surviving_index.is_empty());
     let markers = root.join("tui-thread-reference-capabilities");
     assert!(markers.join(target).exists() && markers.join(other).exists());
     lab.executor(Mode::Execute, &[A]).assert_deleted(1);
-    assert_eq!(fs::read(root.join("history.jsonl")).unwrap(), history);
-    assert_eq!(fs::read(root.join("session_index.jsonl")).unwrap(), index);
+    assert_eq!(fs::read(history_path).unwrap(), history);
+    assert_eq!(fs::read(index_path).unwrap(), surviving_index);
     assert!(!markers.join(target).exists());
     assert_eq!(fs::read(markers.join(other)).unwrap(), b"");
     lab.assert_resumes(B);
@@ -2380,25 +2292,6 @@ fn codex_delete_metadata_and_writer_locks() {
             assert_eq!(turns(&meta, id), *keys);
             assert_eq!(facts(&meta, keys), *original_facts);
             assert_eq!(integrity(&meta), "ok");
-            meta.pragma_update(None, "foreign_keys", true).unwrap();
-            // Probe exact rollout matching on the disposable DB, then roll back.
-            let tx = meta.transaction().unwrap();
-            assert_eq!(
-                tx.execute("DELETE FROM turns WHERE rollout=?1", [id])
-                    .unwrap(),
-                2
-            );
-            assert!(facts(&tx, keys).iter().all(Vec::is_empty));
-            assert_eq!(turns(&tx, other), seeds[5].0);
-            assert_eq!(facts(&tx, &seeds[5].0), seeds[5].1);
-            assert!(
-                tx.prepare("PRAGMA foreign_key_check")
-                    .unwrap()
-                    .exists([])
-                    .is_ok_and(|v| !v)
-            );
-            tx.rollback().unwrap();
-            assert_eq!(turns(&meta, id), *keys);
         } else {
             assert!(turns(&meta, id).is_empty(), "{}", lab.sessions[n].label);
             assert!(facts(&meta, keys).iter().all(Vec::is_empty));
@@ -2458,152 +2351,5 @@ fn codex_delete_metadata_and_writer_locks() {
     assert_eq!(turns(&meta, busy_turns), seeds[2].0);
     assert_eq!(facts(&meta, &seeds[2].0), seeds[2].1);
     drop(meta);
-
-    // Old SQL residue alone is insufficient. Corroborate the deleted ID using its own
-    // history and marker, with an unrelated history/index line that mentions its ID.
-    let run_orphan = || {
-        executor::run(
-            &lab.sandbox,
-            Driver::Executor,
-            "codex",
-            &[busy_turns],
-            Mode::CleanOrphans,
-            &[],
-        )
-    };
-    let weak = run_orphan();
-    assert!(
-        weak.results.is_empty() && !weak.blocked.is_empty(),
-        "{weak:?}"
-    );
-    let history = root.join("codex/history.jsonl");
-    let last = format!(
-        "  {} ",
-        json!({"session_id":other,"ts":3,"text":busy_turns})
-    );
-    let gone = json!({"session_id":busy_turns,"ts":2,"text":"disposable turn"});
-    fs::write(&history, format!("{gone}\r\n{last}")).unwrap();
-    let capability = cap.parent().unwrap().join(busy_turns);
-    fs::write(&capability, "").unwrap();
-    let logs = db("logs_2");
-    let log = seed_log_for_repair(&logs, busy_turns, now);
-    drop(logs);
-
-    use crate::{
-        codex::cleanup,
-        execute::mutation::StorageLock,
-        plan::{PlannedSession, Role},
-        residue::Format,
-    };
-    use std::{cell::Cell, io};
-    let path = root.join("sqlite/turn_metadata_1.sqlite");
-    let member = [PlannedSession {
-        id: busy_turns.into(),
-        role: Role::Session,
-        project: None,
-        size: 0,
-    }];
-    let expected = cleanup::review(&path, Format::Turns, &member).unwrap();
-    assert_eq!(
-        expected.len(),
-        seeds[2].0.len() + seeds[2].1.iter().map(Vec::len).sum::<usize>()
-    );
-    let storage = StorageLock::acquire(&[path.parent().unwrap()]).unwrap();
-    let calls = Cell::new(0);
-    let interrupted = || {
-        let at = calls.get();
-        calls.set(at + 1);
-        if at == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::other("injected before commit"))
-        }
-    };
-    assert!(
-        cleanup::delete(
-            &storage,
-            &path,
-            Format::Turns,
-            &member,
-            &expected,
-            &interrupted
-        )
-        .is_err()
-    );
-    assert_eq!(calls.get(), 2, "the mutation reached the rollback boundary");
-    assert_eq!(
-        cleanup::review(&path, Format::Turns, &member).unwrap(),
-        expected
-    );
-    let malformed = db("turn_metadata_1");
-    malformed
-        .execute_batch("CREATE TRIGGER fixture_guard AFTER DELETE ON turns BEGIN SELECT 1; END")
-        .unwrap();
-    assert!(cleanup::review(&path, Format::Turns, &member).is_err());
-    assert_eq!(turns(&malformed, busy_turns), seeds[2].0);
-    malformed
-        .execute_batch("DROP TRIGGER fixture_guard")
-        .unwrap();
-    drop(malformed);
-    let held = db("turn_metadata_1");
-    held.execute_batch("BEGIN IMMEDIATE").unwrap();
-    assert!(
-        cleanup::delete(&storage, &path, Format::Turns, &member, &expected, &|| Ok(
-            ()
-        ))
-        .is_err()
-    );
-    drop(held);
-    drop(storage);
-
-    let before = db("turn_metadata_1");
-    let other_before = turns(&before, other);
-    let other_facts = facts(&before, &other_before);
-    let other_logs = [null_log, protected_log, seeds[5].2].map(log_rows);
-    drop(before);
-    let index_path = root.join("codex/session_index.jsonl");
-    let index_before = fs::read(&index_path).unwrap();
-    let index_residue =
-        json!({"id":busy_turns,"thread_name":"orphan","updated_at":"2026-01-01T00:00:00Z"});
-    fs::write(
-        &index_path,
-        [
-            &format!("{index_residue}\r\n").into_bytes()[..],
-            &index_before,
-        ]
-        .concat(),
-    )
-    .unwrap();
-    run_orphan().assert_deleted(1);
-    assert_eq!(fs::read(history).unwrap(), last.as_bytes());
-    assert_eq!(
-        fs::read(root.join("codex/session_index.jsonl")).unwrap(),
-        index_before
-    );
-    assert!(!capability.exists());
-    assert!(cap.exists());
-    let after = db("turn_metadata_1");
-    assert!(turns(&after, busy_turns).is_empty());
-    assert!(facts(&after, &seeds[2].0).iter().all(Vec::is_empty));
-    assert_eq!(turns(&after, other), other_before);
-    assert_eq!(facts(&after, &other_before), other_facts);
-    assert_eq!(
-        [null_log, protected_log, seeds[5].2].map(log_rows),
-        other_logs
-    );
-    assert!(log_rows(log).is_none());
-    drop(after);
-    assert!(!run_orphan().blocked.is_empty());
     lab.finish();
-}
-
-#[cfg(target_os = "linux")]
-fn seed_log_for_repair(db: &rusqlite::Connection, id: &str, now: i64) -> i64 {
-    db.execute(
-        "INSERT INTO logs(ts, ts_nanos, level, target, thread_id, feedback_log_body)
-         VALUES(?1, 0, 'INFO', 'repair fixture', ?2, 'disposable log')",
-        rusqlite::params![now, id],
-    )
-    .unwrap();
-    db.last_insert_rowid()
 }

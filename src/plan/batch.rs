@@ -466,11 +466,10 @@ pub(super) fn plan(
             if contents
                 .operations
                 .iter()
-                .zip(&units)
-                .any(|(other, unit)| overlaps_direct(other, unit.native.as_ref(), operation))
+                .any(|other| native_and_direct_overlap(other, operation))
                 || native
                     .values()
-                    .any(|(other, scope, _)| overlaps_direct(other, Some(scope), operation))
+                    .any(|(other, _, _)| native_and_direct_overlap(other, operation))
             {
                 contents.blocked.push(Blocked {
                     subject: operation.subject.clone(),
@@ -579,9 +578,7 @@ fn prompt_count(operation: &Operation, unit: &Unit) -> Option<usize> {
         .shared_changes
         .iter()
         .filter_map(|effect| match effect {
-            SharedEffect::Cleanup(edit)
-                if edit.format == residue::Format::Jsonl(shared::Jsonl::ClaudeHistory) =>
-            {
+            SharedEffect::Cleanup(edit) if edit.format == residue::Format::ClaudeHistory => {
                 Some(edit)
             }
             _ => None,
@@ -719,16 +716,6 @@ fn native_overlap(a: &Operation, first: &NativeScope, b: &Operation, second: &Na
             .keys()
             .any(|key| second.settings.contains_key(key))
         || first.history.iter().any(|row| second.history.contains(row))
-}
-
-fn overlaps_direct(native: &Operation, scope: Option<&NativeScope>, direct: &Operation) -> bool {
-    native_and_direct_overlap(native, direct) || scope.is_some_and(|scope| {
-        direct.shared_changes.iter().any(|effect| {
-            matches!(effect, SharedEffect::Cleanup(edit)
-                if edit.format == residue::Format::Jsonl(shared::Jsonl::ClaudeHistory)
-                    && edit.records.iter().any(|record| scope.history.iter().any(|row| row.bytes == record.bytes)))
-        })
-    })
 }
 
 #[derive(Debug, Clone, PartialEq)]

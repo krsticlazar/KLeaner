@@ -66,7 +66,6 @@ pub enum Request {
     Retry(Arc<RemainingBatch>),
     #[cfg(target_os = "linux")]
     RemoveEmpty(Vec<PathBuf>),
-    CleanOrphans(Vec<String>),
 }
 
 impl Request {
@@ -676,7 +675,7 @@ impl Action {
                 if results.iter().any(needs_attention) && remaining.is_none() {
                     widgets::wrapped(
                         ui,
-                        "Open Details for each result. Return to the list to review any sessions still present or open Leftover data for eligible records.",
+                        "Open Details for each result. Return to the list to review any sessions still present.",
                     );
                 }
                 for text in &header[2..] {
@@ -841,9 +840,9 @@ impl Action {
                     widgets::wrapped(
                         ui,
                         if self.provider == Provider::Claude {
-                            "Delete keeps project memory and the settings entry. An exact last-session pointer can be cleared."
+                            "Typed prompts and other shared records can stay after Delete. Delete keeps project memory and the settings entry."
                         } else {
-                            "Codex may keep memories made from these sessions."
+                            "Typed prompts and other shared records can stay after Delete. Codex may keep memories made from these sessions."
                         },
                     );
                 }
@@ -887,7 +886,6 @@ impl Action {
                             _ if self.request.project_review() => {
                                 (icons::ALERT, project_verb(preview))
                             }
-                            Request::CleanOrphans(_) => (icons::TRASH, "Remove orphan records"),
                             #[cfg(target_os = "linux")]
                             Request::RemoveEmpty(_) => (icons::TRASH, "Remove empty folders"),
                             _ => (icons::TRASH, "Permanently delete"),
@@ -938,10 +936,6 @@ fn question(request: &Request, preview: &Preview) -> String {
                 count_text(preview.plan.operations.len(), "item")
             )
         }
-        Request::CleanOrphans(_) => format!(
-            "Clean orphan records for {}",
-            count_text(preview.plan.operations.len(), "ID")
-        ),
         #[cfg(target_os = "linux")]
         Request::RemoveEmpty(_) => format!(
             "Remove {}",
@@ -1205,7 +1199,6 @@ fn prepare(world: &World, provider: Provider, request: &Request, cache: &mut Cac
             Request::Unarchive(ids) => plan::Request::Unarchive(ids),
             Request::Delete(ids) => plan::Request::Delete(ids),
             Request::DeleteProject(path) => plan::Request::DeleteProject(path),
-            Request::CleanOrphans(ids) => plan::Request::CleanOrphans(ids),
             #[cfg(target_os = "linux")]
             Request::RemoveEmpty(paths) => plan::Request::PruneStorage(paths),
             Request::Purge { .. } | Request::Retry(_) => unreachable!(),
@@ -1507,7 +1500,6 @@ fn describe(request: &Request, preview: &Preview) -> Vec<Line> {
     for operation in &plan.operations {
         lines.push(Line::item(preview.subject_label(&operation.subject)));
         match &operation.method {
-            Method::CleanOrphan => lines.push(Line::text("Cleanup of the reviewed orphan records")),
             #[cfg(target_os = "linux")]
             Method::PruneStorage | Method::RestrictedMemory => {
                 lines.push(Line::text("Remove only the reviewed storage entries"))

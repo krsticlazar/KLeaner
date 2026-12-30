@@ -1,6 +1,6 @@
 //! Ownership and byte ranges in the shared provider files. No prompt or settings value is reported.
 
-use crate::model::{Provider, is_session_id};
+use crate::model::is_session_id;
 use serde::{
     Deserialize, Deserializer,
     de::{self, MapAccess, Visitor},
@@ -86,140 +86,101 @@ fn string(raw: &RawValue) -> io::Result<String> {
     serde_json::from_str(raw.get()).map_err(|_| invalid())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Jsonl {
-    ClaudeHistory,
-    CodexHistory,
-    CodexIndex,
-}
-
-pub(crate) fn history(provider: Provider) -> Jsonl {
-    match provider {
-        Provider::Claude => Jsonl::ClaudeHistory,
-        Provider::Codex => Jsonl::CodexHistory,
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Record {
     pub id: Option<String>,
     pub bytes: Fingerprint,
 }
 
-impl Jsonl {
-    fn owner(self, line: &[u8]) -> io::Result<(Option<String>, Option<String>)> {
-        if line
-            .iter()
-            .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-        {
-            return Ok((None, None));
-        }
-        let row = fields(str::from_utf8(line).map_err(|_| invalid())?)?;
-        let key = match self {
-            Self::ClaudeHistory => "sessionId",
-            Self::CodexHistory => "session_id",
-            Self::CodexIndex => "id",
-        };
-        let mut id = None;
-        let mut project = None;
-        let mut shape = 0;
-        for (name, value) in row.0 {
-            match name.as_str() {
-                "sessionId" | "session_id" | "id" => {
-                    if name != key {
-                        return Err(invalid());
-                    }
-                    let candidate = string(value)?;
-                    if !is_session_id(&candidate) {
-                        return Err(invalid());
-                    }
-                    id = Some(candidate);
+fn history_owner(line: &[u8]) -> io::Result<Option<String>> {
+    if line
+        .iter()
+        .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+    {
+        return Ok(None);
+    }
+    let row = fields(str::from_utf8(line).map_err(|_| invalid())?)?;
+    let mut id = None;
+    let mut shape = 0;
+    for (name, value) in row.0 {
+        match name.as_str() {
+            "sessionId" | "session_id" | "id" => {
+                if name != "sessionId" {
+                    return Err(invalid());
                 }
-                "project" if self == Self::ClaudeHistory => project = Some(string(value)?),
-                "display" if self == Self::ClaudeHistory => {
-                    string(value)?;
-                    shape |= 1;
+                let candidate = string(value)?;
+                if !is_session_id(&candidate) {
+                    return Err(invalid());
                 }
-                "text" if self == Self::CodexHistory => {
-                    string(value)?;
-                    shape |= 1;
-                }
-                "thread_name" if self == Self::CodexIndex => {
-                    string(value)?;
-                    shape |= 1;
-                }
-                "ts" if self == Self::CodexHistory => {
-                    serde_json::from_str::<i64>(value.get()).map_err(|_| invalid())?;
-                    shape |= 2;
-                }
-                "timestamp" if self == Self::ClaudeHistory => {
-                    serde_json::from_str::<i64>(value.get()).map_err(|_| invalid())?;
-                    shape |= 2;
-                }
-                "updated_at" if self == Self::CodexIndex => {
-                    string(value)?;
-                    shape |= 2;
-                }
-                _ => {}
+                id = Some(candidate);
             }
+            "project" => {
+                string(value)?;
+            }
+            "display" => {
+                string(value)?;
+                shape |= 1;
+            }
+            "timestamp" => {
+                serde_json::from_str::<i64>(value.get()).map_err(|_| invalid())?;
+                shape |= 2;
+            }
+            _ => {}
         }
-        if shape != 3 || (id.is_none() && self != Self::ClaudeHistory) {
+    }
+    if shape != 3 {
+        return Err(invalid());
+    }
+    Ok(id)
+}
+
+fn scan_history(
+    input: &mut dyn Read,
+    mut each: impl FnMut(Option<String>, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut input = BufReader::new(input);
+    let mut line = Vec::new();
+    for _ in 0..MAX_RECORDS {
+        line.clear();
+        if (&mut input)
+            .take(LIMIT as u64 + 1)
+            .read_until(b'\n', &mut line)?
+            == 0
+        {
+            return Ok(());
+        }
+        if line.len() > LIMIT {
             return Err(invalid());
         }
-        Ok((id, project))
+        each(history_owner(&line)?, &line)?;
     }
+    Err(invalid())
+}
 
-    pub(crate) fn scan(
-        self,
-        input: &mut dyn Read,
-        mut each: impl FnMut(Option<String>, Option<String>, &[u8]) -> io::Result<()>,
-    ) -> io::Result<()> {
-        let mut input = BufReader::new(input);
-        let mut line = Vec::new();
-        for _ in 0..MAX_RECORDS {
-            line.clear();
-            if (&mut input)
-                .take(LIMIT as u64 + 1)
-                .read_until(b'\n', &mut line)?
-                == 0
-            {
-                return Ok(());
-            }
-            if line.len() > LIMIT {
-                return Err(invalid());
-            }
-            let (id, project) = self.owner(&line)?;
-            each(id, project, &line)?;
+pub(crate) fn history_records(input: &mut dyn Read) -> io::Result<Vec<Record>> {
+    let mut records = Vec::new();
+    scan_history(input, |id, line| {
+        records.push(Record {
+            id,
+            bytes: Sha256::digest(line).into(),
+        });
+        Ok(())
+    })?;
+    Ok(records)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn without_history(
+    input: &mut dyn Read,
+    output: &mut dyn Write,
+    remove: impl Fn(&str) -> bool,
+) -> io::Result<()> {
+    scan_history(input, |id, line| {
+        if !id.as_deref().is_some_and(&remove) {
+            output.write_all(line)?;
         }
-        Err(invalid())
-    }
-
-    pub(crate) fn records(self, input: &mut dyn Read) -> io::Result<Vec<Record>> {
-        let mut records = Vec::new();
-        self.scan(input, |id, _, line| {
-            records.push(Record {
-                id,
-                bytes: Sha256::digest(line).into(),
-            });
-            Ok(())
-        })?;
-        Ok(records)
-    }
-
-    #[cfg(any(target_os = "linux", test))]
-    pub(crate) fn remove(
-        self,
-        input: &mut dyn Read,
-        output: &mut dyn Write,
-        remove: impl Fn(&str) -> bool,
-    ) -> io::Result<()> {
-        self.scan(input, |id, _, line| {
-            if !id.as_deref().is_some_and(&remove) {
-                output.write_all(line)?;
-            }
-            Ok(())
-        })
-    }
+        Ok(())
+    })
 }
 
 pub(crate) fn config_bytes(input: &mut dyn Read) -> io::Result<String> {
@@ -341,53 +302,31 @@ mod tests {
     use crate::plan::tests::{A, B};
 
     #[test]
-    fn filtering_preserves_exact_surviving_bytes_in_all_three_formats() {
-        for (kind, name, fields) in [
-            (
-                Jsonl::ClaudeHistory,
-                "sessionId",
-                r#""timestamp":1,"display":"synthetic","project":"/other""#,
-            ),
-            (
-                Jsonl::CodexHistory,
-                "session_id",
-                r#""ts":1,"text":"synthetic""#,
-            ),
-            (
-                Jsonl::CodexIndex,
-                "id",
-                r#""updated_at":"time","thread_name":"synthetic""#,
-            ),
-        ] {
-            let keep = format!(
-                "  {{ \"{name}\":\"{B}\", {fields}, \"nested\":{{ \"{name}\": \"{A}\" }} }}\r\n"
-            );
-            let remove = format!("{{\"{name}\":\"{A}\",{fields}}}");
-            let last = keep.trim_end();
-            let bytes = format!("{remove}\r\n{keep}\n{keep}{remove}\n{last}");
-            let mut stage = Vec::new();
-            kind.remove(&mut bytes.as_bytes(), &mut stage, |id| id == A)
-                .unwrap();
-            assert_eq!(stage, format!("{keep}\n{keep}{last}").into_bytes());
-        }
+    fn filtering_preserves_exact_surviving_history_bytes() {
+        let keep = format!(
+            "  {{ \"sessionId\":\"{B}\", \"display\":\"fixture\", \"timestamp\":1, \"nested\":{{ \"sessionId\": \"{A}\" }} }}\r\n"
+        );
+        let remove = format!(r#"{{"sessionId":"{A}","display":"fixture","timestamp":1}}"#);
+        let last = keep.trim_end();
+        let bytes = format!("{remove}\r\n{keep}\n{keep}{remove}\n{last}");
+        let mut stage = Vec::new();
+        without_history(&mut bytes.as_bytes(), &mut stage, |id| id == A).unwrap();
+        assert_eq!(stage, format!("{keep}\n{keep}{last}").into_bytes());
     }
 
     #[test]
     fn ambiguous_records_fail_without_a_publishable_result() {
         for line in [
-            format!(r#"{{"session_id":"{A}","session\u005fid":"{A}","ts":1,"text":"test"}}"#),
-            format!(r#"{{"session_id":"{A}","id":"{B}","ts":1,"text":"test"}}"#),
-            format!(r#"{{"nested":{{"session_id":"{A}"}},"ts":1,"text":"test"}}"#),
-            format!(r#"{{"session_id":"{A}","ts":1,"text":"unfinished"#),
+            format!(
+                r#"{{"sessionId":"{A}","session\u0049d":"{A}","timestamp":1,"display":"test"}}"#
+            ),
+            format!(r#"{{"sessionId":"{A}","id":"{B}","timestamp":1,"display":"test"}}"#),
+            format!(r#"{{"sessionId":"{A}","timestamp":1,"display":"unfinished"#),
         ] {
-            assert!(Jsonl::CodexHistory.records(&mut line.as_bytes()).is_err());
+            assert!(history_records(&mut line.as_bytes()).is_err());
         }
-        assert!(Jsonl::CodexHistory.records(&mut &b"\xff\n"[..]).is_err());
-        assert!(
-            Jsonl::CodexHistory
-                .records(&mut vec![b' '; LIMIT + 1].as_slice())
-                .is_err()
-        );
+        assert!(history_records(&mut &b"\xff\n"[..]).is_err());
+        assert!(history_records(&mut vec![b' '; LIMIT + 1].as_slice()).is_err());
     }
 
     #[test]

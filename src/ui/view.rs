@@ -9,7 +9,7 @@ use std::{
 
 use crate::{
     claude::folder_name,
-    inventory::{ProviderData, key, leftovers::Leftovers},
+    inventory::{ProviderData, key},
     model::{Kept, Memory, Project, Provider, RootKind, RunState, Session},
     plan::{Graph, Role},
 };
@@ -33,7 +33,6 @@ pub struct Node {
 /// An inventory, arranged as a tree.
 pub struct Loaded {
     pub data: ProviderData,
-    pub leftovers: Leftovers,
     pub nodes: Vec<Node>,
     /// The sessions at the top of each project, newest first.
     pub roots: Vec<Vec<usize>>,
@@ -106,7 +105,6 @@ impl Loaded {
         }
         let mut loaded = Self {
             roots: vec![Vec::new(); data.projects.len()],
-            leftovers: data.leftovers(),
             data,
             nodes,
             by_id,
@@ -143,17 +141,7 @@ impl Loaded {
     }
 
     pub fn leftover_count(&self) -> usize {
-        let owners: HashSet<_> = self
-            .leftovers
-            .records
-            .iter()
-            .map(|record| &record.evidence.session_id)
-            .collect();
-        self.data.empty_storage.len()
-            + owners.len()
-            + self.leftovers.unclear.len()
-            + self.leftovers.project_history.len()
-            + self.unassigned_leftovers().count()
+        self.data.empty_storage.len() + self.unassigned_leftovers().count()
     }
 
     pub fn unassigned_leftovers(&self) -> impl Iterator<Item = &Kept> {
@@ -406,7 +394,6 @@ pub struct Tab {
     pub selected: BTreeSet<String>,
     #[cfg(target_os = "linux")]
     pub empty: BTreeSet<PathBuf>,
-    pub orphans: BTreeSet<String>,
     /// Expanded projects (`project_key`, with a prefix) and sessions (ID).
     pub open: HashSet<String>,
     pub filter: Filter,
@@ -538,13 +525,6 @@ impl Tab {
                 .empty_storage
                 .iter()
                 .any(|entry| entry.path == *path)
-        });
-        self.orphans.retain(|id| {
-            loaded
-                .leftovers
-                .records
-                .iter()
-                .any(|record| record.evidence.session_id == *id)
         });
         self.arrange(loaded);
     }

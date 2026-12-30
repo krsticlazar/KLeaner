@@ -70,7 +70,7 @@ pub(super) struct Prepared(Vec<Source>);
 
 impl Prepared {
     pub(super) fn new(operation: &Operation, members: &[PlannedSession]) -> Self {
-        let mut sources: Vec<_> = operation
+        let sources = operation
             .shared_changes
             .iter()
             .filter_map(|effect| {
@@ -99,13 +99,6 @@ impl Prepared {
                 }
             })
             .collect();
-        // Preserve the corroborating marker as long as an earlier orphan repair can be retried.
-        sources.sort_by_key(|source| match source.format {
-            Format::Turns | Format::Logs => 0,
-            Format::Jsonl(shared::Jsonl::CodexIndex) => 1,
-            Format::Jsonl(_) | Format::ClaudeSettings => 2,
-            Format::Marker => 3,
-        });
         Self(sources)
     }
 
@@ -117,29 +110,15 @@ impl Prepared {
         gone: &[PlannedSession],
         verify: impl Fn() -> io::Result<()>,
     ) -> Vec<EffectResult> {
-        let orphan = matches!(operation.method, super::Method::CleanOrphan);
         let native_purge = matches!(operation.method, super::Method::Purge { .. });
-        let native_codex = matches!(operation.method, super::Method::Run(_));
         let mut results = Vec::new();
         for source in self.0 {
             let reviewed = residue::matching(source.reviewed.clone(), gone);
             if reviewed.is_empty() {
                 continue;
             }
-            if orphan
-                && !results.is_empty()
-                && matches!(source.format, Format::Marker | Format::Jsonl(_))
-            {
-                results.push(EffectResult::Kept(format!(
-                    "{} stays as evidence for retry",
-                    source.path.display()
-                )));
-                continue;
-            }
             let path = source.path.clone();
-            if let Err(error) =
-                source.finish(lock, provider, gone, native_purge, native_codex, &verify)
-            {
+            if let Err(error) = source.finish(lock, provider, gone, native_purge, &verify) {
                 results.push(EffectResult::Failed(format!("{}: {error}", path.display())));
             }
         }
@@ -150,18 +129,15 @@ impl Prepared {
 impl Before {
     fn read(path: &Path, format: Format, members: &[PlannedSession]) -> io::Result<Self> {
         let parent = path.parent().ok_or_else(shared::invalid)?;
-        let snapshot = match format {
-            Format::Jsonl(_) | Format::ClaudeSettings | Format::Marker => {
-                match Snapshot::read(parent, path) {
-                    Ok(snapshot) => Some(snapshot),
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
-                    Err(e) => return Err(e),
-                }
-            }
-            Format::Turns | Format::Logs => None,
+        let snapshot = match Snapshot::read(parent, path) {
+            Ok(snapshot) => Some(snapshot),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e),
         };
         let rows = match format {
-            Format::Jsonl(kind) => store::inspect(parent, path, |file| kind.records(file)),
+            Format::ClaudeHistory => {
+                store::inspect(parent, path, |file| shared::history_records(file))
+            }
             _ => residue::inspect(path, format, members),
         }?;
         Ok(Self { rows, snapshot })
@@ -175,7 +151,6 @@ impl Source {
         provider: Provider,
         members: &[PlannedSession],
         native_purge: bool,
-        native_codex: bool,
         verify: &impl Fn() -> io::Result<()>,
     ) -> io::Result<()> {
         let Self {
@@ -191,23 +166,8 @@ impl Source {
         let targets = residue::matching(current.rows.clone(), members);
         let expected = residue::matching(reviewed, members);
 
-        // Claude's native path filter also owns independently reviewed project prompts
-        // that do not have a current session ID. Only the index has an ID-only contract.
-        let survivor_order_matters =
-            native_codex && matches!(format, Format::Jsonl(shared::Jsonl::CodexIndex));
-        if survivor_order_matters && !residue::index_residue(&before.rows, &current.rows, gone) {
-            return Err(io::Error::other(
-                "the native command may have changed unreviewed lines; repair was refused",
-            ));
-        }
-        let native = native_purge
-            || native_codex
-                && matches!(
-                    format,
-                    Format::Turns | Format::Logs | Format::Jsonl(shared::Jsonl::CodexIndex)
-                );
-        let matches = if native {
-            residue::index_residue(&expected, &targets, |_| true)
+        let matches = if native_purge {
+            residue::native_remainder(&expected, &targets)
         } else {
             expected == targets
         };
@@ -220,7 +180,7 @@ impl Source {
             return Ok(());
         }
         verify()?;
-        let snapshot = if native {
+        let snapshot = if native_purge {
             current.snapshot
         } else {
             before.snapshot
@@ -233,7 +193,7 @@ impl Source {
             )),
         };
         match format {
-            Format::Jsonl(kind) => {
+            Format::ClaudeHistory => {
                 let survivors: Vec<_> = current
                     .rows
                     .into_iter()
@@ -244,9 +204,9 @@ impl Source {
                     provider,
                     &path,
                     source()?,
-                    |input, output| kind.remove(input, output, gone),
+                    |input, output| shared::without_history(input, output, gone),
                     |input| {
-                        if kind.records(input)? != survivors {
+                        if shared::history_records(input)? != survivors {
                             return Err(io::Error::other(
                                 "surviving lines differ from the inspected bytes",
                             ));
@@ -303,9 +263,6 @@ impl Source {
                 .map_err(check)
             }
             Format::Marker => mutation::remove_marker(lock, &path, source()?, verify),
-            Format::Turns | Format::Logs => {
-                crate::codex::cleanup::delete(lock, &path, format, members, &targets, verify)
-            }
         }
     }
 }

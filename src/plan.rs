@@ -63,8 +63,6 @@ impl fmt::Display for Version {
 /// The selected sessions, by ID, or the selected project.
 pub enum Request<'a> {
     Delete(&'a [String]),
-    /// Explicit IDs in this provider home, without a surviving session.
-    CleanOrphans(&'a [String]),
     /// Explicit selection of a physical storage directory discovered empty.
     #[cfg(target_os = "linux")]
     PruneStorage(&'a [PathBuf]),
@@ -452,8 +450,6 @@ impl fmt::Display for Exclusion {
 pub enum Method {
     /// KLeaner deletes exactly `files`, then the empty `folders`.
     DeleteFiles,
-    /// Only the independently reviewed shared records of an explicitly selected orphan.
-    CleanOrphan,
     #[cfg(target_os = "linux")]
     PruneStorage,
     #[cfg(target_os = "linux")]
@@ -1029,41 +1025,6 @@ fn plan_with(
                         BlockKind::Storage,
                         vec![reason],
                     ),
-                }
-            }
-            return Plan(plan);
-        }
-        Request::CleanOrphans(ids) => {
-            let mut seen = HashSet::new();
-            for id in ids.iter().filter(|id| seen.insert(id.as_str())) {
-                let subject = Subject::Orphan(id.clone());
-                let review = match &obstacle {
-                    Some((kind, reason)) => Err((*kind, reason.clone())),
-                    None => residue::orphan(data, version, id)
-                        .map_err(|reason| (BlockKind::Scope, reason)),
-                };
-                match review {
-                    Ok((shared_changes, mut exclusions)) => {
-                        exclusions.push(Exclusion::Unverified(
-                            "no restorable session was found in the inspected storage; only the corroborated records shown here are in scope".into(),
-                        ));
-                        plan.operations.push(Operation {
-                            subject,
-                            sessions: Vec::new(),
-                            method: Method::CleanOrphan,
-                            files: Vec::new(),
-                            folders: Vec::new(),
-                            deferred_results: None,
-                            #[cfg(target_os = "linux")]
-                            claude_cleanup: Vec::new(),
-                            reclaimed: 0,
-                            memory: MemoryEffect::Unchanged,
-                            shared_changes,
-                            kept: Vec::new(),
-                            exclusions,
-                        });
-                    }
-                    Err((kind, reason)) => block(subject, kind, vec![reason]),
                 }
             }
             return Plan(plan);
@@ -1668,8 +1629,8 @@ fn session_operation(
     } else {
         Vec::new()
     };
-    if action == Action::Delete {
-        let (edits, kept) = residue::plan(data, version, &sessions);
+    if data.provider == Provider::Codex && action == Action::Delete {
+        let (edits, kept) = residue::plan_markers(data, version, &sessions);
         shared_changes.extend(edits);
         exclusions.extend(kept);
     }
@@ -1701,6 +1662,7 @@ const CLAUDE_OTHER_PLACES: &str = "usage reports and their data (usage-data), re
 fn claude_leftovers(data: &ProviderData, id: &str) -> Vec<Exclusion> {
     use Exclusion::{OutsideScope, ProviderManaged, Shared, Unverified};
     let mut exclusions = vec![
+        Shared("typed prompts in history.jsonl and last-session references in .claude.json can stay after Delete".into()),
         ProviderManaged(format!(
             "the session ID {id} can stay in debug/latest and plugins/store, \
              and after a crash in sessions until Claude Code starts again"
@@ -1728,7 +1690,10 @@ fn claude_leftovers(data: &ProviderData, id: &str) -> Vec<Exclusion> {
 
 fn codex_leftovers(data: &ProviderData) -> Vec<Exclusion> {
     use Exclusion::{OutsideScope, ProviderManaged, Unverified};
-    let mut exclusions = Vec::new();
+    let mut exclusions = vec![ProviderManaged(
+        "typed prompts, session index entries and other shared records can stay after Delete"
+            .into(),
+    )];
     let databases = data
         .roots
         .iter()
@@ -2462,7 +2427,7 @@ fn purge(
                     .map(|folder| Exclusion::Path(folder.path)),
             ),
     );
-    let (edits, unverified) = residue::plan(data, version, &sessions);
+    let (edits, unverified) = residue::plan_purge(data, version, &sessions);
     shared_changes.extend(edits);
     exclusions.extend(unverified);
     let reclaimed = total(&files);
@@ -2776,7 +2741,7 @@ pub mod tests {
             .flat_map(|method| match method {
                 Method::Run(commands) => commands.clone(),
                 Method::Purge { command, .. } => vec![command.clone()],
-                Method::DeleteFiles | Method::CleanOrphan => Vec::new(),
+                Method::DeleteFiles => Vec::new(),
                 #[cfg(target_os = "linux")]
                 Method::PruneStorage | Method::RestrictedMemory | Method::FinishReviewed => {
                     Vec::new()

@@ -1,11 +1,8 @@
 use crate::{
-    inventory::{
-        key,
-        leftovers::{Leftovers, read_optional},
-    },
+    inventory::key,
     model::{
-        EmptyStorage, Inventory, Kept, Memory, Origin, OwnedFile, ResidualLocation, Root, RootKind,
-        RootState, Session, SubagentLink, is_session_id, ready_root, record_time,
+        EmptyStorage, Inventory, Kept, Memory, Origin, OwnedFile, Root, RootKind, RootState,
+        Session, SubagentLink, is_session_id, ready_root, record_time,
     },
     store::{self, Env},
 };
@@ -119,115 +116,6 @@ pub fn entries(roots: &[Root]) -> Result<Vec<String>, &'static str> {
     let mut keys: Vec<_> = settings.projects.into_keys().collect();
     keys.sort();
     Ok(keys)
-}
-
-pub(crate) fn residual_settings(
-    roots: &[Root],
-    out: &mut Leftovers,
-    excluded: &impl Fn(&str) -> bool,
-    protection: Option<&'static str>,
-) {
-    let path = match account_file(roots) {
-        Ok(path) => path,
-        Err(reason) => {
-            if let Some(home) = ready_root(roots, RootKind::ClaudeHome) {
-                out.unclear(home, None, reason);
-            }
-            return;
-        }
-    };
-    let Some(pointers) = read_optional(
-        path.parent().expect("account file has a parent"),
-        &path,
-        |file| {
-            let text = crate::shared::config_bytes(file)?;
-            Ok(crate::shared::projects(&text)?
-                .into_iter()
-                .filter_map(|p| Some((p.key, p.last?)))
-                .collect::<Vec<_>>())
-        },
-        out,
-    ) else {
-        return;
-    };
-    for (project, id) in pointers {
-        if !excluded(&id) {
-            if Path::new(&project).is_absolute() {
-                out.add(
-                    id,
-                    ResidualLocation::ClaudeSettings {
-                        path: path.clone(),
-                        project: project.into(),
-                    },
-                    1,
-                    protection.or(Some("account settings require separate verification")),
-                );
-            } else {
-                out.unclear(
-                    &path,
-                    Some(1),
-                    "a last-session pointer has an unexpected key",
-                );
-            }
-        }
-    }
-}
-
-pub(crate) fn residual_files(
-    home: &Path,
-    out: &mut Leftovers,
-    excluded: &impl Fn(&str) -> bool,
-    protection: Option<&'static str>,
-) {
-    for kind in ["debug", "session-env", "file-history", "tasks"] {
-        let folder = home.join(kind);
-        let names = match store::checked_entries(home, &folder) {
-            Ok((_, names)) => names,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(_) => {
-                out.unclear(&folder, None, "the storage folder could not be verified");
-                continue;
-            }
-        };
-        for name in names {
-            let Some(text) = name.to_str() else { continue };
-            let id = if kind == "debug" {
-                text.strip_suffix(".txt").unwrap_or_default()
-            } else {
-                text
-            };
-            if !is_session_id(id) || excluded(id) {
-                continue;
-            }
-            let path = folder.join(&name);
-            let (location, reason) = if kind == "debug" {
-                if store::checked_file(home, &path).is_err() {
-                    out.unclear(&path, Some(1), "the debug log could not be verified");
-                    continue;
-                }
-                (ResidualLocation::File(path), protection)
-            } else {
-                let names = match store::checked_entries(home, &path) {
-                    Ok((_, names)) => names,
-                    Err(_) => {
-                        out.unclear(
-                            &path,
-                            Some(1),
-                            "the session directory could not be verified",
-                        );
-                        continue;
-                    }
-                };
-                let reason = if kind == "session-env" && names.is_empty() {
-                    protection
-                } else {
-                    Some("the stored contents or exclusive ownership are unverified")
-                };
-                (ResidualLocation::Directory(path), reason)
-            };
-            out.add(id.into(), location, 1, reason);
-        }
-    }
 }
 
 /// The `env` block of the settings can move folders. Its values are not used: a mention, or

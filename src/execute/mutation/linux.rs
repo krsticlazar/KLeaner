@@ -293,39 +293,6 @@ pub(crate) fn remove_marker(
     Ok(())
 }
 
-pub(crate) fn database_file(lock: &StorageLock, path: &Path) -> io::Result<(File, Identity)> {
-    let dir = lock.directory(path)?;
-    dir.check_private()?;
-    let name = path
-        .file_name()
-        .ok_or_else(|| refused("missing database name"))?;
-    let (file, identity) = checked_file_at(&dir.file, dir.identity, name)?;
-    security(&file)?;
-    closed_file(Provider::Codex, &file)?;
-    Ok((file, identity))
-}
-
-/// During SQLite's transaction never open and close an extra descriptor on the database:
-/// on Unix this can release the process's SQLite locks.
-pub(crate) fn database_unchanged(
-    lock: &StorageLock,
-    path: &Path,
-    identity: Identity,
-) -> io::Result<()> {
-    let dir = lock.directory(path)?;
-    dir.check_private()?;
-    let leaf = store::entry_metadata(path)?;
-    if !leaf.is_file()
-        || !owned(&leaf)
-        || leaf.nlink() != 1
-        || u128::from(leaf.ino()) != identity.file
-        || leaf.dev() != identity.device
-    {
-        return Err(refused("the database was replaced"));
-    }
-    provider_closed(Provider::Codex)
-}
-
 type Check = fn(&File) -> io::Result<()>;
 type Rename = fn(&File, &std::ffi::OsStr, &std::ffi::OsStr) -> io::Result<()>;
 

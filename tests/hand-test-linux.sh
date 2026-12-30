@@ -43,7 +43,7 @@ chmod 700 "$root/display"
 # Only copy the toolchain cache paths into the build environment. The container gets neither.
 export CARGO_HOME=${CARGO_HOME:-"$HOME/.cargo"} RUSTUP_HOME=${RUSTUP_HOME:-"$HOME/.rustup"}
 build() {
-    HOME="$work/build-home" CARGO_BUILD_JOBS=1 nice -n 19 cargo "$@" --locked --offline \
+    HOME="$work/build-home" CARGO_BUILD_JOBS=2 nice -n 19 cargo "$@" --locked --offline \
         --message-format=json-render-diagnostics |
         python3 -c 'import json,sys
 name = sys.argv[1]
@@ -81,6 +81,7 @@ ldd "$app" "$testbin" "${programs[@]}" "${libs[@]}" |
 mode=window
 if $headless; then mode=headless; fi
 echo "Starting a fresh synthetic profile with MCP approvals and project memory. Close the window or press Ctrl+C here to stop."
+echo "Typed prompts and other shared records can stay after Delete."
 nice -n 19 podman run --rm --cpus=2 --network=none --pid=private --userns=keep-id \
     --user "$EUID:$(id -g)" --cap-drop=all --security-opt=no-new-privileges \
     --security-opt=label=disable --http-proxy=false --read-only \

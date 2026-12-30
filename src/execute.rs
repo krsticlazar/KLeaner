@@ -646,7 +646,7 @@ impl Executor<'_> {
                 if let Err(reason) = batch_execution::check_folder_remainder(&current, operation) {
                     return Done::drift(reason);
                 }
-                self.delete_files_checked(operation, current, operation.clone(), program)
+                self.delete_files_checked(operation, current, operation.clone())
             }
             (Subject::SessionGroup { primary_id }, Method::DeleteFiles) => {
                 let ids = [primary_id.clone()];
@@ -674,15 +674,11 @@ impl Executor<'_> {
                 batch_execution::keep_deferred_separate(operation, &mut fresh);
                 if !is_rest(operation, &fresh, 0)
                     || !unit.same_paths(&fresh)
-                    || fresh
-                        .shared_changes
-                        .iter()
-                        .any(|change| !operation.shared_changes.contains(change))
                     || batch::new_leaves(operation, &fresh)
                 {
                     return Done::drift("the session's reviewed effects changed after the preview");
                 }
-                self.delete_files_checked(operation, current, fresh, program)
+                self.delete_files_checked(operation, current, fresh)
             }
             #[cfg(target_os = "linux")]
             (Subject::Project(path), Method::RestrictedMemory) => {
@@ -795,7 +791,6 @@ impl Executor<'_> {
                     )
                 }
             }
-            (Subject::Orphan(id), Method::CleanOrphan) => self.clean_orphan(operation, id),
             #[cfg(target_os = "linux")]
             (Subject::StorageDirectory { path, .. }, Method::PruneStorage)
             | (Subject::Project(path), Method::RestrictedMemory) => {
@@ -863,51 +858,6 @@ impl Executor<'_> {
             remaining,
             Vec::new(),
         )
-    }
-
-    fn clean_orphan(&mut self, operation: &Operation, id: &str) -> Done {
-        #[cfg(windows)]
-        {
-            let _ = (operation, id);
-            Done::untouched(Status::Unsupported, residue::disabled())
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let ids = [id.to_owned()];
-            let checked = self
-                .find()
-                .and_then(|program| self.plan_again(&program, &Request::CleanOrphans(&ids)));
-            let (data, fresh) = match checked {
-                Ok(value) => value,
-                Err(reason) => return Done::untouched(Status::Skipped, reason),
-            };
-            if fresh != *operation {
-                return Done::untouched(
-                    Status::Skipped,
-                    "the orphan evidence changed after the preview",
-                );
-            }
-            let lock = match cleanup::lock(&data) {
-                Ok(lock) => lock,
-                Err(e) => return Done::untouched(Status::Skipped, e.to_string()),
-            };
-            let members = [PlannedSession {
-                id: id.into(),
-                project: None,
-                role: plan::Role::Session,
-                size: 0,
-            }];
-            let leftovers = cleanup::Prepared::new(operation, &members).finish(
-                &lock,
-                data.provider,
-                operation,
-                &members,
-                || self.verify_cleanup(operation, &members),
-            );
-            let mut done = Done::untouched(Status::Deleted, "");
-            add_cleanup(&mut done, leftovers);
-            done
-        }
     }
 
     #[cfg(target_os = "linux")]
@@ -1068,7 +1018,12 @@ impl Executor<'_> {
                                             return Done::untouched(Status::Skipped, reason);
                                         }
                                     };
-                                    if residue::tested(data.provider, program.version) {
+                                    if residue::tested(Provider::Codex, program.version)
+                                        && operation.shared_changes.iter().any(|effect| {
+                                            matches!(effect, SharedEffect::Cleanup(edit)
+                                                if edit.format == residue::Format::Marker)
+                                        })
+                                    {
                                         cleanup = Some(cleanup::Prepared::new(
                                             operation,
                                             &operation.sessions,
@@ -1124,7 +1079,7 @@ impl Executor<'_> {
             return Done::untouched(Status::Skipped, reason);
         };
         #[cfg(target_os = "linux")]
-        let (mut repaired, mut left) = (false, Vec::new());
+        let mut marker_results = None;
         #[cfg(target_os = "linux")]
         if let (Some(cleanup), Some(lock)) = (cleanup, storage)
             && !matches!(failure, Some((Status::Unknown, _)))
@@ -1142,10 +1097,12 @@ impl Executor<'_> {
                 .collect();
             if !gone.is_empty() && lost_in_codex(operation, &before, &after.codex_state).is_empty()
             {
-                repaired = true;
-                left = cleanup.finish(&lock, before.provider, operation, &gone, || {
-                    self.verify_cleanup(operation, &gone)
-                });
+                marker_results =
+                    Some(
+                        cleanup.finish(&lock, before.provider, operation, &gone, || {
+                            self.verify_cleanup(operation, &gone)
+                        }),
+                    );
                 self.next = None;
             }
         }
@@ -1158,17 +1115,39 @@ impl Executor<'_> {
             })
         };
         let after = self.scan_with_next(operation, next, &before.roots);
-        let mut done = verify_codex(operation, &before, &rows, after, &reported, failure);
+        let done = verify_codex(operation, &before, &rows, after, &reported, failure);
         #[cfg(target_os = "linux")]
-        if repaired {
-            left.extend(remaining_shared(&before, operation, true));
-            add_cleanup(&mut done, left);
-        } else if done.status == Status::Deleted {
-            add_cleanup(&mut done, remaining_shared(&before, operation, false));
-        }
-        #[cfg(windows)]
-        if done.status == Status::Deleted {
-            add_cleanup(&mut done, remaining_shared(&before, operation, false));
+        let mut done = done;
+        #[cfg(target_os = "linux")]
+        {
+            let marker_results = marker_results.unwrap_or_else(|| {
+                if done.status != Status::Deleted {
+                    return Vec::new();
+                }
+                operation
+                    .shared_changes
+                    .iter()
+                    .filter_map(|effect| match effect {
+                        SharedEffect::Cleanup(edit)
+                            if edit.format == residue::Format::Marker && !is_gone(&edit.path) =>
+                        {
+                            Some(EffectResult::Failed(format!(
+                                "{} could not be reverified for removal",
+                                edit.path.display()
+                            )))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            });
+            if !marker_results.is_empty() && done.status == Status::Deleted {
+                done.status = Status::Partial;
+                add_reason(
+                    &mut done.reason,
+                    "some reviewed capability markers could not be removed",
+                );
+            }
+            done.leftovers.extend(marker_results);
         }
         #[cfg(target_os = "linux")]
         if let Some(member) = unattempted_gone {
@@ -1255,12 +1234,12 @@ impl Executor<'_> {
     fn delete_files(&mut self, operation: &Operation) -> Done {
         let checked = self
             .find()
-            .and_then(|program| Ok((self.recheck(&program, operation, 0)?, program)));
-        let ((before, fresh), program) = match checked {
+            .and_then(|program| self.recheck(&program, operation, 0));
+        let (before, fresh) = match checked {
             Ok(value) => value,
             Err(reason) => return Done::untouched(Status::Skipped, reason),
         };
-        self.delete_files_checked(operation, before, fresh, program)
+        self.delete_files_checked(operation, before, fresh)
     }
 
     fn delete_files_checked(
@@ -1268,29 +1247,21 @@ impl Executor<'_> {
         operation: &Operation,
         before: ProviderData,
         fresh: Operation,
-        program: Program,
     ) -> Done {
         #[cfg(target_os = "linux")]
         let storage = match self.coordinate(&before) {
             Ok(lock) => lock,
             Err(reason) => return Done::untouched(Status::Skipped, reason),
         };
-        #[cfg(target_os = "linux")]
-        let prepared = residue::tested(before.provider, program.version).then(|| {
-            cleanup::Prepared::new(
-                operation,
-                &residue::claude_members(&before, &operation.sessions),
-            )
-        });
         #[cfg(windows)]
-        let _ = (program, fresh);
+        let _ = fresh;
         let failure = remove(&operation.files, &operation.folders, self.access.processes)
             .err()
             .map(|reason| (Status::Failed, reason));
         let left = remaining(operation);
         let total = operation.files.len() + operation.folders.len();
         let gone = total - left.len();
-        let mut done = checked_roots(
+        let done = checked_roots(
             operation,
             judge(gone, total, failure, left, lost(operation, &before)),
         );
@@ -1298,18 +1269,16 @@ impl Executor<'_> {
             return done;
         }
         #[cfg(target_os = "linux")]
+        let mut done = done;
+        #[cfg(target_os = "linux")]
         self.finish_claude(
             operation,
             &fresh,
             &before,
             &mut done,
             storage.as_deref(),
-            prepared,
+            None,
         );
-        #[cfg(windows)]
-        if done.status == Status::Deleted {
-            add_cleanup(&mut done, remaining_shared(&before, operation, false));
-        }
         done
     }
 
@@ -1324,9 +1293,10 @@ impl Executor<'_> {
         prepared: Option<cleanup::Prepared>,
     ) {
         let original_status = done.status;
+        let purge = matches!(operation.subject, Subject::Project(_));
         if (storage.is_none() || prepared.is_none()) && operation.claude_cleanup.is_empty() {
-            if done.status == Status::Deleted {
-                add_cleanup(done, remaining_shared(before, operation, false));
+            if purge && done.status == Status::Deleted {
+                add_purge_cleanup(done, remaining_purge_shared(before, operation, false));
             }
             return;
         }
@@ -1349,10 +1319,10 @@ impl Executor<'_> {
             let mut results = prepared.finish(storage, Provider::Claude, operation, &gone, || {
                 self.verify_cleanup(operation, &gone)
             });
-            results.extend(remaining_shared(before, operation, true));
-            add_cleanup(done, results);
-        } else if done.status == Status::Deleted && !operation.sessions.is_empty() {
-            add_cleanup(done, remaining_shared(before, operation, false));
+            results.extend(remaining_purge_shared(before, operation, true));
+            add_purge_cleanup(done, results);
+        } else if purge && done.status == Status::Deleted && !operation.sessions.is_empty() {
+            add_purge_cleanup(done, remaining_purge_shared(before, operation, false));
         }
         let temp = ready_root(&before.roots, RootKind::ClaudeTemp);
         let temp_lock = temp
@@ -1580,7 +1550,7 @@ impl Executor<'_> {
         let _ = fresh;
         #[cfg(windows)]
         if done.status == Status::Deleted && !operation.sessions.is_empty() {
-            add_cleanup(&mut done, remaining_shared(&before, operation, false));
+            add_purge_cleanup(&mut done, remaining_purge_shared(&before, operation, false));
         }
 
         let again = |path| {
@@ -1749,7 +1719,7 @@ fn codex_command_members(
     seen.into_iter().map(str::to_owned).collect()
 }
 
-fn add_cleanup(done: &mut Done, leftovers: Vec<EffectResult>) {
+fn add_purge_cleanup(done: &mut Done, leftovers: Vec<EffectResult>) {
     if !leftovers.is_empty() {
         if done.status == Status::Deleted
             && leftovers
@@ -1766,12 +1736,12 @@ fn add_cleanup(done: &mut Done, leftovers: Vec<EffectResult>) {
     }
 }
 
-fn remaining_shared(
+fn remaining_purge_shared(
     data: &ProviderData,
     operation: &Operation,
     unplanned_only: bool,
 ) -> Vec<EffectResult> {
-    residue::paths(&data.roots, data.provider, &operation.sessions)
+    residue::purge_paths(&data.roots)
         .into_iter()
         .filter_map(|(path, format)| {
             let planned = operation.shared_changes.iter().any(|effect| {
@@ -1779,12 +1749,6 @@ fn remaining_shared(
                 SharedEffect::Cleanup(edit) if edit.path == path && edit.format == format)
             });
             if unplanned_only && planned {
-                return None;
-            }
-            if cfg!(windows)
-                && matches!(format, residue::Format::Turns | residue::Format::Logs)
-                && is_gone(&path)
-            {
                 return None;
             }
             match residue::inspect(&path, format, &operation.sessions) {
@@ -3521,42 +3485,103 @@ fn main() {
     }
 
     #[test]
-    fn entries_in_the_session_index_are_leftovers() {
-        let lab = Lab::codex(&[A]);
-        let index = lab.fixture.path("codex č 東/session_index.jsonl");
-        let row = |id: &str| format!("{{\"id\":\"{id}\",\"thread_name\":\"a name\"}}\n");
-        write(&index, &(row(A) + &row(B)));
-        lab.deletes(A, &[A], &[A]);
-        let results = lab.delete(&[A]);
-        assert_eq!(statuses(&results), [Deleted], "{results:?}");
-        assert_eq!(lab.log(), [A]);
-        assert_eq!(fs::read_to_string(&index).unwrap(), row(A) + &row(B));
-        assert!(
-            results[0].reason.contains("unrecognized")
-                || results[0]
-                    .leftovers
-                    .iter()
-                    .any(|effect| effect.to_string().contains("unrecognized"))
+    fn single_delete_keeps_shared_bytes_except_for_the_native_command() {
+        let lab = claude();
+        let history = lab.fixture.home("history.jsonl");
+        let settings = lab.fixture.home(".claude.json");
+        let project = lab.fixture.path("my app");
+        write(
+            &history,
+            &format!(
+                "{}\r\n",
+                serde_json::json!({
+                    "sessionId": A, "project": project, "display": "typed prompt", "timestamp": 1,
+                })
+            ),
+        );
+        write(&settings, &serde_json::json!({
+            "projects": { project.to_str().unwrap(): {"lastSessionId": A, "allowedTools":["Read"]} },
+        }).to_string());
+        let shared = [history, settings];
+        let before = shared.each_ref().map(|file| fs::read(file).unwrap());
+        assert_eq!(statuses(&lab.delete(&[A])), [Deleted]);
+        assert_eq!(
+            shared.each_ref().map(|file| fs::read(file).unwrap()),
+            before
         );
 
-        // Codex leaves something that is not a file.
-        let lab = Lab::codex(&[A]);
-        let index = lab.fixture.path("codex č 東/session_index.jsonl");
-        lab.deletes(A, &[A], &[A]);
-        let script = lab.fixture.path(&format!("bin/{A}.txt"));
-        let folder = lab.fixture.path("folder");
-        fs::create_dir(&folder).unwrap();
-        let text = fs::read_to_string(&script).unwrap();
-        let rename = format!("rename|{}|{}\n", folder.display(), index.display());
-        fs::write(&script, text + &rename).unwrap();
-        let results = lab.delete(&[A]);
-        assert_eq!(statuses(&results), [Deleted], "{results:?}");
-        assert_eq!(results[0].leftovers.len(), 1, "{results:?}");
-        assert!(
-            results[0].leftovers[0]
-                .to_string()
-                .contains("session_index.jsonl")
-        );
+        for native_updates_index in [false, true] {
+            let lab = Lab::codex(&[A, B]);
+            let home = lab.fixture.path("codex č 東");
+            let history = home.join("history.jsonl");
+            let index = home.join("session_index.jsonl");
+            write(
+                &history,
+                &format!(
+                    "{}\r\n",
+                    serde_json::json!({
+                        "session_id": A, "text": "typed prompt", "ts": 1,
+                    })
+                ),
+            );
+            let index_row = |id| {
+                format!(
+                    "{}\r\n",
+                    serde_json::json!({
+                        "id": id, "thread_name": "fixture", "updated_at": "2026-01-01T00:00:00Z",
+                    })
+                )
+            };
+            let index_before = index_row(A) + &index_row(B);
+            write(&index, &index_before);
+            let turns = lab.fixture.path("databases/turn_metadata_1.sqlite");
+            let logs = lab.fixture.path("databases/logs_2.sqlite");
+            change(
+                &turns,
+                &format!("CREATE TABLE turns (rollout TEXT); INSERT INTO turns VALUES ('{A}')"),
+            );
+            change(
+                &logs,
+                &format!("CREATE TABLE logs (thread_id TEXT); INSERT INTO logs VALUES ('{A}')"),
+            );
+            let memories = lab.fixture.path("databases/memories_1.sqlite");
+            change(
+                &memories,
+                &format!(
+                    "CREATE TABLE stage1_outputs (thread_id TEXT); INSERT INTO stage1_outputs VALUES ('{A}')"
+                ),
+            );
+            let preserved = [history, turns, logs, memories];
+            let before = preserved.each_ref().map(|file| fs::read(file).unwrap());
+
+            lab.deletes(A, &[A], &[A]);
+            let expected_index = if native_updates_index {
+                let script = lab.fixture.path(&format!("bin/{A}.txt"));
+                let native_index = lab.fixture.path("bin/native-index");
+                let after = index_row(B);
+                write(&native_index, &after);
+                let text = fs::read_to_string(&script).unwrap();
+                write(
+                    &script,
+                    &(text + &format!("copy|{}|{}\n", native_index.display(), index.display())),
+                );
+                after
+            } else {
+                index_before
+            };
+            let native_state = lab.fixture.path(&format!("bin/{A}.sqlite"));
+            let state = lab.fixture.path("databases/state_5.sqlite");
+
+            let results = lab.delete(&[A]);
+            assert_eq!(statuses(&results), [Deleted], "{results:?}");
+            assert_eq!(lab.log(), [A]);
+            assert_eq!(
+                preserved.each_ref().map(|file| fs::read(file).unwrap()),
+                before
+            );
+            assert_eq!(fs::read(&index).unwrap(), expected_index.as_bytes());
+            assert_eq!(fs::read(state).unwrap(), fs::read(native_state).unwrap());
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -3612,12 +3637,6 @@ fn main() {
         assert_eq!(statuses(&results), [Deleted], "{results:?}");
         assert_eq!(lab.log(), [A]);
         assert_eq!(fs::read_to_string(&index).unwrap(), row);
-        assert!(
-            results[0]
-                .leftovers
-                .iter()
-                .any(|left| left.to_string().contains("turn_metadata_1.sqlite"))
-        );
     }
 
     #[test]
@@ -4351,8 +4370,7 @@ fn main() {
     }
 
     #[test]
-    fn storage_and_residual_subjects_cannot_run_a_session_command() {
-        use crate::model::{ResidualLocation, VerifiedResidual};
+    fn a_storage_subject_cannot_run_a_session_command() {
         let lab = claude();
         let plan = lab.plan(Request::Delete(&ids(&[A])));
         let mut operation = plan.operations[0].clone();
@@ -4374,24 +4392,14 @@ fn main() {
             #[cfg(target_os = "linux")]
             batch_storage: None,
         };
-        let subjects = [
-            Subject::StorageDirectory {
-                root: lab.fixture.home("projects"),
-                path: lab.fixture.home("projects/p"),
-            },
-            Subject::Residual(VerifiedResidual {
-                session_id: A.into(),
-                location: ResidualLocation::Jsonl(lab.fixture.home("history.jsonl")),
-                count: 1.try_into().unwrap(),
-            }),
-        ];
-        for subject in subjects {
-            assert!(subject.primary_id().is_none());
-            operation.subject = subject;
-            let result = executor.operation(&operation, None);
-            assert_eq!(result.status, Unsupported);
-            assert!(path.exists());
-        }
+        operation.subject = Subject::StorageDirectory {
+            root: lab.fixture.home("projects"),
+            path: lab.fixture.home("projects/p"),
+        };
+        assert!(operation.subject.primary_id().is_none());
+        let result = executor.operation(&operation, None);
+        assert_eq!(result.status, Unsupported);
+        assert!(path.exists());
     }
 
     #[test]

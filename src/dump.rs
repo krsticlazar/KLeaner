@@ -2,7 +2,7 @@
 
 use crate::{
     inventory::{self, ProviderData},
-    model::{Kept, Project, Provider, ResidualLocation, RootKind, RootState, RunState, Session},
+    model::{Kept, Project, Provider, RootKind, RootState, RunState, Session},
     proc::Processes,
 };
 use std::{
@@ -113,47 +113,6 @@ fn write_leftovers(out: &mut String, data: &ProviderData) -> fmt::Result {
             shown(&empty.path)
         )?;
     }
-    let found = data.leftovers();
-    for record in found.records {
-        let evidence = record.evidence;
-        let (path, kind) = match &evidence.location {
-            ResidualLocation::Jsonl(path) => (path, "JSONL"),
-            ResidualLocation::File(path) | ResidualLocation::Directory(path) => {
-                (path, "stored entry")
-            }
-            ResidualLocation::Sqlite { database, table } => (database, table.as_str()),
-            ResidualLocation::ClaudeSettings { path, .. } => (path, "last-session reference"),
-        };
-        writeln!(
-            out,
-            "  residual: {} {kind} record(s) for {} in {}; {}",
-            evidence.count,
-            evidence.session_id,
-            shown(path),
-            record
-                .protection
-                .unwrap_or("no session found in the checked storage"),
-        )?;
-    }
-    if !found.project_history.is_empty() {
-        let count: usize = found.project_history.values().sum();
-        writeln!(
-            out,
-            "  protected project history: {count} record(s) across {} project path(s), session ownership unknown",
-            found.project_history.len()
-        )?;
-    }
-    for item in found.unclear {
-        let count = item
-            .count
-            .map_or(String::new(), |count| format!("{count} record(s), "));
-        writeln!(
-            out,
-            "  unverified: {}, {count}{}",
-            shown(&item.path),
-            item.reason
-        )?;
-    }
     Ok(())
 }
 
@@ -217,7 +176,7 @@ fn shown(path: &Path) -> String {
 mod tests {
     use super::*;
     use crate::{
-        plan::tests::{A, B, Fixture},
+        plan::tests::{A, Fixture},
         proc::tests::with_a_secret,
     };
 
@@ -236,27 +195,5 @@ mod tests {
             text.contains("quit the app") && !text.contains("SECRET"),
             "{text}"
         );
-    }
-    #[test]
-    fn the_dump_reports_leftovers_without_record_values() {
-        let fixture = Fixture::new();
-        let path = fixture.home("projects/-unknown-checkout");
-        std::fs::create_dir(&path).unwrap();
-        let history = format!(
-            "{{\"sessionId\":\"{A}\",\"display\":\"SECRET-PROMPT\"}}\n{{\"display\":\"SECRET-PROMPT\",\"sessionId\":\"{B}\",\"sessionId\":\"{A}\"}}\n"
-        );
-        std::fs::write(fixture.home("history.jsonl"), history).unwrap();
-        let settings = serde_json::json!({"projects": {
-            fixture.path("SECRET-SETTINGS-KEY").to_str().unwrap():
-                {"lastSessionId":A,"mcpServers":{"name":{"env":{"TOKEN":"SECRET-TOKEN"}}}}
-        }});
-        std::fs::write(fixture.home(".claude.json"), settings.to_string()).unwrap();
-        let mut text = String::new();
-        write(&mut text, &fixture.collect()).unwrap();
-        assert!(text.contains("original project unknown"));
-        assert!(text.contains(&format!("1 JSONL record(s) for {A}")));
-        assert!(text.contains("last-session reference"));
-        assert!(text.contains("records with unknown or conflicting keys"));
-        assert!(!text.contains("SECRET") && !text.contains(B), "{text}");
     }
 }

@@ -1,7 +1,6 @@
 //! The main screen. It shows inventories and keeps the selection; it changes no data itself.
 
 use std::{
-    collections::BTreeMap,
     ffi::OsString,
     io,
     path::{Path, PathBuf},
@@ -33,7 +32,7 @@ use super::{
 };
 use crate::{
     inventory::{self, Cache},
-    model::{Project, Provider, ResidualLocation, RootState, RunState, Subject},
+    model::{Project, Provider, RootState, RunState},
     plan::batch::Selection,
     proc::{Processes, running_texts},
     run,
@@ -442,6 +441,7 @@ impl App {
         }
         let tab = &self.tabs[self.current];
         if tab.filter.status == Status::Leftovers {
+            #[cfg(target_os = "linux")]
             self.leftover_actions(ui);
             return;
         }
@@ -625,7 +625,7 @@ impl App {
         widgets::wrapped(
             ui,
             if self.current == 1 {
-                "Purge reviews this whole project for removal of private memory, typed prompts and its settings entry. Delete all sessions keeps project memory."
+                "Purge reviews this whole project for removal of private memory, typed prompts and its settings entry. Delete all sessions keeps project memory. Typed prompts and other shared records can stay after Delete."
             } else {
                 NO_PURGE
             },
@@ -636,52 +636,24 @@ impl App {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn leftover_actions(&mut self, ui: &mut Ui) {
-        let tab = &self.tabs[self.current];
-        let mut request = None;
-        ui.horizontal_wrapped(|ui| {
-            #[cfg(target_os = "linux")]
-            if !tab.empty.is_empty() {
-                let label = if tab.empty.len() == 1 {
-                    "Remove empty folder"
-                } else {
-                    "Remove empty folders"
-                };
-                if widgets::large_button(ui, Some(icons::TRASH), label, label).clicked() {
-                    request = Some(Request::RemoveEmpty(tab.empty.iter().cloned().collect()));
-                }
-            }
-            if !tab.orphans.is_empty()
-                && widgets::large_button(
-                    ui,
-                    Some(icons::TRASH),
-                    "Review orphan cleanup",
-                    "Review orphan cleanup",
-                )
-                .clicked()
-            {
-                request = Some(Request::CleanOrphans(tab.orphans.iter().cloned().collect()));
-            }
-        });
-        #[cfg(target_os = "linux")]
-        let empty = tab.empty.len();
-        #[cfg(windows)]
-        let empty = 0;
-        if empty + tab.orphans.len() == 0 {
-            widgets::wrapped(
-                ui,
-                "Select an empty folder or eligible orphan ID to review removal. Protected records are listed with their reason.",
-            );
+        let empty = self.tabs[self.current].empty.len();
+        if empty == 0 {
+            return;
+        }
+        let label = if empty == 1 {
+            "Remove empty folder"
         } else {
-            ui.label(format!(
-                "{} and {} selected",
-                count_text(empty, "empty folder"),
-                count_text(tab.orphans.len(), "orphan ID")
-            ));
-        }
-        if let Some(request) = request {
-            self.request(request, ui.ctx());
-        }
+            "Remove empty folders"
+        };
+        ui.horizontal_wrapped(|ui| {
+            if widgets::large_button(ui, Some(icons::TRASH), label, label).clicked() {
+                let paths = self.tabs[self.current].empty.iter().cloned().collect();
+                self.request(Request::RemoveEmpty(paths), ui.ctx());
+            }
+            ui.label(format!("{} selected", count_text(empty, "empty folder")));
+        });
     }
 
     fn leftover_list(ui: &mut Ui, loaded: &Loaded, tab: &mut Tab) {
@@ -690,7 +662,6 @@ impl App {
         egui::ScrollArea::vertical().id_salt("leftovers").show(ui, |ui| {
             widgets::scroll_keys(ui);
             let data = &loaded.data;
-            let residuals = &loaded.leftovers;
             if data.provider == Provider::Claude {
                 widgets::section_heading(ui, "Empty storage folders");
                 if data.empty_storage.is_empty() {
@@ -714,64 +685,16 @@ impl App {
                     widgets::wrapped(ui, "Empty-folder removal is unavailable on Windows. Review a known project in No sessions left if it appears there.");
                 }
             }
-            widgets::section_heading(ui, "Old session records");
-            let mut groups = BTreeMap::<_, Vec<_>>::new();
-            for record in &residuals.records {
-                groups.entry(&record.evidence.session_id).or_default().push(record);
-            }
-            if groups.is_empty() {
-                ui.label("No old session records found.");
-            }
-            for (id, records) in groups {
-                let descriptions: Vec<_> = records.iter().map(|r| Subject::Residual(r.evidence.clone()).to_string()).collect();
-                if !matches(id) && !descriptions.iter().any(|label| matches(label)) { continue; }
-                let has = |test: fn(&ResidualLocation) -> bool| records.iter().any(|r| r.protection.is_none() && test(&r.evidence.location));
-                let reason = if cfg!(windows) {
-                    Some(crate::residue::disabled())
-                } else if data.provider == Provider::Claude {
-                    Some("An orphan ID does not establish Claude ownership. Review Purge if you know the project.")
-                } else if !has(|location| matches!(location, ResidualLocation::Jsonl(path) if path.ends_with("history.jsonl")))
-                    || !has(|location| matches!(location, ResidualLocation::File(path) if path.parent().is_some_and(|p| p.ends_with("tui-thread-reference-capabilities"))))
-                {
-                    Some("Removal needs both an exact history record and a verified capability marker. Check for a restorable session.")
-                } else {
-                    None
-                };
-                if let Some(reason) = reason {
-                    widgets::wrapped(ui, &format!("{id} · Kept · {reason}"));
-                } else {
-                    let mut selected = tab.orphans.contains(id);
-                    if widgets::checkbox(ui, &mut selected, id).changed() {
-                        if selected { tab.orphans.insert(id.clone()); }
-                        else { tab.orphans.remove(id); }
-                    }
-                }
-                widgets::wrapped(ui, "No restorable session found in the inspected storage · original project unknown");
-                for (record, label) in records.iter().zip(descriptions) {
-                    let label = record.protection.map_or(label.clone(), |reason| format!("{label} · {reason}"));
-                    widgets::wrapped(ui, &label);
-                }
-            }
-            if !residuals.unclear.is_empty() || !residuals.project_history.is_empty() || loaded.unassigned_leftovers().next().is_some() {
+            if loaded.unassigned_leftovers().next().is_some() {
                 widgets::section_heading(ui, "Protected or unassigned data");
-                for entry in &residuals.unclear {
-                    let path = path_text(&entry.path);
-                    if !matches(&path) { continue; }
-                    let count = entry.count.map_or("Count unknown".into(), |n| count_text(n, "record"));
-                    widgets::wrapped(ui, &format!("{path} · {count} · {}", entry.reason));
-                }
-                for (path, count) in &residuals.project_history {
-                    let path = path_text(path);
-                    if matches(&path) {
-                        widgets::wrapped(ui, &format!("{path} · {} without a session ID. Review a known project with Purge.", count_text(*count, "prompt record")));
-                    }
-                }
                 for entry in loaded.unassigned_leftovers() {
                     let path = path_text(&entry.path);
                     if matches(&path) {
                         widgets::wrapped(ui, &format!("{path} · {}", entry.reason));
                     }
                 }
+            } else if data.provider == Provider::Codex {
+                ui.label("No protected or unassigned storage found.");
             }
         });
     }
