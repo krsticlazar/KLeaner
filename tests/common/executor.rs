@@ -33,6 +33,7 @@ pub enum Mode {
     /// Only makes the plan.
     Preview,
     Execute,
+    Batch,
     CleanOrphans,
     /// Executes a plan to archive, or to bring back from the archive.
     Archive,
@@ -97,6 +98,7 @@ pub fn run(
         "provider": provider,
         "targets": targets,
         "preview": mode == Mode::Preview,
+        "batch": mode == Mode::Batch,
         "wait": mode == Mode::Wait,
         "orphans": mode == Mode::CleanOrphans,
         "archive": match mode {
@@ -233,7 +235,26 @@ fn executor_process() {
             None => Request::Delete(&targets),
         }
     };
-    let plan = plan::plan(&data, program.version, &request_for_plan, &check_paths);
+    let access = Access {
+        env: &lookup,
+        processes: &processes,
+        find: &find,
+        folder: &folder,
+        timeout,
+        proceed: &|_| true,
+    };
+    let plan = if request["batch"] == true {
+        execute::preview_batch(
+            &plan::batch::Selection {
+                selected: targets.clone(),
+                visible: targets.iter().cloned().collect(),
+                ..Default::default()
+            },
+            &access,
+        )
+    } else {
+        plan::plan(&data, program.version, &request_for_plan, &check_paths)
+    };
     println!("{plan:#?}");
     let blocked: Vec<_> = plan
         .blocked
@@ -257,15 +278,11 @@ fn executor_process() {
     if request["preview"] != true
         && let Some(plan) = plan.confirm(&accepted)
     {
-        let access = Access {
-            env: &lookup,
-            processes: &processes,
-            find: &find,
-            folder: &folder,
-            timeout,
-            proceed: &|_| true,
+        let found = if request["batch"] == true {
+            execute::execute_batch(plan, &access, cache).results
+        } else {
+            execute::execute(plan, &access, cache)
         };
-        let found = execute::execute(plan, &access, cache);
         println!("{:#?}", found);
         if !request["archive"].is_null() {
             assert!(found.iter().all(|r| r.reclaimed() == Some(0)));

@@ -1,6 +1,9 @@
 //! Decides exactly what an action would do from a fresh inventory and read-only storage checks.
 //! Planning never changes a file or starts a program.
 
+#[path = "plan/batch.rs"]
+pub(crate) mod batch;
+
 use crate::{
     claude::{folder_name, same_folder_name},
     codex,
@@ -73,6 +76,11 @@ pub enum Request<'a> {
         project: &'a Path,
         dry_run: Result<DryRun, String>,
     },
+    #[allow(dead_code)] // TASK-031 supplies the selection and review UI.
+    PurgeBatch {
+        selection: &'a batch::Selection,
+        dry_runs: &'a batch::DryRuns,
+    },
     Archive(&'a [String]),
     Unarchive(&'a [String]),
 }
@@ -103,6 +111,7 @@ pub struct Contents {
     /// What the inventory could not see.
     pub notes: Vec<&'static str>,
     pub acknowledgements: Vec<Acknowledgement>,
+    pub batch: Option<batch::Review>,
 }
 
 impl Deref for Plan {
@@ -115,15 +124,69 @@ impl Deref for Plan {
 impl Contents {
     /// An estimate: file lengths, not space on disk.
     pub fn reclaimed(&self) -> u64 {
+        if self.batch.is_some() {
+            return self
+                .operations
+                .iter()
+                .map(|op| {
+                    let files = total(&op.files)
+                        + op.deferred_results
+                            .as_ref()
+                            .map_or(0, |deferred| total(&deferred.files));
+                    #[cfg(target_os = "linux")]
+                    return files
+                        + op.claude_cleanup
+                            .iter()
+                            .map(crate::claude::cleanup::Leaf::size)
+                            .sum::<u64>();
+                    #[cfg(windows)]
+                    files
+                })
+                .sum();
+        }
         self.operations.iter().map(|o| o.reclaimed).sum()
     }
 }
 
 impl Plan {
+    pub(crate) fn from_batch(contents: Contents) -> Self {
+        debug_assert!(contents.batch.is_some());
+        Self(contents)
+    }
+
+    pub(crate) fn set_batch_program(&mut self, program: PathBuf) {
+        if let Some(batch) = &mut self.0.batch {
+            batch.program = Some(program);
+        }
+    }
+
     /// The user's answer. `None` if the plan is empty or something was not accepted.
     pub fn confirm(&self, accepted: &[Acknowledgement]) -> Option<ConfirmedPlan> {
+        self.confirm_batch(accepted, false)
+    }
+
+    /// The size acknowledgement covers the complete batch, including descendants.
+    pub(crate) fn confirm_batch(
+        &self,
+        accepted: &[Acknowledgement],
+        large: bool,
+    ) -> Option<ConfirmedPlan> {
         let complete = self.acknowledgements.iter().all(|a| accepted.contains(a));
-        (complete && !self.operations.is_empty()).then(|| ConfirmedPlan(self.clone()))
+        (complete && !self.operations.is_empty() && (large || !self.large_batch()))
+            .then(|| ConfirmedPlan(self.clone()))
+    }
+
+    pub(crate) fn large_batch(&self) -> bool {
+        self.batch.is_some()
+            && (self.reclaimed() >= 1 << 30
+                || self
+                    .operations
+                    .iter()
+                    .flat_map(|op| &op.sessions)
+                    .map(|s| &s.id)
+                    .collect::<HashSet<_>>()
+                    .len()
+                    >= 20)
     }
 }
 
@@ -229,6 +292,47 @@ impl DeferredResults {
 
     pub(crate) fn includes_folder(&self, path: &Path) -> bool {
         self.folders.iter().any(|folder| folder.path == path)
+    }
+
+    pub(crate) fn remainder(&self) -> Result<Option<Self>, String> {
+        let mut rest = self.clone();
+        rest.files.clear();
+        rest.folders.clear();
+        rest.identities.clear();
+        let entries = self
+            .files
+            .iter()
+            .map(|f| (&f.root, &f.file.path, false))
+            .chain(self.folders.iter().map(|f| (&f.root, &f.path, true)));
+        for ((root, path, dir), approved) in entries.zip(&self.identities) {
+            let current = if dir {
+                store::checked_directory(root, path)
+            } else {
+                store::checked_file(root, path)
+            };
+            match current {
+                Ok((_, identity)) if &identity == approved => {
+                    rest.identities.push(identity);
+                    if dir {
+                        rest.folders.push(PlannedFolder {
+                            root: root.clone(),
+                            path: path.clone(),
+                        });
+                    } else {
+                        rest.files
+                            .extend(self.files.iter().filter(|f| f.file.path == *path).cloned());
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                _ => return Err("the retained tool results changed after review".into()),
+            }
+        }
+        if rest.identities.is_empty() {
+            Ok(None)
+        } else {
+            rest.check()?;
+            Ok(Some(rest))
+        }
     }
 }
 
@@ -338,6 +442,8 @@ pub enum Method {
     PruneStorage,
     #[cfg(target_os = "linux")]
     RestrictedMemory,
+    #[cfg(target_os = "linux")]
+    FinishReviewed,
     /// The provider's program does the work, and `files` are what it is expected to change. Each
     /// command is an argument list that starts with the program's name. The first failure ends the
     /// operation, so a session is kept if one of its side chats could not be deleted.
@@ -798,6 +904,17 @@ pub fn plan(
     request: &Request,
     check_paths: PathCheck,
 ) -> Plan {
+    plan_with(data, version, request, check_paths, &[], false)
+}
+
+fn plan_with(
+    data: &ProviderData,
+    version: Option<Version>,
+    request: &Request,
+    check_paths: PathCheck,
+    nested_first: &[PathBuf],
+    ordered_delete: bool,
+) -> Plan {
     let mut plan = Contents {
         provider: data.provider,
         roots: data.roots.clone(),
@@ -807,12 +924,13 @@ pub fn plan(
         warnings: Vec::new(),
         notes: data.notes.clone(),
         acknowledgements: Vec::new(),
+        batch: None,
     };
     let mut obstacle = None;
     match check_version(
         data.provider,
         version,
-        matches!(request, Request::Purge { .. }),
+        matches!(request, Request::Purge { .. } | Request::PurgeBatch { .. }),
     ) {
         Ok(None) => {}
         Ok(Some(warning)) => {
@@ -846,6 +964,12 @@ pub fn plan(
     const NO_PROJECT: &str = "the project is not in the list";
 
     let (action, selected): (_, Vec<&str>) = match request {
+        Request::PurgeBatch {
+            selection,
+            dry_runs,
+        } => {
+            return batch::plan(plan, data, version, selection, dry_runs, check_paths);
+        }
         Request::Delete(ids) => (Action::Delete, ids.iter().map(String::as_str).collect()),
         #[cfg(target_os = "linux")]
         Request::PruneStorage(path) => {
@@ -946,10 +1070,17 @@ pub fn plan(
                     BlockKind::Scope,
                     PurgeFailure::blocked(vec![reason.clone()]),
                 )),
-                (None, Some(found), Ok(dry_run)) => {
-                    purge(data, &graph, project, found, dry_run, check_paths, version)
-                        .map_err(|reasons| (BlockKind::Scope, reasons))
-                }
+                (None, Some(found), Ok(dry_run)) => purge(
+                    data,
+                    &graph,
+                    project,
+                    found,
+                    dry_run,
+                    check_paths,
+                    version,
+                    nested_first,
+                )
+                .map_err(|reasons| (BlockKind::Scope, reasons)),
             };
             match result {
                 Ok((operation, warnings)) => {
@@ -1017,7 +1148,7 @@ pub fn plan(
 
     let mut set = HashSet::new();
     let mut selected: Vec<_> = selected.into_iter().filter(|id| set.insert(*id)).collect();
-    if action == Action::Delete {
+    if action == Action::Delete && !ordered_delete {
         let (mut queue, covered): (Vec<_>, Vec<_>) = selected
             .into_iter()
             .partition(|id| graph.covered_by(id, &set).is_none());
@@ -1072,7 +1203,13 @@ pub fn plan(
                         ],
                     ));
                 }
-                session_operation(data, action, &members, check_paths, version, &planned_first)
+                let no_consumer_removed = HashSet::new();
+                let removed = if ordered_delete && data.provider == Provider::Claude {
+                    &no_consumer_removed
+                } else {
+                    &planned_first
+                };
+                session_operation(data, action, &members, check_paths, version, removed)
                     .map_err(|e| (BlockKind::Scope, vec![e]))
             });
         match result {
@@ -1628,6 +1765,23 @@ impl Item {
 }
 
 impl DryRun {
+    pub(crate) fn is_remainder_of(&self, approved: &Self) -> bool {
+        self.project == approved.project
+            && self.similar == approved.similar
+            && self.notes == approved.notes
+            && self.items.iter().all(|item| {
+                approved.items.iter().any(|old| {
+                    old.kind == item.kind
+                        && old.value == item.value
+                        && (old.kind == ItemKind::Filter
+                            || old.description == item.description
+                            || (old.kind == ItemKind::Folder
+                                && old.description == "project transcripts (.jsonl) and memory/"
+                                && item.description == "project transcripts (.jsonl)"))
+                })
+            })
+    }
+
     /// The settings entry and the prompts, which are parts of files that stay.
     pub fn shared(&self) -> impl Iterator<Item = &str> {
         let shared = |item: &&Item| matches!(item.kind, ItemKind::Config | ItemKind::Filter);
@@ -1778,6 +1932,7 @@ impl PurgeFailure {
 }
 
 /// The scope comes from the dry run. The inventory is only used to check and describe it.
+#[allow(clippy::too_many_arguments)]
 fn purge(
     data: &ProviderData,
     graph: &Graph,
@@ -1786,6 +1941,7 @@ fn purge(
     dry_run: &DryRun,
     check_paths: PathCheck,
     version: Option<Version>,
+    nested_first: &[PathBuf],
 ) -> Result<(Operation, Vec<String>), PurgeFailure> {
     let mut members = Vec::new();
     // Each reason once, with the sessions that have it.
@@ -1827,12 +1983,17 @@ fn purge(
     let inside = key(path) + std::path::MAIN_SEPARATOR_STR;
     let below = |other: &Path| key(other).starts_with(&inside);
     let projects = data.projects.iter().filter_map(|p| p.path.as_deref());
-    reasons.extend(projects.clone().filter(|p| below(p)).map(|p| {
-        format!(
-            "{} is below this folder and has sessions. Delete or purge it first",
-            p.display()
-        )
-    }));
+    reasons.extend(
+        projects
+            .clone()
+            .filter(|p| below(p) && !nested_first.iter().any(|earlier| key(earlier) == key(p)))
+            .map(|p| {
+                format!(
+                    "{} is below this folder and has sessions. Delete or purge it first",
+                    p.display()
+                )
+            }),
+    );
     if !reasons.is_empty() {
         return Err(PurgeFailure::broad(reasons));
     }
@@ -2569,7 +2730,9 @@ pub mod tests {
                 Method::Purge { command, .. } => vec![command.clone()],
                 Method::DeleteFiles | Method::CleanOrphan => Vec::new(),
                 #[cfg(target_os = "linux")]
-                Method::PruneStorage | Method::RestrictedMemory => Vec::new(),
+                Method::PruneStorage | Method::RestrictedMemory | Method::FinishReviewed => {
+                    Vec::new()
+                }
             })
             .collect()
     }

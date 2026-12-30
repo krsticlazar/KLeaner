@@ -1107,6 +1107,10 @@ fn describe(request: &Request, preview: &Preview) -> Vec<Line> {
             Method::PruneStorage | Method::RestrictedMemory => {
                 lines.push(Line::text("Remove only the reviewed storage entries"))
             }
+            #[cfg(target_os = "linux")]
+            Method::FinishReviewed => lines.push(Line::text(
+                "Finish the reviewed cleanup for deleted sessions",
+            )),
             Method::DeleteFiles => lines.push(Line::text(
                 "KLeaner deletes these files, then these folders once they are empty:",
             )),

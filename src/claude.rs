@@ -919,7 +919,8 @@ impl Transcript {
                 let row = line
                     .strip_suffix(b"\n")
                     .filter(|line| line.starts_with(b"{"))
-                    .and_then(|line| serde_json::from_slice::<Row>(line).ok());
+                    .and_then(|line| std::str::from_utf8(line).ok())
+                    .and_then(|line| serde_json::from_str::<Row>(line).ok());
                 let Some(row) = row else {
                     unknown = true;
                     return;
@@ -1500,6 +1501,24 @@ pub mod tests {
         assert!(inventory.sessions.iter().all(|s| !s.blocked.is_empty()));
         let files: usize = inventory.sessions.iter().map(|s| s.files.len()).sum();
         assert_eq!(files, 3);
+    }
+
+    #[test]
+    fn invalid_utf8_in_an_ignored_transcript_field_blocks_deletion() {
+        let fixture = Fixture::new();
+        fixture.session("demo", A);
+        let path = fixture.project("demo");
+        let mut bytes = row(A, &path).into_bytes();
+        bytes.extend_from_slice(b"{\"type\":\"user\",\"ignored\":\"\xff\"}\n");
+        fs::write(
+            fixture.path(&format!("{}/{A}.jsonl", fixture.folder("demo"))),
+            bytes,
+        )
+        .unwrap();
+        assert_eq!(
+            fixture.inventory().sessions[0].blocked,
+            ["its transcript has a record in an unknown format"]
+        );
     }
 
     #[test]

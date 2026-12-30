@@ -100,6 +100,32 @@ fn describe(plan: &Plan, _program: Option<Program>) -> String {
         };
         line(format!("must be accepted: {needed}"));
     }
+    if let Some(batch) = &plan.batch {
+        if plan.large_batch() {
+            line("must be accepted: the size of the batch".into());
+        }
+        for project in &batch.projects {
+            line(format!(
+                "project {}: {} selected of {}, {} hidden, {} additional, {} dependent, {} bytes",
+                project.path.display(),
+                project.selected.len(),
+                project.total.len(),
+                project.hidden.len(),
+                project.additional.len(),
+                project.dependencies.len(),
+                project.bytes
+            ));
+            for path in &project.storage {
+                line(format!("  storage: {}", path.display()));
+            }
+            if let Some(count) = project.prompt_count {
+                line(format!("  reviewed prompt records: {count}"));
+            }
+            for reason in &project.native_blocks {
+                line(format!("  native purge: {}", reason.detail));
+            }
+        }
+    }
     for operation in &plan.operations {
         line(String::new());
         line(format!("operation: {}", operation.subject));
@@ -119,6 +145,10 @@ fn describe(plan: &Plan, _program: Option<Program>) -> String {
             #[cfg(target_os = "linux")]
             Method::PruneStorage | Method::RestrictedMemory => {
                 line("  Remove only the reviewed storage entries".into())
+            }
+            #[cfg(target_os = "linux")]
+            Method::FinishReviewed => {
+                line("  Finish the reviewed cleanup for deleted sessions".into())
             }
             Method::DeleteFiles => {
                 line("  KLeaner deletes these files, then the empty folders".into());

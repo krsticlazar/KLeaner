@@ -726,6 +726,54 @@ fn claude_executor_purges_a_project() {
 
 #[test]
 #[ignore]
+fn claude_executor_purges_two_projects_in_one_batch() {
+    let case = setup(["first", "second", "survivor"], false);
+    let [first, second, survivor] = &case.projects;
+    let root = case.sandbox.root();
+    let before = settled(root);
+    let shared_before = shared(root);
+    let url = case.mock.url();
+    let mut env = crate::claude_env(&url);
+    env.retain(|(key, _)| *key != "CLAUDE_CODE_DISABLE_AUTO_MEMORY");
+    let answer = executor::run(
+        &case.sandbox,
+        Driver::Executor,
+        "claude",
+        &[&second.session.id, &first.session.id],
+        Mode::Batch,
+        &env,
+    );
+    answer.assert_deleted(2);
+    let after = settled(root);
+    for project in [first, second] {
+        assert!(!after.contains_key(&project.data()));
+    }
+    for (path, entry) in &before {
+        if path.starts_with("project")
+            || path.starts_with(survivor.data())
+            || path.to_string_lossy().contains(&survivor.session.id)
+        {
+            assert_eq!(after.get(path), Some(entry), "{path:?}");
+        }
+    }
+    let after_shared = shared(root);
+    let key = slashes(survivor.path());
+    assert_eq!(
+        after_shared.projects,
+        BTreeMap::from([(key.clone(), shared_before.projects[&key].clone())])
+    );
+    let history: Vec<_> = shared_before
+        .history
+        .into_iter()
+        .filter(|line| is_line_of(line, survivor))
+        .collect();
+    assert_eq!(after_shared.history, history);
+    assert!(resumes(&case, 2));
+    assert_end(&case);
+}
+
+#[test]
+#[ignore]
 fn claude_executor_purges_with_forward_slashes_in_the_home() {
     purges_a_project(Driver::Executor, false, true);
 }

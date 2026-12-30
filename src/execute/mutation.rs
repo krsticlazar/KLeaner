@@ -10,3 +10,5 @@ pub(crate) use linux::*;
 #[cfg_attr(not(test), allow(dead_code))]
 #[path = "mutation/windows.rs"]
 mod windows;
+#[cfg(windows)]
+pub(super) use windows::StorageLock;

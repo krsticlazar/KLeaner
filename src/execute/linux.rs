@@ -126,6 +126,14 @@ pub(super) fn purge_closed(
     check_paths(&operation.files, &operation.folders)
 }
 
+pub(super) fn preview_closed(processes: Processes, roots: &[Root]) -> Result<(), String> {
+    closed(processes, &[], None, &shared_paths(roots)?)
+}
+
+pub(super) fn batch_lock(data: &ProviderData) -> Result<Option<mutation::StorageLock>, String> {
+    cleanup::coordinate(data)
+}
+
 #[test]
 fn scan_failure_or_replacement_blocks_the_item() {
     use crate::{model::OwnedFile, proc::tests::none};

@@ -1,11 +1,15 @@
 //! Carries out a confirmed plan. Everything is checked again right before it changes, and what the
 //! disk and the databases show afterwards decides the result, never an exit code.
 
+#[path = "execute/batch.rs"]
+mod batch_execution;
 #[cfg(target_os = "linux")]
 #[path = "execute/cleanup.rs"]
 mod cleanup;
 #[path = "execute/mutation.rs"]
 pub(crate) mod mutation;
+#[allow(unused_imports)] // TASK-031 calls the typed batch and retry entry points.
+pub(crate) use batch_execution::execute_batch;
 
 #[cfg(target_os = "linux")]
 use crate::plan::PlannedSession;
@@ -15,8 +19,8 @@ use crate::{
     model::{Provider, Root, RootKind, RootState, Session, Subject, ready_root},
     plan::{
         self, Acknowledgement, ConfirmedPlan, Contents, DryRun, Method, Operation, PlannedFile,
-        PlannedFolder, Request, SAFE_PURGE, SharedEffect, check_paths, explain_blocks, purge_path,
-        unpacked,
+        PlannedFolder, Request, SAFE_PURGE, SharedEffect, batch, check_paths, explain_blocks,
+        purge_path, unpacked,
     },
     proc::Processes,
     residue,
@@ -36,12 +40,12 @@ use std::{
 #[path = "execute/linux.rs"]
 mod linux;
 #[cfg(target_os = "linux")]
-use linux::how_to_finish;
+use linux::{batch_lock, how_to_finish, preview_closed};
 #[cfg(windows)]
 #[path = "execute/windows.rs"]
 mod windows;
 #[cfg(windows)]
-use windows::how_to_finish;
+use windows::{batch_lock, how_to_finish, preview_closed};
 
 /// Long, because a program that is stopped in the middle leaves an unknown state.
 pub const TIMEOUT: Duration = Duration::from_secs(300);
@@ -137,6 +141,13 @@ impl Done {
             surprise: false,
         }
     }
+
+    fn drift(reason: impl Into<String>) -> Self {
+        Self {
+            surprise: true,
+            ..Self::untouched(Status::Skipped, reason)
+        }
+    }
 }
 
 /// Takes the plan, so that it can be executed only once. There is one result for each operation, in
@@ -148,6 +159,8 @@ pub fn execute(plan: ConfirmedPlan, access: &Access, cache: Cache) -> Vec<ItemRe
         plan: &plan,
         cache,
         next: None,
+        #[cfg(target_os = "linux")]
+        batch_storage: None,
     };
     let mut results: Vec<ItemResult> = Vec::new();
     #[cfg(target_os = "linux")]
@@ -165,15 +178,44 @@ pub fn execute(plan: ConfirmedPlan, access: &Access, cache: Cache) -> Vec<ItemRe
             return with_blocked(results, &plan);
         }
     };
+    #[cfg(windows)]
+    let mut batch_storage = None;
     let mut stopped: Option<String> = None;
     for (at, operation) in plan.operations.iter().enumerate() {
         if stopped.is_none() && !(access.proceed)(&results) {
             stopped = Some("you stopped the batch before this item".into());
         }
         let before = space(operation);
+        let unit = plan.batch.as_ref().map(|batch| &batch.units[at]);
+        let same_batch = if at == 0 && stopped.is_none() && unit.is_some() {
+            let current = executor.collect();
+            same_roots(&plan, &current)
+                .and_then(|()| batch_lock(&current))
+                .map(|storage| {
+                    #[cfg(target_os = "linux")]
+                    {
+                        executor.batch_storage = Some(storage.map(std::rc::Rc::new));
+                    }
+                    #[cfg(windows)]
+                    {
+                        batch_storage = storage;
+                    }
+                })
+        } else {
+            Ok(())
+        };
+        if let Err(reason) = same_batch {
+            stopped = Some(reason);
+        }
         let done = match &stopped {
             Some(reason) => Done::untouched(Status::Skipped, reason),
-            None => executor.operation(operation, plan.operations.get(at + 1)),
+            None => {
+                if let Some(unit) = unit {
+                    executor.batch_operation(operation, unit, &results)
+                } else {
+                    executor.operation(operation, plan.operations.get(at + 1))
+                }
+            }
         };
         if done.surprise {
             stopped = Some(format!(
@@ -205,9 +247,11 @@ pub fn execute(plan: ConfirmedPlan, access: &Access, cache: Cache) -> Vec<ItemRe
         .any(|op| op.deferred_results.is_some())
     {
         executor.cache = Cache::default();
-        executor.finish_deferred_results(stopped.is_some(), &mut results);
+        executor.finish_deferred_results(&mut results);
     }
     let data = executor.collect();
+    #[cfg(windows)]
+    drop(batch_storage);
     let listed: HashSet<&str> = data
         .projects
         .iter()
@@ -220,7 +264,7 @@ pub fn execute(plan: ConfirmedPlan, access: &Access, cache: Cache) -> Vec<ItemRe
         .find(|note| **note != codex::INDEX_UNREADABLE && !plan.notes.contains(note));
     // In another place, a session that is not listed proves nothing.
     let certain = unseen.is_none() && same_roots(&plan, &data).is_ok();
-    for (result, operation) in results.iter_mut().zip(&plan.operations) {
+    for (at, (result, operation)) in results.iter_mut().zip(&plan.operations).enumerate() {
         if archives(&operation.method).is_some()
             && let Some(id) = operation.subject.primary_id()
         {
@@ -251,6 +295,11 @@ pub fn execute(plan: ConfirmedPlan, access: &Access, cache: Cache) -> Vec<ItemRe
         }
         if result.status == Status::Skipped
             && certain
+            && !plan
+                .batch
+                .as_ref()
+                .is_some_and(|batch| batch.units[at].folders_only)
+            && !(cfg!(target_os = "linux") && batch_execution::finishes_reviewed(&operation.method))
             && let Some(gone) = sessions.find(|session| !listed.contains(session.id.as_str()))
         {
             result.status = Status::Unknown;
@@ -310,6 +359,60 @@ pub fn dry_run(
     #[cfg(target_os = "linux")]
     let _storage = cleanup::coordinate(data)?;
     dry_run_locked(program, data, project, folder, timeout)
+}
+
+/// Makes all eligible provider previews under the same storage lock and plans from a fresh scan.
+#[allow(dead_code)] // TASK-031 uses this entry point for the batch review.
+pub(crate) fn preview_batch(selection: &batch::Selection, access: &Access) -> plan::Plan {
+    let collect = || {
+        inventory::collect_one(
+            access.env,
+            Provider::Claude,
+            &mut Cache::default(),
+            access.processes,
+        )
+    };
+    let first = collect();
+    let roots = first.roots.clone();
+    let targets = first.targets.clone();
+    let program = (access.find)().map_err(|error| format!("the program was not found: {error}"));
+    let version = program.as_ref().ok().and_then(|program| program.version);
+    let lock = batch_lock(&first);
+    let mut dry_runs = batch::DryRuns::new();
+    let mut data = first;
+    for project in batch::preview_projects(&data, selection) {
+        let result = (|| {
+            let program = program.as_ref().map_err(Clone::clone)?;
+            let _lock = lock.as_ref().map_err(Clone::clone)?;
+            preview_closed((access.processes)(), &data.roots)?;
+            if data.roots != roots || data.targets != targets {
+                return Err("the Claude storage changed during the batch preview".into());
+            }
+            if let Some(reason) = data.blocked.first() {
+                return Err(reason.clone());
+            }
+            if !batch::preview_projects(&data, selection).contains(&project) {
+                return Err("the reviewed project changed before its dry run".into());
+            }
+            dry_run_locked(program, &data, &project, access.folder, access.timeout)
+        })();
+        dry_runs.insert(project, result);
+        data = collect();
+    }
+    if data.roots != roots || data.targets != targets {
+        dry_runs.values_mut().for_each(|run| {
+            *run = Err("the Claude storage changed during the batch preview".into())
+        });
+    }
+    let request = Request::PurgeBatch {
+        selection,
+        dry_runs: &dry_runs,
+    };
+    let mut reviewed = plan::plan(&data, version, &request, &check_paths);
+    if let Ok(program) = program {
+        reviewed.set_batch_program(program.path);
+    }
+    reviewed
 }
 
 fn dry_run_locked(
@@ -486,16 +589,140 @@ struct Executor<'a> {
     /// What the scan after one Codex deletion found of the operation that follows, and the databases
     /// at that time.
     next: Option<(codex::Stamps, Found)>,
+    #[cfg(target_os = "linux")]
+    batch_storage: Option<Option<std::rc::Rc<mutation::StorageLock>>>,
 }
 
 impl Executor<'_> {
-    fn finish_deferred_results(&mut self, stopped: bool, results: &mut [ItemResult]) {
+    fn batch_operation(
+        &mut self,
+        operation: &Operation,
+        unit: &batch::Unit,
+        prior: &[ItemResult],
+    ) -> Done {
+        let review = self.plan.batch.as_ref().expect("batch review");
+        self.cache = Cache::default();
+        let current = self.collect();
+        if let Err(reason) = same_roots(self.plan, &current) {
+            return Done::drift(reason);
+        }
+        let blocked = unit.prerequisites.iter().find(|path| {
+            !prior.iter().any(|result| {
+                let same = matches!(&result.subject, Subject::Project(project) if key(project) == key(path));
+                let gone = result.status == Status::Deleted || (result.status == Status::Partial
+                    && !current.projects.iter().any(|project| project.path.as_deref().is_some_and(|p| key(p) == key(path))));
+                same && gone
+            })
+        });
+        if let Some(path) = blocked {
+            return Done::untouched(
+                Status::Skipped,
+                format!(
+                    "the prerequisite purge of {} could not be verified complete",
+                    path.display()
+                ),
+            );
+        }
+        if let Some(id) = review.expansion(&current) {
+            return Done::drift(format!("session {id} was added to a reviewed project"));
+        }
+        let program = match self.find() {
+            Ok(program) => program,
+            Err(reason) => return Done::untouched(Status::Skipped, reason),
+        };
+        if review.version != program.version
+            || review
+                .program
+                .as_ref()
+                .is_some_and(|path| path != &program.path)
+        {
+            return Done::drift("the Claude Code program or version changed after review");
+        }
+        match (&operation.subject, &operation.method) {
+            (Subject::Project(project), Method::Purge { command, .. }) => {
+                self.purge(operation, project, command, Some(unit))
+            }
+            (Subject::SessionGroup { .. }, Method::DeleteFiles) if unit.folders_only => {
+                if let Some(reason) = (self.access.processes)().claude_running() {
+                    return Done::untouched(Status::Skipped, reason);
+                }
+                if !unit.same_paths(operation) {
+                    return Done::drift("the reviewed empty folders changed");
+                }
+                if let Err(reason) = batch_execution::check_folder_remainder(&current, operation) {
+                    return Done::drift(reason);
+                }
+                self.delete_files_checked(operation, current, operation.clone(), program)
+            }
+            (Subject::SessionGroup { primary_id }, Method::DeleteFiles) => {
+                let ids = [primary_id.clone()];
+                let fresh = plan::plan(
+                    &current,
+                    program.version,
+                    &Request::Delete(&ids),
+                    &check_paths,
+                );
+                let Some(mut fresh) = fresh.operations.first().cloned() else {
+                    let changed = batch::private_changed(operation);
+                    let reason = fresh
+                        .blocked
+                        .first()
+                        .map(|blocked| explain_blocks(&blocked.reasons))
+                        .unwrap_or_else(|| "the reviewed session cannot be found".into());
+                    return if changed {
+                        Done::drift(reason)
+                    } else {
+                        Done::untouched(Status::Skipped, reason)
+                    };
+                };
+                // Some cycle edges disappear after an approved consumer goes. The source's
+                // reviewed deferred files remain a separate, guarded effect.
+                batch_execution::keep_deferred_separate(operation, &mut fresh);
+                if !is_rest(operation, &fresh, 0)
+                    || !unit.same_paths(&fresh)
+                    || fresh
+                        .shared_changes
+                        .iter()
+                        .any(|change| !operation.shared_changes.contains(change))
+                    || batch::new_leaves(operation, &fresh)
+                {
+                    return Done::drift("the session's reviewed effects changed after the preview");
+                }
+                self.delete_files_checked(operation, current, fresh, program)
+            }
+            #[cfg(target_os = "linux")]
+            (Subject::Project(path), Method::RestrictedMemory) => {
+                self.claude_storage(operation, path)
+            }
+            #[cfg(target_os = "linux")]
+            (_, Method::FinishReviewed) => self.finish_reviewed(operation, &current),
+            _ => Done::untouched(
+                Status::Unsupported,
+                "this operation is unavailable in a project batch",
+            ),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn coordinate(
+        &self,
+        data: &ProviderData,
+    ) -> Result<Option<std::rc::Rc<mutation::StorageLock>>, String> {
+        match &self.batch_storage {
+            Some(storage) => Ok(storage.clone()),
+            None => cleanup::coordinate(data).map(|lock| lock.map(std::rc::Rc::new)),
+        }
+    }
+
+    fn finish_deferred_results(&mut self, results: &mut [ItemResult]) {
         #[cfg(target_os = "linux")]
-        let locked = cleanup::lock(&self.collect());
+        let locked = match &self.batch_storage {
+            Some(lock) => lock.clone(),
+            None => cleanup::lock(&self.collect()).ok().map(std::rc::Rc::new),
+        };
         self.cache = Cache::default();
         let data = self.collect();
-        let usable = !stopped
-            && same_roots(self.plan, &data).is_ok()
+        let usable = same_roots(self.plan, &data).is_ok()
             && data.running.is_empty()
             && data.blocked.is_empty()
             && !data
@@ -503,12 +730,12 @@ impl Executor<'_> {
                 .iter()
                 .any(|n| n.contains("project folder") || n.contains("projects folder"));
         #[cfg(target_os = "linux")]
-        let usable = usable && locked.is_ok();
+        let usable = usable && locked.is_some();
         for (operation, result) in self.plan.operations.iter().zip(results) {
             let Some(deferred) = &operation.deferred_results else {
                 continue;
             };
-            if result.status != Status::Deleted {
+            if !matches!(result.status, Status::Deleted | Status::Partial) {
                 continue;
             }
             let id = operation.subject.primary_id().expect("deferred session");
@@ -580,7 +807,7 @@ impl Executor<'_> {
                 self.claude_storage(operation, path)
             }
             (Subject::Project(project), Method::Purge { command, .. }) => {
-                self.purge(operation, project, command)
+                self.purge(operation, project, command, None)
             }
             _ => Done::untouched(
                 Status::Unsupported,
@@ -601,7 +828,9 @@ impl Executor<'_> {
             let data = self.collect();
             same_roots(self.plan, &data)?;
             closed_inventory(&data)?;
-            let lock = cleanup::lock(&data).map_err(|e| e.to_string())?;
+            let lock = self
+                .coordinate(&data)?
+                .ok_or("the storage cleanup lock could not be acquired")?;
             let fresh = if operation.method == Method::PruneStorage {
                 old_storage(&data, path)?
             } else {
@@ -1036,8 +1265,18 @@ impl Executor<'_> {
             Ok(value) => value,
             Err(reason) => return Done::untouched(Status::Skipped, reason),
         };
+        self.delete_files_checked(operation, before, fresh, program)
+    }
+
+    fn delete_files_checked(
+        &mut self,
+        operation: &Operation,
+        before: ProviderData,
+        fresh: Operation,
+        program: Program,
+    ) -> Done {
         #[cfg(target_os = "linux")]
-        let storage = match cleanup::coordinate(&before) {
+        let storage = match self.coordinate(&before) {
             Ok(lock) => lock,
             Err(reason) => return Done::untouched(Status::Skipped, reason),
         };
@@ -1066,7 +1305,7 @@ impl Executor<'_> {
             &fresh,
             &before,
             &mut done,
-            storage.as_ref(),
+            storage.as_deref(),
             prepared,
         );
         #[cfg(windows)]
@@ -1162,7 +1401,13 @@ impl Executor<'_> {
         done.leftovers.extend(left);
     }
 
-    fn purge(&mut self, operation: &Operation, project: &Path, command: &[String]) -> Done {
+    fn purge(
+        &mut self,
+        operation: &Operation,
+        project: &Path,
+        command: &[String],
+        unit: Option<&batch::Unit>,
+    ) -> Done {
         let skipped = |reason: String| Done::untouched(Status::Skipped, reason);
         let access = self.access;
         if command.get(2).map(Path::new) != Some(project) {
@@ -1170,41 +1415,87 @@ impl Executor<'_> {
         }
         // Even a dry run can replace the settings file. Check the shared
         // files before that happens and check again just before --yes.
-        #[cfg(target_os = "linux")]
-        if let Err(reason) = linux::shared_paths(&self.plan.roots)
-            .and_then(|shared| linux::closed((access.processes)(), &[], None, &shared))
-        {
+        if let Err(reason) = preview_closed((access.processes)(), &self.plan.roots) {
             return skipped(reason);
         }
         let program = match self.find() {
             Ok(program) => program,
             Err(reason) => return skipped(reason),
         };
+        if unit.is_some()
+            && self.plan.batch.as_ref().is_some_and(|review| {
+                review.version != program.version
+                    || review
+                        .program
+                        .as_ref()
+                        .is_some_and(|path| path != &program.path)
+            })
+        {
+            return Done::drift("the Claude Code program or version changed after review");
+        }
         // Reads the session files now, so that little time passes between the dry run and the purge.
+        if unit.is_some() {
+            self.cache = Cache::default();
+        }
         let data = self.collect();
         #[cfg(target_os = "linux")]
-        let storage = match cleanup::coordinate(&data) {
+        let storage = match self.coordinate(&data) {
             Ok(lock) => lock,
             Err(reason) => return skipped(reason),
         };
-        let request = Request::Purge {
-            project,
-            dry_run: dry_run_locked(&program, &data, project, access.folder, access.timeout),
-        };
+        if let Some(unit) = unit {
+            if !unit.same_paths(operation) || batch::private_changed(operation) {
+                return Done::drift("the project's reviewed files changed after the preview");
+            }
+            if batch::NativeScope::initial(&data, operation).ok().as_ref() != unit.native.as_ref() {
+                return Done::drift(
+                    "the project's reviewed settings or prompt records changed after the preview",
+                );
+            }
+        }
+        let dry_run = dry_run_locked(&program, &data, project, access.folder, access.timeout);
+        if unit.is_some() {
+            match (&operation.method, &dry_run) {
+                (Method::Purge { dry_run: old, .. }, Ok(new)) if old != new => {
+                    return Done::drift("the project's native dry run changed after the preview");
+                }
+                (_, Err(reason)) => return skipped(reason.clone()),
+                _ => {}
+            }
+        }
+        let request = Request::Purge { project, dry_run };
         let (before, fresh) = match self.plan_again(&program, &request) {
             // Everything, also the notes of the dry run and the files of the memory.
             Ok((data, fresh))
                 if is_rest(operation, &fresh, 0)
                     && fresh.memory == operation.memory
-                    && same_purge_kept(operation, &fresh) =>
+                    && same_purge_kept(operation, &fresh)
+                    && unit.is_none_or(|unit| {
+                        unit.same_paths(&fresh)
+                            && fresh.shared_changes == operation.shared_changes
+                            && !batch::new_leaves(operation, &fresh)
+                            && batch::NativeScope::initial(&data, &fresh).ok().as_ref()
+                                == unit.native.as_ref()
+                    }) =>
             {
                 (data, fresh)
             }
             Ok((_, fresh)) if fresh.method != operation.method => {
                 return skipped("the dry run has changed since the preview".into());
             }
+            Ok(_) if unit.is_some() => {
+                return Done::drift("the project's reviewed effects changed after the preview");
+            }
             Ok(_) => return skipped("the project's data has changed since the preview".into()),
             Err(reason) => return skipped(reason),
+        };
+        let native_survivors = if let Some(unit) = unit {
+            match batch::NativeScope::observe(&before, operation) {
+                Ok((scope, survivors)) if Some(&scope) == unit.native.as_ref() => Some(survivors),
+                _ => return Done::drift("the project's shared records changed before purge"),
+            }
+        } else {
+            None
         };
         #[cfg(target_os = "linux")]
         if let Err(reason) = linux::purge_closed((access.processes)(), operation, &before.roots) {
@@ -1249,13 +1540,44 @@ impl Executor<'_> {
         let mut done = judge(gone, total, failure, left, lost(operation, &before));
         let native_status = done.status;
 
+        if let Some(survivors) = native_survivors {
+            match batch::NativeScope::observe(&before, operation) {
+                Ok((scope, after)) if survivors.preserved(&after) => {
+                    if !matches!(output.outcome, Outcome::NotStarted(_))
+                        && native_status == Status::Failed
+                        && unit
+                            .and_then(|unit| unit.native.as_ref())
+                            .is_some_and(|old| &scope != old)
+                    {
+                        done.status = Status::Partial;
+                        add_reason(
+                            &mut done.reason,
+                            "some reviewed shared records were removed",
+                        );
+                    }
+                }
+                _ => {
+                    done.status = Status::Unknown;
+                    done.surprise = true;
+                    add_reason(
+                        &mut done.reason,
+                        "the surviving project settings or prompt records could not be verified",
+                    );
+                }
+            }
+        }
+
+        if unit.is_some() && done.surprise {
+            return checked_roots(operation, done);
+        }
+
         #[cfg(target_os = "linux")]
         self.finish_claude(
             operation,
             &fresh,
             &before,
             &mut done,
-            storage.as_ref(),
+            storage.as_deref(),
             prepared,
         );
         #[cfg(windows)]
@@ -1292,7 +1614,9 @@ impl Executor<'_> {
                 && let Ok(now) = now
             {
                 done.leftovers.extend(still_there(&now, project));
-                add_reason(&mut done.reason, &how_to_finish(project));
+                if unit.is_none() {
+                    add_reason(&mut done.reason, &how_to_finish(project));
+                }
             }
         } else if native_status == Status::Deleted {
             // Claude Code can leave the entry and the prompts of another spelling of the path, and
@@ -1350,7 +1674,9 @@ impl Executor<'_> {
                 done.surprise = true;
                 let reason = "not everything was removed from the shared files";
                 add_reason(&mut done.reason, reason);
-                add_reason(&mut done.reason, &how_to_finish(project));
+                if unit.is_none() {
+                    add_reason(&mut done.reason, &how_to_finish(project));
+                }
                 done.leftovers.extend(still);
             }
             if let Some(reason) = unchecked {
@@ -1364,6 +1690,32 @@ impl Executor<'_> {
                 let unchecked = "the prompts and the settings entry were not checked";
                 done.leftovers
                     .push(EffectResult::Unverified(unchecked.into()));
+            }
+        }
+        if unit.is_some()
+            && !done.surprise
+            && let Ok(scope) = batch::NativeScope::read(&before, operation)
+        {
+            let (settings, prompts, incomplete) = scope.remaining();
+            if native_status == Status::Deleted && (settings != 0 || prompts != 0 || incomplete) {
+                done.status = if incomplete {
+                    Status::Unknown
+                } else {
+                    Status::Partial
+                };
+                done.surprise = true;
+                if incomplete {
+                    let reason = "the project's prompt history could not be checked completely";
+                    add_reason(&mut done.reason, reason);
+                    done.leftovers.push(EffectResult::Unverified(reason.into()));
+                }
+                if settings != 0 || prompts != 0 {
+                    let remaining = format!(
+                        "{settings} reviewed settings entries and {prompts} reviewed prompt records remain"
+                    );
+                    add_reason(&mut done.reason, &remaining);
+                    done.leftovers.push(EffectResult::Failed(remaining));
+                }
             }
         }
         checked_roots(operation, done)
@@ -2245,6 +2597,492 @@ fn main() {
     }
 
     use Status::*;
+
+    fn project_session(fixture: &Fixture, name: &str, id: &str) -> PathBuf {
+        let project = fixture.path(name);
+        fs::create_dir_all(&project).unwrap();
+        let folder = claude::folder_name(&project);
+        let path = fixture.home(&format!("projects/{folder}/{id}.jsonl"));
+        write(
+            &path,
+            &format!(
+                "{}\n",
+                serde_json::json!({"type": "user", "sessionId": id, "cwd": project})
+            ),
+        );
+        path
+    }
+
+    fn project_batch(lab: &Lab, selection: &batch::Selection, dry_runs: &batch::DryRuns) -> Plan {
+        let [_, data] = lab.fixture.collect();
+        tested(
+            &data,
+            Request::PurgeBatch {
+                selection,
+                dry_runs,
+            },
+        )
+    }
+
+    #[test]
+    fn project_batch_expansion_is_explicit_and_includes_hidden_sessions() {
+        let lab = Lab::new();
+        let members: Vec<_> = (0..17)
+            .map(|n| format!("00000000-0000-4000-8000-{n:012x}"))
+            .collect();
+        let mut selection = batch::Selection::default();
+        for (at, id) in members.iter().enumerate() {
+            let name = ["outer", "outer/child", "other"][at % 3];
+            project_session(&lab.fixture, name, id);
+            if at != 0 {
+                selection.selected.push(id.clone());
+            }
+            if at != 1 {
+                selection.visible.insert(id.clone());
+            }
+            selection.projects.insert(
+                lab.fixture.path(name),
+                batch::Choice::Verified(batch::Whole::Selected),
+            );
+        }
+        let dry_runs = batch::DryRuns::new();
+        let review = project_batch(&lab, &selection, &dry_runs);
+        assert_eq!(review.operations.len(), 11);
+        assert_eq!(review.blocked.len(), 1);
+        let rows = &review.batch.as_ref().unwrap().projects;
+        assert_eq!(rows[0].path, lab.fixture.path("outer/child"));
+        assert_eq!(rows[0].hidden, [members[1].clone()]);
+        let outer = rows
+            .iter()
+            .find(|row| row.path == lab.fixture.path("outer"))
+            .unwrap();
+        assert_eq!(outer.additional, [members[0].clone()]);
+        selection.projects.insert(
+            outer.path.clone(),
+            batch::Choice::Verified(batch::Whole::IncludeAll(outer.total.clone())),
+        );
+        let review = project_batch(&lab, &selection, &dry_runs);
+        assert_eq!(review.operations.len(), 17);
+        assert!(review.blocked.is_empty());
+        assert!(review.confirm(&[]).is_none());
+        project_session(&lab.fixture, "outer", A);
+        let stale = project_batch(&lab, &selection, &dry_runs);
+        assert_eq!(stale.operations.len(), 11);
+        assert_eq!(stale.blocked.len(), 1);
+    }
+
+    #[test]
+    fn project_batch_cancellation_retries_only_the_remaining_project() {
+        let lab = Lab::new();
+        let parent = project_session(&lab.fixture, "work", A);
+        let child = project_session(&lab.fixture, "work/child", B);
+        let neighbor = project_session(&lab.fixture, "neighbor", C);
+        let before = fs::read(&neighbor).unwrap();
+        let selection = batch::Selection {
+            selected: ids(&[A, B]),
+            projects: ["work", "work/child"]
+                .map(|name| {
+                    (
+                        lab.fixture.path(name),
+                        batch::Choice::Verified(batch::Whole::Selected),
+                    )
+                })
+                .into(),
+            ..Default::default()
+        };
+        let review = project_batch(&lab, &selection, &batch::DryRuns::new());
+        assert!(review.blocked.is_empty());
+        let access = Access {
+            env: &lab.fixture.env(),
+            processes: &none,
+            find: &|| Ok(lab.program()),
+            folder: &lab.fixture.path("bin"),
+            timeout: lab.timeout,
+            proceed: &|results| results.is_empty(),
+        };
+        let run = execute_batch(
+            review.confirm(&[Acknowledgement::ProjectPurge]).unwrap(),
+            &access,
+            Cache::default(),
+        );
+        assert_eq!(run.results[0].subject.primary_id(), Some(B));
+        assert_eq!(
+            statuses(&run.results),
+            [Deleted, Skipped],
+            "{:?}",
+            run.results
+        );
+        assert!(!child.exists() && parent.exists());
+        let access = Access {
+            proceed: &|_| true,
+            ..access
+        };
+        let retry = run.remaining.unwrap().preview(&access);
+        assert!(retry.blocked.is_empty(), "{retry:?}");
+        assert_eq!(retry.operations.len(), 1);
+        let run = execute_batch(
+            retry.confirm(&[Acknowledgement::ProjectPurge]).unwrap(),
+            &access,
+            Cache::default(),
+        );
+        assert_eq!(statuses(&run.results), [Deleted], "{:?}", run.results);
+        assert!(run.remaining.is_none() && !parent.exists());
+        assert_eq!(fs::read(neighbor).unwrap(), before);
+    }
+
+    #[test]
+    fn project_batch_stops_on_new_members_before_touching_another_project() {
+        let lab = Lab::new();
+        let first = project_session(&lab.fixture, "a", A);
+        let second = project_session(&lab.fixture, "b", B);
+        let third = project_session(&lab.fixture, "c", C);
+        let selection = batch::Selection {
+            selected: ids(&[A, B, C]),
+            projects: ["a", "b", "c"]
+                .map(|name| {
+                    (
+                        lab.fixture.path(name),
+                        batch::Choice::Verified(batch::Whole::Selected),
+                    )
+                })
+                .into(),
+            ..Default::default()
+        };
+        let review = project_batch(&lab, &selection, &batch::DryRuns::new());
+        let access = Access {
+            env: &lab.fixture.env(),
+            processes: &none,
+            find: &|| Ok(lab.program()),
+            folder: &lab.fixture.path("bin"),
+            timeout: lab.timeout,
+            proceed: &|results| {
+                if results.len() == 1 {
+                    project_session(&lab.fixture, "b", D);
+                }
+                true
+            },
+        };
+        let run = execute_batch(
+            review.confirm(&[Acknowledgement::ProjectPurge]).unwrap(),
+            &access,
+            Cache::default(),
+        );
+        assert_eq!(
+            statuses(&run.results),
+            [Deleted, Skipped, Skipped],
+            "{:?}",
+            run.results
+        );
+        assert_reason(&run.results[1], "was added to a reviewed project");
+        assert!(!first.exists() && second.exists() && third.exists());
+    }
+
+    #[test]
+    fn project_batch_rechecks_native_prompt_rows_even_when_the_count_is_unchanged() {
+        let lab = Lab::new();
+        let path = project_session(&lab.fixture, "work", A);
+        let neighbor = project_session(&lab.fixture, "other", B);
+        let project = lab.fixture.path("work");
+        let history = lab.fixture.home("history.jsonl");
+        let prompt = |display: &str| {
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "display": display, "timestamp": 1, "sessionId": A, "project": project,
+                })
+            )
+        };
+        write(&history, &prompt("original"));
+        let review_text = format!(
+            "Purge plan for {}:\n\n  dir:    {}\n           project transcripts (.jsonl)\n  filter: {}\n           1 prompt(s)\n\nDry run: 2 item(s) would be deleted.\n",
+            purge_path(&project).display(),
+            path.parent().unwrap().display(),
+            history.display()
+        );
+        let selection = batch::Selection::details(project.clone(), ids(&[A]), HashSet::new());
+        let dry_runs = batch::DryRuns::from([(project.clone(), DryRun::parse(&review_text, ""))]);
+        let review = project_batch(&lab, &selection, &dry_runs);
+        assert!(review.blocked.is_empty(), "{review:?}");
+        assert_eq!(
+            review.batch.as_ref().unwrap().projects[0].prompt_count,
+            Some(1)
+        );
+        write(&history, &prompt("replaced"));
+        let access = Access {
+            env: &lab.fixture.env(),
+            processes: &none,
+            find: &|| Ok(lab.program()),
+            folder: &lab.fixture.path("bin"),
+            timeout: lab.timeout,
+            proceed: &|_| true,
+        };
+        let run = execute_batch(
+            review.confirm(&[Acknowledgement::ProjectPurge]).unwrap(),
+            &access,
+            Cache::default(),
+        );
+        assert_eq!(statuses(&run.results), [Skipped]);
+        assert_reason(&run.results[0], "prompt records changed");
+        assert!(lab.log().is_empty() && path.exists() && neighbor.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn project_batch_an_open_file_leaves_other_projects_runnable() {
+        let lab = Lab::new();
+        let first = project_session(&lab.fixture, "a", A);
+        let second = project_session(&lab.fixture, "b", B);
+        let held = fs::File::open(&first).unwrap();
+        let selection = batch::Selection {
+            selected: ids(&[A, B]),
+            projects: ["a", "b"]
+                .map(|name| (lab.fixture.path(name), batch::Choice::DeleteSelected))
+                .into(),
+            ..Default::default()
+        };
+        let review = project_batch(&lab, &selection, &batch::DryRuns::new());
+        let access = Access {
+            env: &lab.fixture.env(),
+            processes: &none,
+            find: &|| Ok(lab.program()),
+            folder: &lab.fixture.path("bin"),
+            timeout: lab.timeout,
+            proceed: &|_| true,
+        };
+        let run = execute_batch(review.confirm(&[]).unwrap(), &access, Cache::default());
+        assert_eq!(
+            statuses(&run.results),
+            [Failed, Deleted],
+            "{:?}",
+            run.results
+        );
+        assert!(first.exists() && !second.exists());
+        drop(held);
+        let retry = run.remaining.unwrap().preview(&access);
+        assert_eq!(retry.operations.len(), 1, "{retry:?}");
+        let run = execute_batch(retry.confirm(&[]).unwrap(), &access, Cache::default());
+        assert_eq!(statuses(&run.results), [Deleted]);
+        assert!(!first.exists());
+    }
+
+    #[test]
+    fn project_batch_failed_child_skips_its_native_parent_and_keeps_going() {
+        let lab = Lab::new();
+        let parent = project_session(&lab.fixture, "aa", A);
+        let child = project_session(&lab.fixture, "aa/child", B);
+        let other = project_session(&lab.fixture, "zz", C);
+        let preview = |project: &Path, transcript: &Path| {
+            format!(
+                "Purge plan for {}:\n\n  dir:    {}\n           project transcripts (.jsonl)\n\nDry run: 1 item(s) would be deleted.\n",
+                purge_path(project).display(),
+                transcript.parent().unwrap().display()
+            )
+        };
+        let parent_project = lab.fixture.path("aa");
+        let child_project = lab.fixture.path("aa/child");
+        let child_preview = preview(&child_project, &child);
+        let dry_runs = batch::DryRuns::from([
+            (
+                parent_project,
+                DryRun::parse(&preview(&lab.fixture.path("aa"), &parent), ""),
+            ),
+            (child_project, DryRun::parse(&child_preview, "")),
+        ]);
+        let selection = batch::Selection {
+            selected: ids(&[A, B, C]),
+            projects: [(lab.fixture.path("zz"), batch::Choice::DeleteSelected)].into(),
+            ..Default::default()
+        };
+        let report = lab.fixture.path("bin/child-preview");
+        write(&report, &child_preview);
+        lab.script("--dry-run", &[format!("show|{}", report.display())]);
+        lab.script("--yes", &["fail".into()]);
+        let review = project_batch(&lab, &selection, &dry_runs);
+        assert!(review.blocked.is_empty(), "{review:?}");
+        assert_eq!(review.operations.len(), 3);
+        let access = Access {
+            env: &lab.fixture.env(),
+            processes: &none,
+            find: &|| Ok(lab.program()),
+            folder: &lab.fixture.path("bin"),
+            timeout: lab.timeout,
+            proceed: &|_| true,
+        };
+        let run = execute_batch(
+            review.confirm(&[Acknowledgement::ProjectPurge]).unwrap(),
+            &access,
+            Cache::default(),
+        );
+        assert_eq!(
+            statuses(&run.results),
+            [Failed, Skipped, Deleted],
+            "{:?}",
+            run.results
+        );
+        assert_reason(&run.results[1], "prerequisite purge");
+        assert!(parent.exists() && child.exists() && !other.exists());
+        assert_eq!(
+            lab.log()
+                .iter()
+                .filter(|line| line.ends_with(" --yes"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn project_batch_keeps_cross_project_tool_results_until_the_consumer_is_gone() {
+        let lab = Lab::new();
+        let source = project_session(&lab.fixture, "source", A);
+        let consumer = project_session(&lab.fixture, "consumer", B);
+        let tool = source
+            .parent()
+            .unwrap()
+            .join(A)
+            .join("tool-results/file.txt");
+        write(&tool, "reviewed synthetic result");
+        write(
+            &consumer,
+            &format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "user", "sessionId": B, "cwd": lab.fixture.path("consumer"), "message": tool,
+                })
+            ),
+        );
+        let selection = batch::Selection {
+            selected: ids(&[A, B]),
+            projects: ["source", "consumer"]
+                .map(|name| (lab.fixture.path(name), batch::Choice::DeleteSelected))
+                .into(),
+            ..Default::default()
+        };
+        let review = project_batch(&lab, &selection, &batch::DryRuns::new());
+        assert!(review.blocked.is_empty(), "{review:?}");
+        assert!(review.operations[1].deferred_results.is_some());
+        let access = Access {
+            env: &lab.fixture.env(),
+            processes: &none,
+            find: &|| Ok(lab.program()),
+            folder: &lab.fixture.path("bin"),
+            timeout: lab.timeout,
+            proceed: &|results| {
+                if results.len() == 1 {
+                    assert!(tool.exists());
+                }
+                true
+            },
+        };
+        let run = execute_batch(review.confirm(&[]).unwrap(), &access, Cache::default());
+        assert_eq!(
+            statuses(&run.results),
+            [Deleted, Deleted],
+            "{:?}",
+            run.results
+        );
+        assert!(!source.exists() && !consumer.exists() && !tool.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn project_batch_retries_empty_folders_after_the_transcript_was_removed() {
+        let lab = Lab::new();
+        let transcript = project_session(&lab.fixture, "work", A);
+        let folder = transcript.parent().unwrap().join(A);
+        fs::create_dir(&folder).unwrap();
+        let selection = batch::Selection {
+            selected: ids(&[A]),
+            projects: [(lab.fixture.path("work"), batch::Choice::DeleteSelected)].into(),
+            ..Default::default()
+        };
+        let review = project_batch(&lab, &selection, &batch::DryRuns::new());
+        let processes = || {
+            if transcript.exists() {
+                none()
+            } else {
+                claude_terminal()
+            }
+        };
+        let access = Access {
+            env: &lab.fixture.env(),
+            processes: &processes,
+            find: &|| Ok(lab.program()),
+            folder: &lab.fixture.path("bin"),
+            timeout: lab.timeout,
+            proceed: &|_| true,
+        };
+        let first = execute_batch(review.confirm(&[]).unwrap(), &access, Cache::default());
+        assert_eq!(statuses(&first.results), [Partial], "{:?}", first.results);
+        assert!(!transcript.exists() && folder.exists());
+        let access = Access {
+            processes: &none,
+            ..access
+        };
+        let retry = first.remaining.unwrap().preview(&access);
+        assert_eq!(retry.operations.len(), 1, "{retry:?}");
+        assert!(retry.operations[0].files.is_empty());
+        let run = execute_batch(retry.confirm(&[]).unwrap(), &access, Cache::default());
+        assert_eq!(statuses(&run.results), [Deleted], "{:?}", run.results);
+        assert!(!folder.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires the disposable provider container's private process namespace"]
+    fn project_batch_retries_shared_rows_after_the_transcript_is_gone() {
+        let fixture = Fixture::new();
+        let transcript = project_session(&fixture, "work", A);
+        let neighbor = project_session(&fixture, "another", B);
+        let history = fixture.home("history.jsonl");
+        let prompt = |project: &str, id: &str| {
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "display": "synthetic prompt", "timestamp": 1, "sessionId": id, "project": fixture.path(project),
+                })
+            )
+        };
+        let survivor = prompt("another", B);
+        write(&history, &(prompt("work", A) + &survivor));
+        let selection = batch::Selection {
+            selected: ids(&[A]),
+            projects: [(fixture.path("work"), batch::Choice::DeleteSelected)].into(),
+            ..Default::default()
+        };
+        let [_, data] = fixture.collect();
+        let review = tested(
+            &data,
+            Request::PurgeBatch {
+                selection: &selection,
+                dry_runs: &batch::DryRuns::new(),
+            },
+        );
+        let held = fs::File::open(&history).unwrap();
+        let access = Access {
+            env: &fixture.env(),
+            processes: &none,
+            find: &|| {
+                Ok(Program {
+                    path: fixture.path("unused-provider"),
+                    version: Some(plan::TESTED_CLAUDE[1]),
+                })
+            },
+            folder: &fixture.path("bin"),
+            timeout: Duration::from_secs(5),
+            proceed: &|_| true,
+        };
+        let run = execute_batch(review.confirm(&[]).unwrap(), &access, Cache::default());
+        assert_eq!(statuses(&run.results), [Partial], "{:?}", run.results);
+        assert!(!transcript.exists());
+        drop(held);
+        let retry = run.remaining.unwrap().preview(&access);
+        assert_eq!(retry.operations.len(), 1, "{retry:?}");
+        assert_eq!(retry.operations[0].method, Method::FinishReviewed);
+        let run = execute_batch(retry.confirm(&[]).unwrap(), &access, Cache::default());
+        assert_eq!(statuses(&run.results), [Deleted], "{:?}", run.results);
+        assert_eq!(fs::read_to_string(history).unwrap(), survivor);
+        assert!(neighbor.exists());
+    }
 
     #[test]
     fn codex_sessions_are_deleted_and_known_leftovers_reported() {
@@ -3391,6 +4229,8 @@ fn main() {
             plan: &plan,
             cache: Cache::default(),
             next: None,
+            #[cfg(target_os = "linux")]
+            batch_storage: None,
         };
         let subjects = [
             Subject::StorageDirectory {
