@@ -676,7 +676,7 @@ impl Lab {
         affected: &[usize],
         before: &State,
         after: &State,
-        cleanup: bool,
+        remove_markers: bool,
     ) {
         let ids: Vec<_> = affected
             .iter()
@@ -691,15 +691,14 @@ impl Lab {
         .into_iter()
         .flat_map(|(kind, paths)| paths.into_iter().map(move |path| (kind, path)))
         .filter(|(kind, path)| {
-            let shared_cleanup = cleanup
-                && (*kind == "changed" && path == Path::new("codex/history.jsonl")
-                    || *kind == "removed"
-                        && path
-                            .strip_prefix("codex/tui-thread-reference-capabilities")
-                            .ok()
-                            .and_then(Path::to_str)
-                            .is_some_and(|name| ids.contains(&name)));
-            !shared_cleanup && !expected(command, kind, path, &ids)
+            let removed_marker = remove_markers
+                && *kind == "removed"
+                && path
+                    .strip_prefix("codex/tui-thread-reference-capabilities")
+                    .ok()
+                    .and_then(Path::to_str)
+                    .is_some_and(|name| ids.contains(&name));
+            !removed_marker && !expected(command, kind, path, &ids)
         })
         .collect();
         assert!(unexpected.is_empty(), "{command}: {unexpected:?}");
@@ -820,23 +819,7 @@ impl Lab {
             &after,
             cfg!(target_os = "linux"),
         );
-        if cfg!(target_os = "linux") {
-            let expected = history.map(|bytes| {
-                bytes
-                    .split_inclusive(|&b| b == b'\n')
-                    .filter(|line| {
-                        !serde_json::from_slice::<serde_json::Value>(line).is_ok_and(|row| {
-                            affected
-                                .iter()
-                                .any(|&n| row["session_id"] == self.sessions[n].id)
-                        })
-                    })
-                    .flatten()
-                    .copied()
-                    .collect::<Vec<_>>()
-            });
-            assert_eq!(fs::read(path).ok(), expected, "history survivor bytes");
-        }
+        assert_eq!(fs::read(path).ok(), history, "prompt history bytes");
         answer.assert_deleted(sessions.len());
         for &n in affected {
             self.assert_gone(n, &before, &after);

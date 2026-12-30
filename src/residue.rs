@@ -317,7 +317,8 @@ pub(crate) fn purge(
         .chain(data.other_owners.iter().map(String::as_str))
         .filter(|id| !ids.contains(id))
         .collect();
-    let mut conflicting = std::collections::BTreeSet::new();
+    let mut conflicting_sessions = std::collections::BTreeSet::new();
+    let mut conflicting_projects = std::collections::BTreeSet::new();
     let mut unclear = false;
     let observed = optional(store::open(home, &path).and_then(|file| {
         store::inspect_records(std::io::BufReader::new(file), |line| {
@@ -346,6 +347,19 @@ pub(crate) fn purge(
                     .strip_prefix(project)
                     .is_some_and(|s| s.starts_with('/'))
             {
+                let mut nested = false;
+                for subfolder in owned_subfolders.iter().filter(|subfolder| {
+                    cwd == **subfolder
+                        || cwd
+                            .strip_prefix(**subfolder)
+                            .is_some_and(|s| s.starts_with('/'))
+                }) {
+                    conflicting_projects.insert(*subfolder);
+                    nested = true;
+                }
+                if nested {
+                    return;
+                }
                 let owned_elsewhere = row.session_id.as_deref().is_some_and(|id| {
                     !ids.contains(&id)
                         && (survivors.contains(id)
@@ -357,26 +371,28 @@ pub(crate) fn purge(
                 if owned_elsewhere
                     && let Some(id) = row.session_id.filter(|id| crate::model::is_session_id(id))
                 {
-                    conflicting.insert(format!("surviving session {id}"));
+                    conflicting_sessions.insert(format!("surviving session {id}"));
                 } else if owned_elsewhere {
-                    conflicting.insert("a surviving session with an unrecognized ID".into());
-                }
-                for subfolder in owned_subfolders.iter().filter(|subfolder| {
-                    cwd == **subfolder
-                        || cwd
-                            .strip_prefix(**subfolder)
-                            .is_some_and(|s| s.starts_with('/'))
-                }) {
-                    conflicting.insert(format!("another project in subfolder {subfolder}"));
+                    conflicting_sessions
+                        .insert("a surviving session with an unrecognized ID".into());
                 }
             }
         })
     }));
-    if !conflicting.is_empty() {
-        return Err(format!(
-            "Claude Code would remove prompt history for {}. Delete or purge each named session or project first",
-            conflicting.into_iter().collect::<Vec<_>>().join(", ")
+    let mut reasons = Vec::new();
+    if !conflicting_sessions.is_empty() {
+        reasons.push(format!(
+            "Claude Code would remove prompt history for {}. Delete or purge each named session first.",
+            conflicting_sessions.into_iter().collect::<Vec<_>>().join(", ")
         ));
+    }
+    for subfolder in conflicting_projects {
+        reasons.push(format!(
+            "Claude Code would remove prompt history for another project in subfolder {subfolder}. Purge it first."
+        ));
+    }
+    if !reasons.is_empty() {
+        return Err(reasons.join(" "));
     }
     Ok((unclear || observed.is_err()).then(|| {
         "Some history could not be checked independently. Claude Code applies its own path filter.".into()

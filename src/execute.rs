@@ -258,10 +258,7 @@ pub fn execute(plan: ConfirmedPlan, access: &Access, cache: Cache) -> Vec<ItemRe
         .flat_map(|project| &project.sessions)
         .map(|session| session.id.as_str())
         .collect();
-    let unseen = data
-        .notes
-        .iter()
-        .find(|note| **note != codex::INDEX_UNREADABLE && !plan.notes.contains(note));
+    let unseen = data.notes.iter().find(|note| !plan.notes.contains(note));
     // In another place, a session that is not listed proves nothing.
     let certain = unseen.is_none() && same_roots(&plan, &data).is_ok();
     for (at, (result, operation)) in results.iter_mut().zip(&plan.operations).enumerate() {
@@ -2194,11 +2191,7 @@ struct Found {
 fn scan(operations: &[&Operation], roots: &[Root]) -> Result<Vec<Found>, String> {
     let sessions = operations.iter().flat_map(|operation| &operation.sessions);
     let ids: Vec<_> = sessions.map(|session| session.id.as_str()).collect();
-    let databases = codex::rows(
-        roots,
-        &ids,
-        |path| !matches!(known_database(path), Some(("turn_metadata" | "logs", version, tested, _)) if version == tested),
-    )?;
+    let databases = codex::rows(roots, &ids)?;
     let found = operations.iter().map(|o| found(o, &databases));
     found.collect()
 }
@@ -2323,6 +2316,24 @@ fn verify_codex(
     }
     done.surprise |= torn || denied;
     done.leftovers.extend(leftovers);
+    if let Some(home) = ready_root(&before.roots, RootKind::CodexHome) {
+        let index = home.join("session_index.jsonl");
+        let index = index.display();
+        match codex::names(home) {
+            Ok(names) => {
+                let ids = operation.sessions.iter().map(|s| &s.id);
+                let listed = ids.filter(|id| names.contains_key(*id));
+                done.leftovers.extend(
+                    listed.map(|id| {
+                        EffectResult::Kept(format!("{index} still has an entry for {id}"))
+                    }),
+                );
+            }
+            Err(error) => done.leftovers.push(EffectResult::Unverified(format!(
+                "{index} cannot be read: {error}"
+            ))),
+        }
+    }
     checked_roots(operation, done)
 }
 
@@ -3194,7 +3205,7 @@ fn main() {
     fn codex_sessions_are_deleted_and_known_leftovers_reported() {
         let lab = Lab::codex(&[A, C, D]);
         lab.fixture.codex(B, false, "subagent", A);
-        for (name, rows) in [("turn_metadata_0", 3), ("logs_1", 1), ("logs_0", 2)] {
+        for (name, rows) in [("turn_metadata_1", 3), ("logs_2", 1), ("logs_1", 2)] {
             let path = lab.fixture.path(&format!("databases/{name}.sqlite"));
             let database = rusqlite::Connection::open(path).unwrap();
             let sql = "CREATE TABLE t (body TEXT, \"odd \"\" name\" TEXT)";
@@ -3510,7 +3521,9 @@ fn main() {
             before
         );
 
-        for native_updates_index in [false, true] {
+        for (native_updates_index, log_count, expected) in
+            [(false, 1, Deleted), (true, 1, Deleted), (false, 2, Partial)]
+        {
             let lab = Lab::codex(&[A, B]);
             let home = lab.fixture.path("codex č 東");
             let history = home.join("history.jsonl");
@@ -3540,10 +3553,10 @@ fn main() {
                 &turns,
                 &format!("CREATE TABLE turns (rollout TEXT); INSERT INTO turns VALUES ('{A}')"),
             );
-            change(
-                &logs,
-                &format!("CREATE TABLE logs (thread_id TEXT); INSERT INTO logs VALUES ('{A}')"),
-            );
+            change(&logs, "CREATE TABLE logs (thread_id TEXT)");
+            for _ in 0..log_count {
+                change(&logs, &format!("INSERT INTO logs VALUES ('{A}')"));
+            }
             let memories = lab.fixture.path("databases/memories_1.sqlite");
             change(
                 &memories,
@@ -3573,8 +3586,34 @@ fn main() {
             let state = lab.fixture.path("databases/state_5.sqlite");
 
             let results = lab.delete(&[A]);
-            assert_eq!(statuses(&results), [Deleted], "{results:?}");
+            assert_eq!(statuses(&results), [expected], "{results:?}");
             assert_eq!(lab.log(), [A]);
+            let row = |count, path: &Path, table| {
+                format!("{count} row(s) of {A} in {}, table {table}", path.display())
+            };
+            let [_, turns, logs, memories] = &preserved;
+            let mut reported = vec![
+                EffectResult::Kept(row(1, turns, "turns")),
+                EffectResult::Kept(row(1, memories, "stage1_outputs")),
+                if log_count == 1 {
+                    EffectResult::Kept(row(1, logs, "logs"))
+                } else {
+                    EffectResult::Failed(row(log_count, logs, "logs"))
+                },
+            ];
+            if !native_updates_index {
+                reported.push(EffectResult::Kept(format!(
+                    "{} still has an entry for {A}",
+                    index.display()
+                )));
+            }
+            assert_eq!(results[0].leftovers.len(), reported.len(), "{results:?}");
+            assert!(
+                reported
+                    .iter()
+                    .all(|effect| results[0].leftovers.contains(effect)),
+                "{results:?}"
+            );
             assert_eq!(
                 preserved.each_ref().map(|file| fs::read(file).unwrap()),
                 before
@@ -3582,6 +3621,28 @@ fn main() {
             assert_eq!(fs::read(&index).unwrap(), expected_index.as_bytes());
             assert_eq!(fs::read(state).unwrap(), fs::read(native_state).unwrap());
         }
+    }
+
+    #[test]
+    fn an_index_that_becomes_unreadable_makes_the_result_unknown() {
+        let lab = Lab::codex(&[A]);
+        let index = lab.fixture.path("codex č 東/session_index.jsonl");
+        let folder = lab.fixture.path("folder");
+        fs::create_dir(&folder).unwrap();
+        lab.deletes(A, &[A], &[A]);
+        let script = lab.fixture.path(&format!("bin/{A}.txt"));
+        let text = fs::read_to_string(&script).unwrap();
+        write(
+            &script,
+            &format!("{text}rename|{}|{}\n", folder.display(), index.display()),
+        );
+        let results = lab.delete(&[A]);
+        assert_eq!(statuses(&results), [Unknown], "{results:?}");
+        assert_reason(&results[0], "the last check is incomplete");
+        assert!(matches!(
+            results[0].leftovers.as_slice(),
+            [EffectResult::Unverified(reason)] if reason.contains("session_index.jsonl cannot be read")
+        ));
     }
 
     #[cfg(target_os = "linux")]
@@ -4949,6 +5010,111 @@ fn main() {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn parent_purge_waits_for_nested_project_purge_after_child_delete() {
+        let lab = purge_lab();
+        let f = &lab.fixture;
+        let parent = f.path("my app");
+        let child = parent.join("child");
+        let transcript = project_session(f, "my app/child", C);
+        let history = f.home("history.jsonl");
+        let settings = f.home(".claude.json");
+        f.settings(&[parent.to_str().unwrap(), child.to_str().unwrap()]);
+        let child_prompt = format!(
+            "{}\n",
+            serde_json::json!({"project":child,"sessionId":C,"display":"fixture","timestamp":1})
+        );
+        write(&history, &child_prompt);
+
+        let parent_review = |prompt_count| {
+            let [_, data] = f.collect();
+            let text = f
+                .dry_run(" and memory/", &[], "")
+                .replace("0 prompt(s)", &format!("{prompt_count} prompt(s)"));
+            tested(
+                &data,
+                Request::Purge {
+                    project: &parent,
+                    dry_run: DryRun::parse(&text, ""),
+                },
+            )
+        };
+        let blocked = |plan: &Plan| {
+            assert!(
+                plan.operations
+                    .iter()
+                    .all(|op| !matches!(op.method, Method::Purge { .. })),
+                "{plan:?}"
+            );
+            let reason = explain_blocks(&plan.blocked[0].reasons);
+            assert!(
+                reason.contains(child.to_str().unwrap()) && reason.contains("Purge it first"),
+                "{reason}"
+            );
+            assert!(!reason.contains("Delete or purge"), "{reason}");
+            reason
+        };
+        assert!(blocked(&parent_review(1)).contains("has sessions"));
+        let original_settings = fs::read(&settings).unwrap();
+        assert_eq!(statuses(&lab.delete(&[C])), [Deleted]);
+        assert!(!transcript.exists());
+        assert_eq!(fs::read_to_string(&history).unwrap(), child_prompt);
+        assert_eq!(fs::read(&settings).unwrap(), original_settings);
+        assert!(blocked(&parent_review(1)).contains("would remove prompt history"));
+
+        let child_preview = format!(
+            "Purge plan for {child}:\n\n  config: projects[\"{child}\"]\n           project entry\n  filter: {history}\n           1 prompt(s)\n\nDry run: 2 item(s) would be deleted.\n",
+            child = child.display(),
+            history = history.display(),
+        );
+        let preview_file = f.path("bin/child-preview");
+        write(&preview_file, &child_preview);
+        lab.script("--dry-run", &[format!("show|{}", preview_file.display())]);
+        let mut purged_settings: serde_json::Value =
+            serde_json::from_slice(&original_settings).unwrap();
+        purged_settings["projects"]
+            .as_object_mut()
+            .unwrap()
+            .remove(child.to_str().unwrap());
+        write(&f.path("bin/settings"), &purged_settings.to_string());
+        let after_reply = f.path("bin/child-purged");
+        write(
+            &after_reply,
+            &format!(
+                "No Claude Code project data found for {} under {}.\n",
+                child.display(),
+                f.home("").display()
+            ),
+        );
+        lab.script("purged", &[format!("complain|{}", after_reply.display())]);
+        lab.script(
+            "--yes",
+            &[
+                new_settings(&lab),
+                format!("remove|{}", history.display()),
+                format!(
+                    "copy|{}|{}",
+                    f.path("bin/purged.txt").display(),
+                    f.path("bin/--dry-run.txt").display()
+                ),
+            ],
+        );
+        let child_plan = lab.plan(Request::Purge {
+            project: &child,
+            dry_run: DryRun::parse(&child_preview, ""),
+        });
+        let results = lab.execute(&child_plan);
+        assert_eq!(statuses(&results), [Deleted], "{results:?}");
+        assert!(!history.exists());
+        let parent_plan = parent_review(0);
+        assert!(parent_plan.blocked.is_empty(), "{parent_plan:?}");
+        assert!(matches!(
+            parent_plan.operations[0].method,
+            Method::Purge { .. }
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn purge_fallback_preserves_surviving_subfolder_history_and_shared_tasks() {
         let lab = purge_lab();
         let f = &lab.fixture;
@@ -4990,7 +5156,7 @@ fn main() {
         );
         let reasons = explain_blocks(&plan.blocked[0].reasons);
         assert!(
-            reasons.contains(child.to_str().unwrap()) && reasons.contains("Delete or purge"),
+            reasons.contains(child.to_str().unwrap()) && reasons.contains("Purge it first"),
             "{reasons}"
         );
         let results = lab.execute(&plan);

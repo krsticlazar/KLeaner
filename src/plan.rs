@@ -1983,7 +1983,7 @@ fn purge(
             .filter(|p| below(p) && !nested_first.iter().any(|earlier| key(earlier) == key(p)))
             .map(|p| {
                 format!(
-                    "{} is below this folder and has sessions. Delete or purge it first",
+                    "{} is below this folder and has sessions. Purge it first",
                     p.display()
                 )
             }),

@@ -442,7 +442,7 @@ impl App {
         let tab = &self.tabs[self.current];
         if tab.filter.status == Status::Leftovers {
             #[cfg(target_os = "linux")]
-            self.leftover_actions(ui);
+            self.leftover_actions(ui, !loaded.data.empty_storage.is_empty());
             return;
         }
         let count = tab.selected.len();
@@ -637,9 +637,12 @@ impl App {
     }
 
     #[cfg(target_os = "linux")]
-    fn leftover_actions(&mut self, ui: &mut Ui) {
+    fn leftover_actions(&mut self, ui: &mut Ui, has_empty_folders: bool) {
         let empty = self.tabs[self.current].empty.len();
         if empty == 0 {
+            if has_empty_folders {
+                widgets::wrapped(ui, "Select an empty folder to remove it.");
+            }
             return;
         }
         let label = if empty == 1 {

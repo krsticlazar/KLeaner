@@ -627,19 +627,13 @@ fn database_files(roots: &[Root]) -> Result<Vec<(&PathBuf, PathBuf)>, String> {
 }
 
 /// Every row with one of the IDs in any column, in all databases. Each file is read once.
-pub fn rows(
-    roots: &[Root],
-    ids: &[&str],
-    include: impl Fn(&Path) -> bool,
-) -> Result<Vec<Database>, String> {
+pub fn rows(roots: &[Root], ids: &[&str]) -> Result<Vec<Database>, String> {
     let files = database_files(roots)?.into_iter();
-    let databases = files
-        .filter(|(_, path)| include(path))
-        .map(|(folder, path)| {
-            let rows = read_database(folder, &path, |transaction| count(transaction, ids))
-                .map_err(|(_, detail)| unreadable(&path, &detail));
-            Database { path, rows }
-        });
+    let databases = files.map(|(folder, path)| {
+        let rows = read_database(folder, &path, |transaction| count(transaction, ids))
+            .map_err(|(_, detail)| unreadable(&path, &detail));
+        Database { path, rows }
+    });
     Ok(databases.collect())
 }
 
@@ -1603,7 +1597,7 @@ mod tests {
                 ))
                 .unwrap();
             drop(connection);
-            let found = rows(&codex_roots(temp.path(), &[&folder]), &[A], |_| true).unwrap();
+            let found = rows(&codex_roots(temp.path(), &[&folder]), &[A]).unwrap();
             let found = found[0].rows.as_ref().unwrap();
             assert_eq!(found.len(), 1, "{encoding}");
             assert_eq!((found[0].id.as_str(), found[0].count), (A, 1));
