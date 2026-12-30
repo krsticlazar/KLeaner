@@ -13,7 +13,7 @@ const WEAK: &str = "dddddddd-0000-4000-8000-000000000002";
 const CLAUDE_PROJECTS: [(&str, usize); 4] = [
     ("Claude-Alpha", 3),
     ("Claude-Beta-missing", 2),
-    ("Claude-Protected", 1),
+    ("Claude-MCP", 1),
     ("Claude-Settings-only", 0),
 ];
 
@@ -33,8 +33,11 @@ fn seed_claude(home: &Path) {
             fs::create_dir_all(&project).unwrap();
         }
         let mut entry = json!({"hasTrustDialogAccepted":true});
-        if name == "Claude-Protected" {
+        if name == "Claude-MCP" {
             entry["mcpServers"] = json!({"example":{"command":"example-only"}});
+            entry["enabledMcpjsonServers"] = json!(["example"]);
+            entry["allowedTools"] = json!(["Read"]);
+            entry["exampleOpaqueField"] = json!({"dummy": "fixture-only"});
         }
         for at in 1..=count {
             number += 1;
@@ -56,7 +59,7 @@ fn seed_claude(home: &Path) {
             ));
             entry["lastSessionId"] = json!(id);
         }
-        if name == "Claude-Alpha" {
+        if matches!(name, "Claude-Alpha" | "Claude-Beta-missing" | "Claude-MCP") {
             fs::create_dir(folder.join("memory")).unwrap();
             fs::write(
                 folder.join("memory/MEMORY.md"),
@@ -284,21 +287,19 @@ fn seed_and_check() {
     let batch = execute::preview_batch(&scope, &access);
     let review = batch.batch.as_ref().unwrap();
     assert_eq!(review.projects.len(), 3, "{batch:?}");
-    assert_eq!(batch.operations.len(), 2, "{batch:?}");
-    assert_eq!(batch.blocked.len(), 1, "{batch:?}");
+    assert_eq!(batch.operations.len(), 3, "{batch:?}");
+    assert!(batch.blocked.is_empty(), "{batch:?}");
     assert!(
         batch
             .operations
             .iter()
             .all(|op| matches!(op.method, Method::Purge { .. }))
     );
-    assert!(
-        batch
-            .blocked
-            .iter()
-            .any(|b| b.subject.to_string().ends_with("Claude-Protected"))
-    );
+    let preview = format!("{batch:?}");
+    assert!(preview.contains("mcpServers: example"));
+    assert!(preview.contains("allowedTools (1 saved entries)"));
+    assert!(!preview.contains("example-only"));
     println!(
-        "Verified two eligible Claude projects, one protected project, two empty folders, one eligible Codex orphan and two child-first deletes."
+        "Verified three eligible Claude projects, including MCP settings, two empty folders, one eligible Codex orphan and two child-first deletes."
     );
 }

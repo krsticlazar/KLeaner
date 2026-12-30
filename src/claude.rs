@@ -7,7 +7,7 @@ use crate::{
         EmptyStorage, Inventory, Kept, Memory, Origin, OwnedFile, ResidualLocation, Root, RootKind,
         RootState, Session, SubagentLink, is_session_id, ready_root, record_time,
     },
-    store::{self, Env, Memo},
+    store::{self, Env},
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -16,7 +16,6 @@ use std::{
     fs::{self, Metadata},
     io::{self, BufReader},
     path::{Path, PathBuf},
-    time::SystemTime,
 };
 
 #[cfg(target_os = "linux")]
@@ -244,7 +243,7 @@ const NOT_PROVEN: &str = "it is not proven that this belongs to the session alon
 
 /// Lists the sessions in the Claude home, their subagents and the files that they own. A file
 /// counts as owned only where tests showed that Claude Code keeps data of exactly that session.
-pub fn inventory(env: Env, roots: &[Root], transcripts: &mut Memo<Transcript>) -> Inventory {
+pub fn inventory(env: Env, roots: &[Root], transcripts: &mut TranscriptMemo) -> Inventory {
     let mut out = Inventory::default();
     let mut block_all = Vec::<String>::new();
     for root in roots
@@ -519,8 +518,8 @@ pub(crate) fn empty_storage(home: &Path, path: &Path) -> io::Result<Option<Empty
     }))
 }
 
-/// Positive evidence for removing a nonempty auto-memory directory. A missing
-/// checkout cannot establish whether another checkout or worktree still uses it.
+/// Native purge names the storage we can inventory. Direct cleanup still requires
+/// positive evidence of exclusive ownership of the memory.
 pub(crate) fn exclusive_memory(
     data: &crate::inventory::ProviderData,
     path: &Path,
@@ -528,7 +527,19 @@ pub(crate) fn exclusive_memory(
 ) -> bool {
     use crate::plan::purge_path;
     let path = purge_path(path);
-    if !store::on_local_drive(&path) || store::checked_directory(&path, &path).is_err() {
+    let checkout = match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_dir() => Some(path.as_path()),
+        Err(error) if native && error.kind() == io::ErrorKind::NotFound => None,
+        _ => return false,
+    };
+    // A missing checkout is an accepted risk. A redirect, inaccessible directory
+    // or remote path still fails the locality check.
+    let ancestor = path
+        .ancestors()
+        .find(|p| !fs::symlink_metadata(p).is_err_and(|e| e.kind() == io::ErrorKind::NotFound));
+    if !store::on_local_drive(&path)
+        || !ancestor.is_some_and(|p| store::checked_directory(p, p).is_ok())
+    {
         return false;
     }
     let name = folder_name(&path);
@@ -552,9 +563,11 @@ pub(crate) fn exclusive_memory(
     let global_memory = home.and_then(|home| default_memory(home, "settings.json"));
     if global_memory == Some(false)
         || (!native && global_memory.is_none())
-        || ![".claude/settings.json", ".claude/settings.local.json"]
-            .iter()
-            .all(|name| default_memory(&path, name) == Some(true))
+        || checkout.is_some_and(|checkout| {
+            ![".claude/settings.json", ".claude/settings.local.json"]
+                .iter()
+                .all(|name| default_memory(checkout, name) == Some(true))
+        })
     {
         return false;
     }
@@ -569,6 +582,9 @@ pub(crate) fn exclusive_memory(
         .any(|other| same_folder_name(&name, &folder_name(other), data.case_sensitive_projects))
     {
         return false;
+    }
+    if native {
+        return true;
     }
     for ancestor in path.ancestors() {
         let git = ancestor.join(".git");
@@ -631,13 +647,7 @@ fn scan_project(
     for entry in transcripts {
         let id = entry.transcript_id().unwrap_or_default().to_owned();
         let metadata = entry.metadata.as_ref().ok();
-        let transcript = reader.read(
-            &entry.path,
-            metadata.map_or(0, Metadata::len),
-            metadata.and_then(|metadata| metadata.modified().ok()),
-            &id,
-            None,
-        );
+        let transcript = reader.read(&entry.path, metadata, &id, None);
         let mut session = Session::new(id.clone());
         session.name = transcript.name;
         session.created = transcript.created;
@@ -701,8 +711,8 @@ fn take_subagents(reader: &mut Reader, session: &mut Session, folder: &Path) -> 
         .into_iter()
         .map(|file| {
             let id = agent_id(&file).unwrap_or_default();
-            let transcript =
-                reader.read(&file.path, file.size, file.modified, &session.id, Some(&id));
+            let metadata = store::entry_metadata(&file.path).ok();
+            let transcript = reader.read(&file.path, metadata.as_ref(), &session.id, Some(&id));
             let meta = file.path.with_extension("meta.json");
             // Two sessions can have a subagent with the same `agentId`.
             let id = format!("{}/{id}", session.id);
@@ -852,31 +862,96 @@ pub struct Transcript {
     tool_result_scan_incomplete: bool,
 }
 
+#[cfg(windows)]
+pub type TranscriptMemo = store::Memo<Transcript>;
+
+#[cfg(target_os = "linux")]
+pub type TranscriptMemo = HashMap<PathBuf, (TranscriptStamp, Transcript)>;
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct TranscriptStamp {
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+#[cfg(target_os = "linux")]
+impl TranscriptStamp {
+    fn of(metadata: &Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            size: metadata.len(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
+}
+
 struct Reader<'a> {
     home: &'a Path,
-    transcripts: &'a mut Memo<Transcript>,
+    transcripts: &'a mut TranscriptMemo,
 }
 
 impl Reader<'_> {
+    fn remember(
+        &mut self,
+        path: &Path,
+        metadata: Option<&Metadata>,
+        read: impl FnOnce() -> Transcript,
+    ) -> Transcript {
+        #[cfg(windows)]
+        return store::remembered(
+            self.transcripts,
+            path,
+            metadata.map_or(0, Metadata::len),
+            metadata.and_then(|meta| meta.modified().ok()),
+            read,
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let stamp = metadata.map(TranscriptStamp::of);
+            if let Some((known, value)) = self.transcripts.get(path)
+                && Some(*known) == stamp
+            {
+                return value.clone();
+            }
+            let value = read();
+            if let Some(stamp) = stamp
+                && store::entry_metadata(path).is_ok_and(|meta| TranscriptStamp::of(&meta) == stamp)
+            {
+                self.transcripts.insert(path.into(), (stamp, value.clone()));
+            } else {
+                self.transcripts.remove(path);
+            }
+            value
+        }
+    }
+
     fn read(
         &mut self,
         path: &Path,
-        size: u64,
-        modified: Option<SystemTime>,
+        metadata: Option<&Metadata>,
         id: &str,
         agent: Option<&str>,
     ) -> Transcript {
-        let read = || Transcript::read(self.home, path, id, agent);
-        store::remembered(self.transcripts, path, size, modified, read)
+        let home = self.home;
+        self.remember(path, metadata, || Transcript::read(home, path, id, agent))
     }
 
     /// The name in the `.meta.json` of a subagent.
     fn description(&mut self, meta: &OwnedFile) -> Option<String> {
-        let read = || Transcript {
-            name: description(self.home, &meta.path),
+        let home = self.home;
+        let metadata = store::entry_metadata(&meta.path).ok();
+        self.remember(&meta.path, metadata.as_ref(), || Transcript {
+            name: description(home, &meta.path),
             ..Transcript::default()
-        };
-        store::remembered(self.transcripts, &meta.path, meta.size, meta.modified, read).name
+        })
+        .name
     }
 }
 
@@ -1312,7 +1387,7 @@ pub mod tests {
                 ("CLAUDE_CONFIG_DIR", &self.path("home")),
                 (TEMP_VAR, self.0.path()),
             ]);
-            let inventory = inventory(&env, &roots(&env), &mut Memo::new());
+            let inventory = inventory(&env, &roots(&env), &mut TranscriptMemo::new());
             let places = [
                 &temp_name(),
                 "home/projects",
@@ -1501,6 +1576,40 @@ pub mod tests {
         assert!(inventory.sessions.iter().all(|s| !s.blocked.is_empty()));
         let files: usize = inventory.sessions.iter().map(|s| s.files.len()).sum();
         assert_eq!(files, 3);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn transcript_cache_notices_same_size_same_mtime_edits() {
+        let fixture = Fixture::new();
+        let name = format!("{}/{A}.jsonl", fixture.folder("demo"));
+        let path = fixture.path(&name);
+        let initial = row(A, &fixture.project("demo"));
+        fixture.write(&name, &initial);
+        let stamp = fs::metadata(&path).unwrap().modified().unwrap();
+        let mut memo = TranscriptMemo::new();
+        let mut reader = Reader {
+            home: &fixture.path("home"),
+            transcripts: &mut memo,
+        };
+        let meta = || fs::metadata(&path).unwrap();
+        assert!(
+            reader
+                .read(&path, Some(&meta()), A, None)
+                .blocked
+                .is_empty()
+        );
+        let changed = initial.replace(A, B);
+        assert_eq!(initial.len(), changed.len());
+        fixture.write(&name, &changed);
+        fs::File::open(&path).unwrap().set_modified(stamp).unwrap();
+        assert_eq!(meta().modified().unwrap(), stamp);
+        assert!(
+            !reader
+                .read(&path, Some(&meta()), A, None)
+                .blocked
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1698,7 +1807,7 @@ pub mod tests {
         let home = fixture.path("home");
         let notes = |vars: &[(&str, &Path)]| {
             let env = env(vars);
-            inventory(&env, &roots(&env), &mut Memo::new()).notes
+            inventory(&env, &roots(&env), &mut TranscriptMemo::new()).notes
         };
         let base: (&str, &Path) = ("CLAUDE_CONFIG_DIR", &home);
         let temp: (&str, &Path) = (TEMP_VAR, fixture.0.path());
@@ -1741,7 +1850,9 @@ pub mod tests {
             ("CLAUDE_CONFIG_DIR", &fixture.path("home")),
             (TEMP_VAR, fixture.0.path()),
         ]);
-        let denied = without_listing(&hidden, || inventory(&env, &roots(&env), &mut Memo::new()));
+        let denied = without_listing(&hidden, || {
+            inventory(&env, &roots(&env), &mut TranscriptMemo::new())
+        });
         assert_eq!(
             find(&denied, A).blocked,
             ["a project folder cannot be read"]

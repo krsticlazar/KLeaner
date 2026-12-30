@@ -261,6 +261,14 @@ fn member_span(object: &str, previous: Option<usize>, end: usize) -> Range<usize
     }
 }
 
+/// Strict object structure without requiring session-pointer schema.
+pub(crate) fn checked_object(text: &str) -> io::Result<serde_json::Value> {
+    for (_, value) in fields(text)?.0 {
+        unique_nested(value, 0)?;
+    }
+    serde_json::from_str(text).map_err(|_| invalid())
+}
+
 pub(crate) fn projects(text: &str) -> io::Result<Vec<Project>> {
     let top = fields(text)?;
     for (_, raw) in &top.0 {

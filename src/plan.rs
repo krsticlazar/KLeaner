@@ -377,6 +377,8 @@ pub enum SharedEffect {
     Cleanup(residue::Edit),
     ClaudeProjectSettings {
         entry: String,
+        details: Vec<String>,
+        fingerprint: crate::shared::Fingerprint,
     },
     ClaudePromptFilter {
         history: PathBuf,
@@ -391,8 +393,16 @@ impl fmt::Display for SharedEffect {
             Self::CodexUnusedLocks => f.write_str(
                 "Codex may also remove unused lock files of other sessions in thread-writer-locks",
             ),
-            Self::ClaudeProjectSettings { .. } => {
-                f.write_str("Claude Code removes the reviewed project entry from .claude.json. Provider onboarding flags can also change")
+            Self::ClaudeProjectSettings { details, .. } => {
+                if details.is_empty() {
+                    f.write_str("Claude Code removes the empty project settings entry.")
+                } else {
+                    write!(
+                        f,
+                        "Claude Code removes these project settings: {}.",
+                        details.join(", ")
+                    )
+                }
             }
             Self::ClaudePromptFilter {
                 history,
@@ -2109,9 +2119,6 @@ fn purge(
             ItemKind::Config => {
                 let name = item.value.strip_prefix("projects[\"");
                 let name = name.and_then(|name| name.strip_suffix("\"]"));
-                shared_changes.push(SharedEffect::ClaudeProjectSettings {
-                    entry: item.value.clone(),
-                });
                 if let Some(other) = name.filter(|name| {
                     #[cfg(target_os = "linux")]
                     {
@@ -2130,7 +2137,22 @@ fn purge(
                     ));
                     continue;
                 }
-                name.is_some()
+                match name.map(|name| batch::reviewed_settings(data, name)) {
+                    Some(Ok((details, fingerprint))) => {
+                        shared_changes.push(SharedEffect::ClaudeProjectSettings {
+                            entry: item.value.clone(),
+                            details,
+                            fingerprint,
+                        });
+                        true
+                    }
+                    Some(Err(reason)) => {
+                        too_broad = true;
+                        reasons.push(reason);
+                        false
+                    }
+                    None => false,
+                }
             }
             ItemKind::Filter => {
                 let count = item.description.split_once(" prompt(s)");
@@ -2327,6 +2349,9 @@ fn purge(
             Err(reason) => {
                 too_broad = true;
                 reasons.push(reason);
+                if nested_first.iter().any(|child| below(child)) {
+                    reasons.push("Purge the child first, then review the parent in a second batch. Its prompt filter also covers the child's history.".into());
+                }
                 None
             }
         }
@@ -2383,6 +2408,9 @@ fn purge(
         None => MemoryEffect::Shared,
     };
     let mut warnings = Vec::new();
+    if memory_goes && !crate::claude::exclusive_memory(data, path, false) {
+        warnings.push("Review the listed memory files. Claude Code may use this memory in worktrees or subfolders, and a missing checkout cannot be checked.".into());
+    }
     if members
         .iter()
         .any(|member| member.session.task_list_settings_unchecked)
@@ -2629,8 +2657,9 @@ pub mod tests {
 
         /// A with a subagent and data in every place, and B in the same project.
         pub fn claude_project(&self) {
-            fs::create_dir_all(self.path("my app")).unwrap();
-            self.settings(&[]);
+            let project = self.path("my app");
+            fs::create_dir_all(&project).unwrap();
+            self.settings(&[&settings_path(project.to_str().unwrap())]);
             self.claude("my app", A);
             self.claude("my app", B);
             let agent = serde_json::json!({"type": "user", "sessionId": A, "agentId": "a1"});
@@ -3880,9 +3909,19 @@ pub mod tests {
         };
         fixture.settings(&[&settings_path(item), &below, &second]);
         let [_, data] = fixture.collect();
+        fs::create_dir_all(project.join(".git/worktrees/fixture")).unwrap();
         let plan = purge(&data, gone);
-        assert_eq!((plan.operations.len(), plan.warnings.len()), (1, 2));
-        assert!(plan.warnings[1].ends_with("the prompts typed there are removed too"));
+        assert_eq!(plan.operations.len(), 1, "{plan:?}");
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|w| w.ends_with("the prompts typed there are removed too"))
+        );
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|w| w.contains("listed memory files"))
+        );
         fixture.claude("my app/sub", C);
         let [_, data] = fixture.collect();
         let reason = format!("{below} is below this folder and has sessions");
@@ -3902,31 +3941,23 @@ pub mod tests {
         write(&fixture.home(".claude.json"), "{\"projects\": SECRET");
         let [_, data] = fixture.collect();
         let plan = purge(&data, "");
-        assert_eq!(plan.operations.len(), 1);
+        assert!(plan.operations.is_empty());
         assert!(
-            plan.warnings
-                .iter()
-                .any(|warning| warning.contains("could not check completely"))
+            explain_blocks(&plan.blocked[0].reasons)
+                .contains("settings entry could not be checked")
         );
         assert!(!format!("{plan:?}").contains("SECRET"));
 
         fixture.settings(&[&settings_path(project.to_str().unwrap())]);
         fs::remove_dir(project).unwrap();
-        let [_, mut data] = fixture.collect();
-        for missing in [Some(true), None] {
-            data.projects[0].folder_missing = missing;
-            let plan = purge(&data, " and memory/");
-            assert_blocked(
-                &plan,
-                project.to_str().unwrap(),
-                "cannot verify that the memory",
-            );
-            assert!(plan.operations.is_empty());
-            assert_eq!(
-                purge(&data, "").acknowledgements,
-                [Acknowledgement::ProjectPurge]
-            );
-        }
+        let [_, data] = fixture.collect();
+        let plan = purge(&data, " and memory/");
+        assert_eq!(plan.operations.len(), 1, "{plan:?}");
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|warning| warning.contains("listed memory files"))
+        );
     }
 
     const ALL: &str = "project transcripts (.jsonl) and memory/";
@@ -4127,7 +4158,12 @@ pub mod tests {
         fs::remove_dir(project).unwrap();
         let [_, mut data] = fixture.collect();
         let plan = purge(&data, Some(ALL), "");
-        blocked_by(&plan, item, "cannot verify that the memory");
+        assert_eq!(plan.operations.len(), 1, "{plan:?}");
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|warning| warning.contains("listed memory files"))
+        );
         data.without_sessions[0].folder_missing = None;
         blocked_by(
             &purge(&data, Some(ALL), ""),

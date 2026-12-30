@@ -180,6 +180,7 @@ pub fn execute(plan: ConfirmedPlan, access: &Access, cache: Cache) -> Vec<ItemRe
     #[cfg(windows)]
     let mut batch_storage = None;
     let mut stopped: Option<String> = None;
+    let mut drifted = false;
     for (at, operation) in plan.operations.iter().enumerate() {
         if stopped.is_none() && !(access.proceed)(&results) {
             stopped = Some("you stopped the batch before this item".into());
@@ -217,6 +218,7 @@ pub fn execute(plan: ConfirmedPlan, access: &Access, cache: Cache) -> Vec<ItemRe
             }
         };
         if done.surprise {
+            drifted = true;
             stopped = Some(format!(
                 "the batch stopped after {}: {}",
                 operation.subject, done.reason
@@ -245,8 +247,7 @@ pub fn execute(plan: ConfirmedPlan, access: &Access, cache: Cache) -> Vec<ItemRe
         .iter()
         .any(|op| op.deferred_results.is_some())
     {
-        executor.cache = Cache::default();
-        executor.finish_deferred_results(&mut results);
+        executor.finish_deferred_results(drifted, &mut results);
     }
     let data = executor.collect();
     #[cfg(windows)]
@@ -363,14 +364,9 @@ pub fn dry_run(
 
 /// Makes all eligible provider previews under the same storage lock and plans from a fresh scan.
 pub(crate) fn preview_batch(selection: &batch::Selection, access: &Access) -> plan::Plan {
-    let collect = || {
-        inventory::collect_one(
-            access.env,
-            Provider::Claude,
-            &mut Cache::default(),
-            access.processes,
-        )
-    };
+    let mut cache = Cache::default();
+    let mut collect =
+        || inventory::collect_one(access.env, Provider::Claude, &mut cache, access.processes);
     let first = collect();
     let roots = first.roots.clone();
     let targets = first.targets.clone();
@@ -600,7 +596,10 @@ impl Executor<'_> {
         prior: &[ItemResult],
     ) -> Done {
         let review = self.plan.batch.as_ref().expect("batch review");
-        self.cache = Cache::default();
+        #[cfg(windows)]
+        {
+            self.cache = Cache::default();
+        }
         let current = self.collect();
         if let Err(reason) = same_roots(self.plan, &current) {
             return Done::drift(reason);
@@ -713,13 +712,16 @@ impl Executor<'_> {
         }
     }
 
-    fn finish_deferred_results(&mut self, results: &mut [ItemResult]) {
+    fn finish_deferred_results(&mut self, drifted: bool, results: &mut [ItemResult]) {
         #[cfg(target_os = "linux")]
         let locked = match &self.batch_storage {
             Some(lock) => lock.clone(),
             None => cleanup::lock(&self.collect()).ok().map(std::rc::Rc::new),
         };
-        self.cache = Cache::default();
+        #[cfg(windows)]
+        {
+            self.cache = Cache::default();
+        }
         let data = self.collect();
         let usable = same_roots(self.plan, &data).is_ok()
             && data.running.is_empty()
@@ -749,7 +751,9 @@ impl Executor<'_> {
                             .iter()
                             .any(|f| f.path.starts_with(&deferred.storage)))
             });
-            let finished = if usable
+            let finished = if drifted {
+                Err("the batch stopped on a change. The reviewed tool results stay for another review".into())
+            } else if usable
                 && !still_used
                 && !data.has_other_owner(id)
                 && !deferred
@@ -920,7 +924,11 @@ impl Executor<'_> {
         let data = inventory::collect_one(
             access.env,
             self.plan.provider,
-            &mut Cache::default(),
+            &mut if self.plan.provider == Provider::Claude {
+                self.cache.clone()
+            } else {
+                Cache::default()
+            },
             access.processes,
         );
         same_roots(self.plan, &data).map_err(io::Error::other)?;
@@ -963,8 +971,9 @@ impl Executor<'_> {
         program: &Program,
         request: &Request,
     ) -> Result<(ProviderData, Operation), String> {
+        #[cfg(windows)]
         if self.plan.provider == Provider::Claude {
-            // A surviving transcript can add a dependency without changing a target file.
+            // Windows execution still requires a fresh read of surviving transcripts.
             self.cache = Cache::default();
         }
         let data = self.collect();
@@ -1298,6 +1307,9 @@ impl Executor<'_> {
             operation,
             judge(gone, total, failure, left, lost(operation, &before)),
         );
+        if done.surprise && self.plan.batch.is_some() {
+            return done;
+        }
         #[cfg(target_os = "linux")]
         self.finish_claude(
             operation,
@@ -1331,7 +1343,6 @@ impl Executor<'_> {
             }
             return;
         }
-        self.cache = Cache::default();
         let after = self.collect();
         let changed_elsewhere = !lost(operation, before).is_empty();
         let gone: Vec<_> = operation
@@ -1433,6 +1444,7 @@ impl Executor<'_> {
             return Done::drift("the Claude Code program or version changed after review");
         }
         // Reads the session files now, so that little time passes between the dry run and the purge.
+        #[cfg(windows)]
         if unit.is_some() {
             self.cache = Cache::default();
         }
@@ -1469,6 +1481,7 @@ impl Executor<'_> {
                 if is_rest(operation, &fresh, 0)
                     && fresh.memory == operation.memory
                     && same_purge_kept(operation, &fresh)
+                    && project_settings(operation).eq(project_settings(&fresh))
                     && unit.is_none_or(|unit| {
                         unit.same_paths(&fresh)
                             && fresh.shared_changes == operation.shared_changes
@@ -1486,6 +1499,7 @@ impl Executor<'_> {
                 return Done::drift("the project's reviewed effects changed after the preview");
             }
             Ok(_) => return skipped("the project's data has changed since the preview".into()),
+            Err(reason) if unit.is_some() => return Done::drift(reason),
             Err(reason) => return skipped(reason),
         };
         let native_survivors = if let Some(unit) = unit {
@@ -1904,6 +1918,13 @@ fn is_rest(planned: &Operation, fresh: &Operation, done: usize) -> bool {
         && fresh.sessions.iter().all(|s| planned.sessions.contains(s))
         && fresh.files.iter().all(|file| planned.files.contains(file))
         && fresh.folders.iter().all(|f| planned.folders.contains(f))
+}
+
+fn project_settings(operation: &Operation) -> impl Iterator<Item = &SharedEffect> {
+    operation
+        .shared_changes
+        .iter()
+        .filter(|effect| matches!(effect, SharedEffect::ClaudeProjectSettings { .. }))
 }
 
 fn same_purge_kept(planned: &Operation, fresh: &Operation) -> bool {
@@ -2777,6 +2798,128 @@ fn main() {
     }
 
     #[test]
+    fn overlapping_parent_and_child_prompt_filters_need_two_reviews() {
+        let lab = Lab::new();
+        let parent = lab.fixture.path("parent");
+        let child = lab.fixture.path("parent/child");
+        let parent_transcript = project_session(&lab.fixture, "parent", A);
+        let child_transcript = project_session(&lab.fixture, "parent/child", B);
+        let history = lab.fixture.home("history.jsonl");
+        let row = |path: &Path, id| serde_json::json!({"display":"test","timestamp":1,"project":path,"sessionId":id});
+        write(
+            &history,
+            &format!("{}\n{}\n", row(&parent, A), row(&child, B)),
+        );
+        let dry_run = |project: &Path, transcript: &Path, count| {
+            DryRun::parse(
+                &format!(
+                    "Purge plan for {}:\n\n  dir:    {}\n           project transcripts (.jsonl)\n  filter: {}\n           {count} prompt(s)\n\nDry run: 2 item(s) would be deleted.\n",
+                    purge_path(project).display(),
+                    transcript.parent().unwrap().display(),
+                    history.display(),
+                ),
+                "",
+            )
+        };
+        let runs = batch::DryRuns::from([
+            (parent.clone(), dry_run(&parent, &parent_transcript, 2)),
+            (child.clone(), dry_run(&child, &child_transcript, 1)),
+        ]);
+        let review = project_batch(
+            &lab,
+            &batch::Selection {
+                selected: ids(&[A, B]),
+                ..Default::default()
+            },
+            &runs,
+        );
+        assert_eq!(review.operations.len(), 1, "{review:?}");
+        assert_eq!(
+            key(Path::new(&review.operations[0].subject.to_string())),
+            key(&child)
+        );
+        assert!(
+            review
+                .blocked
+                .iter()
+                .any(|item| explain_blocks(&item.reasons).contains("second batch"))
+        );
+    }
+
+    #[test]
+    fn details_purge_lists_mcp_names_and_stops_on_a_new_field() {
+        let lab = Lab::new();
+        let transcript = project_session(&lab.fixture, "work", A);
+        let project = lab.fixture.path("work");
+        let settings = lab.fixture.home(".claude.json");
+        let name = if cfg!(windows) {
+            project.display().to_string().replace('\\', "/")
+        } else {
+            project.display().to_string()
+        };
+        let write_entry = |entry: &serde_json::Value| {
+            write(
+                &settings,
+                &serde_json::json!({"projects":{name.clone():entry}}).to_string(),
+            )
+        };
+        let mut entry = serde_json::json!({
+            "hasTrustDialogAccepted": true,
+            "allowedTools": ["SECRET-tool-argument"],
+            "permissions": {"allow":["SECRET-permission-rule"]},
+            "enabledMcpjsonServers": ["fixture-server"],
+            "mcpServers": {"fixture-server": {"command":"SECRET-command","args":["SECRET-argument"],"headers":{"X-Key":"SECRET-header"}}},
+            "lastCost": null, "lastGracefulShutdown": true, "lastModelUsage": {"fixture-model": {"inputTokens": 12}},
+            "lastVersionBase": "2.1.358", "enableAllProjectMcpServers": true,
+            "futureCount": 42, "futureFlag": true, "futureEmpty": null,
+            "futureText": "SECRET-text", "futureObject": {"nested":"SECRET-object"}
+        });
+        write_entry(&entry);
+        let dry = DryRun::parse(
+            &format!(
+                "Purge plan for {}:\n\n  dir:    {}\n           project transcripts (.jsonl)\n  config: projects[\"{}\"]\n           project entry\n\nDry run: 2 item(s) would be deleted.\n",
+                purge_path(&project).display(),
+                transcript.parent().unwrap().display(),
+                name,
+            ),
+            "",
+        );
+        let selection = batch::Selection::details(project.clone(), ids(&[A]), HashSet::new());
+        let review = project_batch(&lab, &selection, &batch::DryRuns::from([(project, dry)]));
+        assert!(review.blocked.is_empty(), "{review:?}");
+        let scope = format!("{review:?}");
+        for detail in [
+            "fixture-server",
+            "allowedTools (1 saved entries)",
+            "permissions (allow 1)",
+            "enabledMcpjsonServers (1 saved entries)",
+            "futureObject",
+            "lastCost",
+        ] {
+            assert!(scope.contains(detail), "missing {detail}");
+        }
+        assert!(!scope.contains("SECRET"));
+        entry["newApproval"] = serde_json::json!(["SECRET-added"]);
+        write_entry(&entry);
+        let access = Access {
+            env: &lab.fixture.env(),
+            processes: &none,
+            find: &|| Ok(lab.program()),
+            folder: &lab.fixture.path("bin"),
+            timeout: lab.timeout,
+            proceed: &|_| true,
+        };
+        let result = execute(
+            review.confirm(&[Acknowledgement::ProjectPurge]).unwrap(),
+            &access,
+            Cache::default(),
+        );
+        assert_eq!(statuses(&result), [Skipped], "{result:?}");
+        assert_reason(&result[0], "settings or prompt records changed");
+        assert!(transcript.exists() && lab.log().is_empty());
+    }
+
+    #[test]
     fn project_batch_rechecks_native_prompt_rows_even_when_the_count_is_unchanged() {
         let lab = Lab::new();
         let path = project_session(&lab.fixture, "work", A);
@@ -2931,55 +3074,72 @@ fn main() {
 
     #[test]
     fn project_batch_keeps_cross_project_tool_results_until_the_consumer_is_gone() {
-        let lab = Lab::new();
-        let source = project_session(&lab.fixture, "source", A);
-        let consumer = project_session(&lab.fixture, "consumer", B);
-        let tool = source
-            .parent()
-            .unwrap()
-            .join(A)
-            .join("tool-results/file.txt");
-        write(&tool, "reviewed synthetic result");
-        write(
-            &consumer,
-            &format!(
-                "{}\n",
-                serde_json::json!({
-                    "type": "user", "sessionId": B, "cwd": lab.fixture.path("consumer"), "message": tool,
-                })
-            ),
-        );
-        let selection = batch::Selection {
-            selected: ids(&[A, B]),
-            projects: ["source", "consumer"]
-                .map(|name| (lab.fixture.path(name), batch::Choice::DeleteSelected))
-                .into(),
-            ..Default::default()
-        };
-        let review = project_batch(&lab, &selection, &batch::DryRuns::new());
-        assert!(review.blocked.is_empty(), "{review:?}");
-        assert!(review.operations[1].deferred_results.is_some());
-        let access = Access {
-            env: &lab.fixture.env(),
-            processes: &none,
-            find: &|| Ok(lab.program()),
-            folder: &lab.fixture.path("bin"),
-            timeout: lab.timeout,
-            proceed: &|results| {
-                if results.len() == 1 {
-                    assert!(tool.exists());
-                }
-                true
-            },
-        };
-        let run = execute_batch(review.confirm(&[]).unwrap(), &access, Cache::default());
-        assert_eq!(
-            statuses(&run.results),
-            [Deleted, Deleted],
-            "{:?}",
-            run.results
-        );
-        assert!(!source.exists() && !consumer.exists() && !tool.exists());
+        for drift in [false, true] {
+            let lab = Lab::new();
+            let source = project_session(&lab.fixture, "source", A);
+            let consumer = project_session(&lab.fixture, "consumer", B);
+            let tool = source
+                .parent()
+                .unwrap()
+                .join(A)
+                .join("tool-results/file.txt");
+            write(&tool, "reviewed synthetic result");
+            write(
+                &consumer,
+                &format!(
+                    "{}\n",
+                    serde_json::json!({
+                        "type": "user", "sessionId": B, "cwd": lab.fixture.path("consumer"), "message": tool,
+                    })
+                ),
+            );
+            let third = project_session(&lab.fixture, "z-other", C);
+            let selection = batch::Selection {
+                selected: ids(if drift { &[A, B, C] } else { &[A, B] }),
+                projects: ["source", "consumer", "z-other"]
+                    .map(|name| (lab.fixture.path(name), batch::Choice::DeleteSelected))
+                    .into(),
+                ..Default::default()
+            };
+            let review = project_batch(&lab, &selection, &batch::DryRuns::new());
+            assert!(review.blocked.is_empty(), "{review:?}");
+            assert!(review.operations[1].deferred_results.is_some());
+            let access = Access {
+                env: &lab.fixture.env(),
+                processes: &none,
+                find: &|| Ok(lab.program()),
+                folder: &lab.fixture.path("bin"),
+                timeout: lab.timeout,
+                proceed: &|results| {
+                    if results.len() == 1 {
+                        assert!(tool.exists());
+                    }
+                    if results.len() == 2 && drift {
+                        write(&third, "changed after review");
+                    }
+                    true
+                },
+            };
+            let run = execute_batch(review.confirm(&[]).unwrap(), &access, Cache::default());
+            if drift {
+                assert_eq!(
+                    statuses(&run.results),
+                    [Deleted, Partial, Skipped],
+                    "{:?}",
+                    run.results
+                );
+                assert!(tool.exists());
+            } else {
+                assert_eq!(
+                    statuses(&run.results),
+                    [Deleted, Deleted],
+                    "{:?}",
+                    run.results
+                );
+                assert!(!tool.exists());
+            }
+            assert!(!source.exists() && !consumer.exists());
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -4687,9 +4847,10 @@ fn main() {
     }
 
     #[test]
-    fn a_worktree_record_or_a_known_repository_subproject_protects_memory() {
+    fn native_purge_reviews_memory_with_a_worktree_or_known_subproject() {
         for worktree in [true, false] {
             let lab = purge_lab();
+            nothing_after(&lab);
             let f = &lab.fixture;
             let project = f.path("my app");
             fs::create_dir(project.join(".git")).unwrap();
@@ -4700,7 +4861,15 @@ fn main() {
                 );
             } else {
                 let child = project.join("child");
-                f.settings(&[project.to_str().unwrap(), child.to_str().unwrap()]);
+                let spell = |path: &Path| {
+                    let text = path.display().to_string();
+                    if cfg!(windows) {
+                        text.replace('\\', "/")
+                    } else {
+                        text
+                    }
+                };
+                f.settings(&[&spell(&project), &spell(&child)]);
             }
             let [_, data] = f.collect();
             let plan = tested(
@@ -4710,24 +4879,17 @@ fn main() {
                     dry_run: lab.dry_run(),
                 },
             );
+            assert!(plan.blocked.is_empty(), "{plan:?}");
             assert!(
-                explain_blocks(&plan.blocked[0].reasons).contains("cannot verify that the memory")
+                plan.warnings
+                    .iter()
+                    .any(|warning| warning.contains("listed memory files"))
             );
-            #[cfg(windows)]
-            assert!(plan.operations.is_empty());
-            #[cfg(target_os = "linux")]
-            {
-                assert_eq!(plan.operations.len(), 2);
-                assert!(
-                    plan.operations
-                        .iter()
-                        .all(|o| matches!(o.method, Method::DeleteFiles))
-                );
+            if worktree {
                 let result = lab.execute(&plan);
-                assert_eq!(statuses(&result), [Deleted, Deleted, Skipped], "{result:?}");
+                assert_eq!(statuses(&result), [Deleted], "{result:?}");
+                assert!(!f.home("projects/p/memory/MEMORY.md").exists());
             }
-            assert!(f.home("projects/p/memory/MEMORY.md").exists());
-            assert!(lab.log().iter().all(|line| line.ends_with("--dry-run")));
         }
     }
 

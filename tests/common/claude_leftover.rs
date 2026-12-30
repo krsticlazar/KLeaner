@@ -391,13 +391,13 @@ fn claude_leftover_missing_folder() {
             home.memory(&folder);
         }
         fs::remove_dir(&folder).unwrap();
-        if memory {
-            home.refuses(&folder, "cannot verify that the memory");
-            assert!(home.data(&folder).join("memory/MEMORY.md").is_file());
+        let data = if memory {
+            home.with_memory(&folder)
         } else {
-            let answer = home.purges(&folder, &[]);
-            assert_eq!(answer.accept, ["ProjectPurge"]);
-        }
+            Vec::new()
+        };
+        let answer = home.purges(&folder, &data);
+        assert_eq!(answer.accept, ["ProjectPurge"]);
         assert!(!Path::new(&folder).exists());
     }
     home.end();
@@ -466,9 +466,16 @@ fn claude_leftover_git() {
             fs::rename(main, home.root().join("temp/repo")).unwrap();
             #[cfg(target_os = "linux")]
             home.refuses(&repo, &format!("another project in subfolder {sub}"));
-            #[cfg(windows)]
-            home.refuses(&repo, "cannot verify that the memory");
+            #[cfg(target_os = "linux")]
             assert!(home.data(&repo).join("memory/MEMORY.md").is_file());
+            #[cfg(windows)]
+            {
+                let (answer, gone) = home.purge(&repo);
+                answer.assert_deleted(1);
+                assert_eq!(gone.data, home.with_memory(&repo));
+                assert_eq!(gone.entries, [slashes(&repo)]);
+                assert_eq!(gone.prompts, [repo.clone(), sub.clone()]);
+            }
         } else if real {
             home.refuses(&repo, "Transcripts stay for sessions in");
         } else {
@@ -612,7 +619,7 @@ fn claude_leftover_files_in_use() {
     }
 }
 
-/// A similar project can use the native purge. A worktree can require the restricted plan.
+/// Native purge follows the reviewed memory scope and keeps other sessions.
 #[test]
 #[ignore]
 fn claude_executor_purges_beside_a_similar_project_and_a_worktree() {
@@ -628,6 +635,12 @@ fn claude_executor_purges_beside_a_similar_project_and_a_worktree() {
         let root = case.sandbox.root();
         let memory = root.join(case.projects[0].data()).join("memory/MEMORY.md");
         let memory_before = fs::read(&memory).unwrap();
+        let dry = run_purge(&case.sandbox, case.projects[0].path(), "--dry-run", &url);
+        assert!(dry.status.success());
+        let removes_memory = String::from_utf8(dry.stdout)
+            .unwrap()
+            .lines()
+            .any(|line| line.trim() == "project transcripts (.jsonl) and memory/");
         let answer = executor::run(
             &case.sandbox,
             Driver::Executor,
@@ -636,31 +649,14 @@ fn claude_executor_purges_beside_a_similar_project_and_a_worktree() {
             Mode::Execute,
             &env,
         );
-        let removed = if worktree && (cfg!(target_os = "linux") || !answer.blocked.is_empty()) {
-            assert!(
-                answer
-                    .blocked
-                    .iter()
-                    .any(|line| line.contains("cannot verify that the memory")),
-                "{answer:?}"
-            );
-            if cfg!(target_os = "linux") {
-                assert_eq!(
-                    answer
-                        .results
-                        .iter()
-                        .map(|row| row[1].as_str())
-                        .collect::<Vec<_>>(),
-                    ["Deleted", "Skipped"],
-                    "{answer:?}"
-                );
-                true
-            } else {
-                assert!(answer.results.is_empty(), "{answer:?}");
-                false
-            }
+        answer.assert_deleted(1);
+        if removes_memory {
+            assert!(worktree);
+            assert!(!memory.exists());
         } else {
-            answer.assert_deleted(1);
+            assert_eq!(fs::read(&memory).unwrap(), memory_before);
+        }
+        if !worktree {
             assert!(
                 answer
                     .leftovers
@@ -668,14 +664,12 @@ fn claude_executor_purges_beside_a_similar_project_and_a_worktree() {
                     .any(|line| line.starts_with("Claude Code says: ") && line.contains(note)),
                 "{answer:?}"
             );
-            true
-        };
-        assert_eq!(fs::read(&memory).unwrap(), memory_before);
+        }
         let there = case.projects.each_ref().map(|project| {
             let transcript = project.session.transcript();
             case.sandbox.root().join(transcript).exists()
         });
-        assert_eq!(there, [!removed, true, true]);
+        assert_eq!(there, [false, true, true]);
         let ids = case.projects.each_ref().map(|p| p.session.id.as_str());
         crate::assert_isolated(&case.sandbox, &settled(case.sandbox.root()), &ids);
     }

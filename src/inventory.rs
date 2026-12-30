@@ -64,7 +64,7 @@ impl ProviderData {
 #[derive(Clone, Default)]
 pub struct Cache {
     codex: Memo<codex::Header>,
-    claude: Memo<claude::Transcript>,
+    claude: claude::TranscriptMemo,
 }
 
 /// `processes` is called after the live records are read, see `Processes::set_claude_states`.
@@ -292,6 +292,48 @@ mod tests {
         proc::tests::{claude_app, none},
         store::tests::env,
     };
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "reads a 384 MiB synthetic profile to measure inventory cache cost"]
+    fn claude_inventory_cache_measurement() {
+        use std::{io::Write, time::Instant};
+        let scratch = tempfile::tempdir().unwrap();
+        let home = scratch.path().join("claude");
+        let project = scratch.path().join("checkout");
+        let storage = home.join("projects").join(claude::folder_name(&project));
+        fs::create_dir_all(&storage).unwrap();
+        let lookup = env(&[("CLAUDE_CONFIG_DIR", &home), ("TMPDIR", scratch.path())]);
+        let payload = "x".repeat(32768);
+        for i in 0..24 {
+            let id = format!("00000000-0000-4000-8000-{i:012x}");
+            let mut file = std::io::BufWriter::new(
+                fs::File::create(storage.join(format!("{id}.jsonl"))).unwrap(),
+            );
+            let row =
+                serde_json::json!({"type":"user","sessionId":id,"cwd":project,"ignored":payload});
+            for _ in 0..512 {
+                writeln!(file, "{row}").unwrap();
+            }
+        }
+        let bytes: u64 = fs::read_dir(&storage)
+            .unwrap()
+            .map(|entry| entry.unwrap().metadata().unwrap().len())
+            .sum();
+        let scan = |cache: &mut Cache| {
+            let started = Instant::now();
+            let data = collect_one(&lookup, Provider::Claude, cache, none);
+            assert_eq!(data.projects[0].sessions.len(), 24);
+            started.elapsed()
+        };
+        // Warm the filesystem before comparing parse time with metadata-only inventory.
+        scan(&mut Cache::default());
+        let mut cache = Cache::default();
+        let cold = (0..3).map(|_| scan(&mut Cache::default())).min().unwrap();
+        scan(&mut cache);
+        let warm = (0..3).map(|_| scan(&mut cache)).min().unwrap();
+        println!("{bytes} bytes, cold scan {cold:?}, cached scan {warm:?} (best of three)");
+    }
 
     #[cfg(windows)]
     #[test]

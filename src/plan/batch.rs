@@ -369,11 +369,23 @@ pub(super) fn plan(
                                 nested_first.push(row.path.clone());
                                 merge_review(&mut contents, &reviewed);
                             }
-                            Ok(_) => row.block(
-                                BlockKind::Dependency,
-                                "native effects overlap another reviewed project",
-                            ),
-                            Err(reason) => row.block(BlockKind::Scope, reason),
+                            Ok(_) => {
+                                let reason = if nested_first
+                                    .iter()
+                                    .any(|child| below(&row.path, child))
+                                {
+                                    "The native effects overlap a reviewed project. Purge the child first and review the parent in a second batch."
+                                } else {
+                                    "The native effects overlap another reviewed project. Review the verified items for this project."
+                                };
+                                row.block(BlockKind::Dependency, reason);
+                            }
+                            Err(reason) => {
+                                row.block(BlockKind::Scope, reason);
+                                if nested_first.iter().any(|child| below(&row.path, child)) {
+                                    row.block(BlockKind::Dependency, "Purge the child first, then review the parent in a second batch if its prompt filter overlaps.");
+                                }
+                            }
                         }
                     } else {
                         row.reasons.extend(
@@ -765,11 +777,13 @@ impl NativeScope {
         {
             return Err("the project settings changed since the provider preview".into());
         }
+        #[cfg(target_os = "linux")]
         let Subject::Project(path) = &operation.subject else {
             unreachable!()
         };
         let known = data.projects.iter().chain(&data.without_sessions);
         for project in known {
+            #[cfg(target_os = "linux")]
             if let Some(child) = project.path.as_deref().filter(|child| below(path, child))
                 && scope
                     .history
@@ -834,11 +848,12 @@ impl NativeScope {
             .shared_changes
             .iter()
             .filter_map(|effect| {
-                let SharedEffect::ClaudeProjectSettings { entry } = effect else {
+                let SharedEffect::ClaudeProjectSettings { entry, .. } = effect else {
                     return None;
                 };
                 entry.strip_prefix("projects[\"")?.strip_suffix("\"]")
             })
+            .map(|entry| key(Path::new(entry)))
             .collect();
         let mut survivors = NativeSurvivors::default();
         let mut settings = BTreeMap::new();
@@ -851,15 +866,7 @@ impl NativeScope {
                 let value: serde_json::Value = serde_json::from_str(raw.get())
                     .map_err(|_| "a project settings entry could not be checked")?;
                 let fingerprint = Sha256::digest(value.to_string()).into();
-                if keys.contains(key.as_str()) {
-                    // Check uniqueness inside the selected entry. An opaque field in a
-                    // different project cannot prevent review of this one.
-                    let wrapped = format!(r#"{{"projects":{{"checked":{}}}}}"#, raw.get());
-                    if shared::projects(&wrapped).is_err() || !safe_settings(&value) {
-                        return Err(
-                            "the project settings contain protected or unrecognized fields".into(),
-                        );
-                    }
+                if keys.contains(&super::key(Path::new(&key))) {
                     if settings.insert(key, fingerprint).is_some() {
                         return Err("the selected settings key is repeated".into());
                     }
@@ -929,50 +936,95 @@ impl NativeScope {
     }
 }
 
-fn safe_settings(value: &serde_json::Value) -> bool {
-    use serde_json::Value;
-    value.as_object().is_some_and(|object| {
-        object.iter().all(|(name, value)| match name.as_str() {
-            "mcpServers" => value.as_object().is_some_and(|map| map.is_empty()),
-            "allowedTools"
-            | "mcpContextUris"
-            | "enabledMcpjsonServers"
-            | "disabledMcpjsonServers" => value.as_array().is_some_and(|items| items.is_empty()),
-            "hasTrustDialogAccepted"
-            | "hasCompletedProjectOnboarding"
-            | "hasClaudeMdExternalIncludesApproved"
-            | "hasClaudeMdExternalIncludesWarningShown" => value.is_boolean(),
-            "projectOnboardingSeenCount"
-            | "lastCost"
-            | "lastAPIDuration"
-            | "lastAPIDurationWithoutRetries"
-            | "lastToolDuration"
-            | "lastDuration"
-            | "lastLinesAdded"
-            | "lastLinesRemoved"
-            | "lastTotalInputTokens"
-            | "lastTotalOutputTokens"
-            | "lastTotalCacheCreationInputTokens"
-            | "lastTotalCacheReadInputTokens"
-            | "lastTotalWebSearchRequests"
-            | "lastFpsAverage"
-            | "lastFpsLow1Pct"
-            | "exampleFilesGeneratedAt" => value.is_number(),
-            "lastSessionId" => value.is_null() || value.as_str().is_some_and(is_session_id),
-            "exampleFiles" => value
-                .as_array()
-                .is_some_and(|items| items.iter().all(Value::is_string)),
-            "lastModelUsage" | "lastSessionMetrics" => value.as_object().is_some_and(|accounts| {
-                accounts.values().all(|usage| {
-                    usage.is_number()
-                        || usage
-                            .as_object()
-                            .is_some_and(|values| values.values().all(Value::is_number))
-                })
-            }),
-            _ => false,
+/// Describes an exact entry using field names, server names and permission counts.
+pub(super) fn reviewed_settings(
+    data: &ProviderData,
+    target: &str,
+) -> Result<(Vec<String>, shared::Fingerprint), String> {
+    let file = crate::claude::account_file(&data.roots)?;
+    let entries = settings_entries(&file).map_err(|_| "the settings entry could not be checked")?;
+    let target = key(Path::new(target));
+    let mut matched = entries
+        .into_iter()
+        .filter(|(name, _)| key(Path::new(name)) == target);
+    let (_, raw) = matched
+        .next()
+        .ok_or("the project settings entry could not be found")?;
+    if matched.next().is_some() {
+        return Err("the selected settings key is repeated".into());
+    }
+    let value = shared::checked_object(raw.get())
+        .map_err(|_| "the project settings entry has conflicting or invalid records")?;
+    let details = value
+        .as_object()
+        .expect("checked object")
+        .iter()
+        .map(|(name, value)| {
+            let name = display_name(name);
+            match name.as_str() {
+                "mcpServers" => value.as_object().map_or(name.clone(), |servers| {
+                    let names: Vec<_> = servers.keys().map(|name| display_name(name)).collect();
+                    if names.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{name}: {}", names.join(", "))
+                    }
+                }),
+                "enabledMcpjsonServers"
+                | "disabledMcpjsonServers"
+                | "approvedMcpServers"
+                | "rejectedMcpServers" => value.as_array().map_or(name.clone(), |items| {
+                    let servers: Vec<_> = items
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(display_name)
+                        .collect();
+                    if servers.is_empty() {
+                        format!("{name} ({} saved entries)", items.len())
+                    } else {
+                        format!(
+                            "{name} ({} saved entries): {}",
+                            items.len(),
+                            servers.join(", ")
+                        )
+                    }
+                }),
+                "allowedTools" | "mcpContextUris" => {
+                    value.as_array().map_or(name.clone(), |items| {
+                        format!("{name} ({} saved entries)", items.len())
+                    })
+                }
+                "permissions" => {
+                    let kinds: Vec<_> = ["allow", "deny", "ask"]
+                        .into_iter()
+                        .filter_map(|kind| {
+                            Some(format!("{kind} {}", value.get(kind)?.as_array()?.len()))
+                        })
+                        .collect();
+                    if kinds.is_empty() {
+                        name
+                    } else {
+                        format!("{name} ({})", kinds.join(", "))
+                    }
+                }
+                _ => name,
+            }
         })
-    })
+        .collect();
+    Ok((details, Sha256::digest(value.to_string()).into()))
+}
+
+fn display_name(name: &str) -> String {
+    if !name.is_empty()
+        && name.len() <= 160
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        name.into()
+    } else {
+        "[nonstandard name]".into()
+    }
 }
 
 type RawEntries = Vec<(String, Box<serde_json::value::RawValue>)>;

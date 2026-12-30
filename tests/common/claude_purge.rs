@@ -842,30 +842,10 @@ fn purges_a_project(driver: Driver, missing: bool, forward: bool) {
     );
     let after = settled(root);
     print_diff("executor", &before, &after);
-    if missing {
-        if cfg!(target_os = "linux") {
-            assert_eq!(
-                answer
-                    .results
-                    .iter()
-                    .map(|r| r[1].as_str())
-                    .collect::<Vec<_>>(),
-                ["Deleted", "Skipped"],
-                "{answer:?}"
-            );
-        } else {
-            assert!(answer.results.is_empty(), "{answer:?}");
-        }
-        assert_eq!(
-            before[&target.data().join("memory/MEMORY.md")],
-            after[&target.data().join("memory/MEMORY.md")]
-        );
-    } else {
-        answer.assert_deleted(1);
-        assert!(!after.contains_key(&target.data()));
-        assert_eq!(scratch.exists(), cfg!(windows));
-        assert_eq!(session_env.exists(), cfg!(windows));
-    }
+    answer.assert_deleted(1);
+    assert!(!after.contains_key(&target.data()));
+    assert_eq!(scratch.exists(), cfg!(windows));
+    assert_eq!(session_env.exists(), cfg!(windows));
     for other in others {
         let id = &other.session.id;
         let data = |files: &Snapshot| -> Vec<_> {
@@ -884,13 +864,8 @@ fn purges_a_project(driver: Driver, missing: bool, forward: bool) {
         assert_eq!(data(&before), data(&after));
     }
     let state = shared(root);
-    assert_eq!(
-        state.projects.contains_key(&slashes(target.path())),
-        missing
-    );
-    if !missing {
-        assert!(!state.history.iter().any(|line| is_line_of(line, target)));
-    }
+    assert!(!state.projects.contains_key(&slashes(target.path())));
+    assert!(!state.history.iter().any(|line| is_line_of(line, target)));
     // For the record: what the executor's last check has to understand.
     println!("\ndry run of the purged project:");
     run_purge(&case.sandbox, &path, "--dry-run", &url);
@@ -899,7 +874,7 @@ fn purges_a_project(driver: Driver, missing: bool, forward: bool) {
         // A resume needs a folder to run in.
         fs::create_dir(&target.folder).unwrap();
     }
-    assert_eq!(resumes(&case, 0), missing && cfg!(windows));
+    assert!(!resumes(&case, 0));
     assert!(resumes(&case, 1), "another project lost its session");
     assert_end(&case);
 }

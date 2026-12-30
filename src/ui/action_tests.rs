@@ -453,7 +453,7 @@ const PURGE: &str = "Purge project data…";
 const DETAILS_PURGE: &str = "Review this project's purge";
 const CONTINUE: &str = "Continue to confirmation";
 const ACK_PURGE: &str =
-    "I accept that a purge removes more than sessions. See \"What will happen?\".";
+    "I accept removal of the listed project settings, memory files, prompts and sessions.";
 
 fn allowlisted_project_settings(lab: &Lab) {
     let key = lab
@@ -586,7 +586,7 @@ fn a_project_without_sessions_is_purged_from_its_details() {
 }
 
 #[test]
-fn unchecked_memory_cannot_be_approved_for_native_purge() {
+fn missing_checkout_memory_is_listed_before_purge_approval() {
     let lab = bare_lab();
     allowlisted_project_settings(&lab);
     fs::remove_dir(lab.fixture.path("my app")).unwrap();
@@ -598,8 +598,11 @@ fn unchecked_memory_cannot_be_approved_for_native_purge() {
         picker: false,
     };
     harness.state_mut().request(request, &ctx);
-    wait_for(&mut harness, "Review verified items");
-    assert!(!shows(&harness, CONTINUE));
+    wait_for(&mut harness, CONTINUE);
+    click(&mut harness, CONTINUE);
+    wait_for(&mut harness, ACK_PURGE);
+    assert!(harness.query_by_label_contains("MEMORY.md").is_some());
+    wait_until_enabled_after_accepts(&mut harness, "Purge project data · 1 item");
     assert!(lab.log().iter().all(|line| line.ends_with("--dry-run")));
 }
 

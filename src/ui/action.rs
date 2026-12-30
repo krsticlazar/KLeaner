@@ -720,6 +720,30 @@ impl Action {
         }
         if self.open {
             self.lines.show(ui);
+        } else if !self.reviewing
+            && let Stage::Confirm(preview, _) = &self.stage
+        {
+            for operation in &preview.plan.operations {
+                if !matches!(operation.method, Method::Purge { .. }) {
+                    continue;
+                }
+                ui.label(preview.subject_label(&operation.subject));
+                for effect in &operation.shared_changes {
+                    if matches!(effect, SharedEffect::ClaudeProjectSettings { .. }) {
+                        widgets::wrapped(ui, &effect.to_string());
+                    }
+                }
+                if let MemoryEffect::Remove(memory) | MemoryEffect::RemoveEmpty(memory) =
+                    &operation.memory
+                {
+                    widgets::wrapped(ui, &operation.memory.to_string());
+                    for file in &operation.files {
+                        if file.file.path.starts_with(memory) {
+                            widgets::wrapped(ui, &path_text(&file.file.path));
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1074,7 +1098,7 @@ fn review(ui: &mut Ui, preview: &Preview, selection: &Selection, picker: bool) -
                     .clone()
                     .map(|op| match &op.memory {
                         MemoryEffect::Remove(path) => {
-                            format!("Review removes verified memory at {}", path_text(path))
+                            format!("Review removes memory at {}", path_text(path))
                         }
                         MemoryEffect::RemoveEmpty(path) => format!(
                             "Review removes the empty memory folder at {}",
@@ -1093,7 +1117,7 @@ fn review(ui: &mut Ui, preview: &Preview, selection: &Selection, picker: bool) -
                     .flat_map(|op| &op.shared_changes)
                     .any(|effect| matches!(effect, SharedEffect::ClaudeProjectSettings { .. }));
                 ui.label(if settings {
-                    "Review removes the recognized project settings entry."
+                    "Review removes the listed project settings."
                 } else {
                     "The project settings entry is outside this scope."
                 });
@@ -1259,7 +1283,7 @@ fn accepts(request: &Request, preview: &Preview) -> Vec<Accept> {
                     name(plan.provider)
                 ),
                 Acknowledgement::ProjectPurge => {
-                    "I accept that a purge removes more than sessions. See \"What will happen?\"."
+                    "I accept removal of the listed project settings, memory files, prompts and sessions."
                         .into()
                 }
             },
