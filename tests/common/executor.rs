@@ -253,11 +253,7 @@ fn executor_process() {
         }
     }
     let (mut results, mut left) = (Vec::new(), Vec::new());
-    let accepted = [
-        Acknowledgement::NewerVersion,
-        Acknowledgement::ProjectPurge,
-        Acknowledgement::MemoryUnchecked,
-    ];
+    let accepted = [Acknowledgement::NewerVersion, Acknowledgement::ProjectPurge];
     if request["preview"] != true
         && let Some(plan) = plan.confirm(&accepted)
     {

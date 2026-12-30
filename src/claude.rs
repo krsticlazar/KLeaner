@@ -429,7 +429,6 @@ fn protect_task_lists(env: Env, home: &Path, sessions: &mut [Session]) {
     use std::collections::HashSet;
     const TASK_LIST: &str = "CLAUDE_CODE_TASK_LIST_ID";
     let mut shared = HashSet::new();
-    let mut unclear = false;
     if let Some(id) = env(TASK_LIST).and_then(|id| id.into_string().ok()) {
         shared.insert(id);
     }
@@ -458,24 +457,25 @@ fn protect_task_lists(env: Env, home: &Path, sessions: &mut [Session]) {
                 },
             }
         })();
-        match id {
-            Some(Some(id)) => {
-                shared.insert(id);
-            }
-            Some(None) => (),
-            None => unclear = true,
+        if let Some(Some(id)) = id.as_ref() {
+            shared.insert(id.clone());
         }
+        id.is_some()
     };
-    inspect(home, "settings.json", false);
-    let projects: HashSet<_> = sessions.iter().filter_map(|s| s.cwd.as_deref()).collect();
-    for root in projects.into_iter().filter(|p| store::on_local_drive(p)) {
-        inspect(root, ".claude/settings.json", true);
-        inspect(root, ".claude/settings.local.json", true);
+    let global_checked = inspect(home, "settings.json", false);
+    let mut checked = HashMap::new();
+    for root in sessions.iter().filter_map(|s| s.cwd.as_deref()) {
+        checked.entry(root.to_path_buf()).or_insert_with(|| {
+            store::on_local_drive(root)
+                && (inspect(root, ".claude/settings.json", true)
+                    & inspect(root, ".claude/settings.local.json", true))
+        });
     }
-    for session in sessions {
-        session.task_list_shared = unclear
-            || shared.contains(&session.id)
+    for session in sessions.iter_mut() {
+        session.task_list_shared = shared.contains(&session.id)
             || (cfg!(windows) && shared.iter().any(|id| id.eq_ignore_ascii_case(&session.id)));
+        session.task_list_settings_unchecked =
+            !global_checked || session.cwd.as_deref().and_then(|p| checked.get(p)) == Some(&false);
     }
 }
 
@@ -521,7 +521,11 @@ pub(crate) fn empty_storage(home: &Path, path: &Path) -> io::Result<Option<Empty
 
 /// Positive evidence for removing a nonempty auto-memory directory. A missing
 /// checkout cannot establish whether another checkout or worktree still uses it.
-pub(crate) fn exclusive_memory(data: &crate::inventory::ProviderData, path: &Path) -> bool {
+pub(crate) fn exclusive_memory(
+    data: &crate::inventory::ProviderData,
+    path: &Path,
+    native: bool,
+) -> bool {
     use crate::plan::purge_path;
     let path = purge_path(path);
     if !store::on_local_drive(&path) || store::checked_directory(&path, &path).is_err() {
@@ -537,15 +541,20 @@ pub(crate) fn exclusive_memory(data: &crate::inventory::ProviderData, path: &Pat
     let Some(entries) = entries else { return false };
     let home = ready_root(&data.roots, RootKind::ClaudeHome);
     let default_memory = |root: &Path, file: &str| match store::read_settings(root, file) {
-        Ok(None) => true,
+        Ok(None) => Some(true),
         Ok(Some(text)) => serde_json::from_str::<Map<String, Value>>(&text)
-            .is_ok_and(|settings| !settings.contains_key("autoMemoryDirectory")),
-        Err(_) => false,
+            .ok()
+            .map(|settings| !settings.contains_key("autoMemoryDirectory")),
+        Err(_) => None,
     };
-    if !home.is_some_and(|home| default_memory(home, "settings.json"))
+    // Native Purge supplies the memory location in Claude's preview. The
+    // direct fallback also needs to verify it from the global setting.
+    let global_memory = home.and_then(|home| default_memory(home, "settings.json"));
+    if global_memory == Some(false)
+        || (!native && global_memory.is_none())
         || ![".claude/settings.json", ".claude/settings.local.json"]
             .iter()
-            .all(|name| default_memory(&path, name))
+            .all(|name| default_memory(&path, name) == Some(true))
     {
         return false;
     }
@@ -558,11 +567,6 @@ pub(crate) fn exclusive_memory(data: &crate::inventory::ProviderData, path: &Pat
     };
     if aliases()
         .any(|other| same_folder_name(&name, &folder_name(other), data.case_sensitive_projects))
-        || data.projects.iter().any(|p| p.path.is_none())
-        || data
-            .notes
-            .iter()
-            .any(|n| n.contains("project folder") || n.contains("projects folder"))
     {
         return false;
     }
@@ -571,7 +575,8 @@ pub(crate) fn exclusive_memory(data: &crate::inventory::ProviderData, path: &Pat
         match fs::symlink_metadata(&git) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Ok(meta) if ancestor == path && meta.is_dir() => {
-                if aliases().any(|other| other.starts_with(&path)) {
+                let below = key(&path) + std::path::MAIN_SEPARATOR_STR;
+                if aliases().any(|other| key(other).starts_with(&below)) {
                     return false;
                 }
                 match store::checked_entries(&git, &git.join("worktrees")) {
@@ -636,7 +641,7 @@ fn scan_project(
         let mut session = Session::new(id.clone());
         session.name = transcript.name;
         session.created = transcript.created;
-        session.tool_result_scan_incomplete = !transcript.blocked.is_empty();
+        session.tool_result_scan_incomplete = transcript.tool_result_scan_incomplete;
         session.tool_result_sources = transcript.tool_result_sources;
         session.blocked = transcript.blocked;
         match project(&transcript.cwds, folder, out.case_sensitive_projects) {
@@ -706,7 +711,7 @@ fn take_subagents(reader: &mut Reader, session: &mut Session, folder: &Path) -> 
             // It is listed with its session, even if it worked in another folder.
             child.cwd = session.cwd.clone();
             child.created = transcript.created;
-            child.tool_result_scan_incomplete = !transcript.blocked.is_empty();
+            child.tool_result_scan_incomplete = transcript.tool_result_scan_incomplete;
             child.tool_result_sources = transcript.tool_result_sources;
             child.blocked = transcript.blocked;
             child.files.push(file);
@@ -844,6 +849,7 @@ pub struct Transcript {
     cwds: Vec<PathBuf>,
     blocked: Vec<String>,
     tool_result_sources: Vec<String>,
+    tool_result_scan_incomplete: bool,
 }
 
 struct Reader<'a> {
@@ -880,18 +886,15 @@ impl Transcript {
         let (mut named, mut foreign, mut unknown) = (false, false, false);
         let (mut custom_title, mut ai_title) = (None, None);
         let result = store::open(home, path).and_then(|file| {
-            store::read_lines(BufReader::new(file), |line| {
-                // Serde would also accept an array as a row.
-                let row = line
-                    .filter(|line| line.starts_with('{'))
-                    .and_then(|line| serde_json::from_str::<Row>(line).ok());
-                let Some(row) = row else {
+            store::inspect_raw_records(BufReader::new(file), |line| {
+                let Some(line) = line else {
                     unknown = true;
-                    return true;
+                    found.tool_result_scan_incomplete = true;
+                    return;
                 };
                 // Both the provider's persisted-output message and a JSON-encoded copy
                 // can contain the path. Preserve a result even if the mention is incidental.
-                let text = line.unwrap_or_default();
+                let text = String::from_utf8_lossy(line);
                 for (prefix, tail) in text.match_indices("tool-results") {
                     let before = &text[..prefix];
                     if !before.ends_with(['/', '\\'])
@@ -912,6 +915,15 @@ impl Transcript {
                         found.tool_result_sources.push(source.to_owned());
                     }
                 }
+                // Keep the strict transcript check, including a missing last newline.
+                let row = line
+                    .strip_suffix(b"\n")
+                    .filter(|line| line.starts_with(b"{"))
+                    .and_then(|line| serde_json::from_slice::<Row>(line).ok());
+                let Some(row) = row else {
+                    unknown = true;
+                    return;
+                };
                 if let Some(session) = row.session_id {
                     named = true;
                     foreign |= session != id;
@@ -929,9 +941,9 @@ impl Transcript {
                 }
                 custom_title = title(row.custom_title).or(custom_title.take());
                 ai_title = title(row.ai_title).or(ai_title.take());
-                true
             })
         });
+        found.tool_result_scan_incomplete |= result.is_err();
         // `/rename` writes the custom title, which wins over the generated one.
         found.name = custom_title.or(ai_title);
         for (problem, reason) in [

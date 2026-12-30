@@ -235,6 +235,7 @@ pub struct Session {
     pub tool_result_sources: Vec<String>,
     pub tool_result_scan_incomplete: bool,
     pub task_list_shared: bool,
+    pub task_list_settings_unchecked: bool,
     /// All rollout headers identify a Codex review or guardian.
     pub codex_internal: bool,
     /// Empty if only Codex's database knows the session.
@@ -259,6 +260,7 @@ impl Session {
             tool_result_sources: Vec::new(),
             tool_result_scan_incomplete: false,
             task_list_shared: false,
+            task_list_settings_unchecked: false,
             codex_internal: false,
             files: Vec::new(),
             folders: Vec::new(),

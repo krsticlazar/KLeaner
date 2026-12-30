@@ -253,9 +253,6 @@ impl Action {
                 Ok((cache, preview)) => {
                     forget_focus(ctx);
                     self.lines = Lines::new(describe(&self.request, &preview));
-                    let unchecked = "Purge deletes these memory files: ";
-                    let mut lines = self.lines.lines.iter();
-                    self.lines.unread = lines.position(|line| line.text.contains(unchecked));
                     // If nothing can be done, the reasons are all there is to show.
                     self.open = preview.plan.operations.is_empty();
                     self.short = Lines::new(if self.open {
@@ -720,15 +717,7 @@ impl Action {
                     problem(ui, theme::WAITING, reason);
                 }
                 for accept in accepts.iter_mut() {
-                    let memory = accept.what == Some(Acknowledgement::MemoryUnchecked);
-                    let unread = memory && self.lines.unread.is_some();
-                    let mut text = accept.text.clone();
-                    if unread {
-                        text.push_str(" (Read \"What will happen?\" first.)");
-                    }
-                    ui.add_enabled_ui(!unread, |ui| {
-                        widgets::checkbox(ui, &mut accept.accepted, &text);
-                    });
+                    widgets::checkbox(ui, &mut accept.accepted, &accept.text);
                 }
                 ui.add_space(theme::S1);
                 let now = ui.input(|input| input.time);
@@ -902,10 +891,6 @@ fn accepts(request: &Request, preview: &Preview) -> Vec<Accept> {
                 ),
                 Acknowledgement::ProjectPurge => {
                     "I accept that a purge removes more than sessions. See \"What will happen?\"."
-                        .into()
-                }
-                Acknowledgement::MemoryUnchecked => {
-                    "I accept that a Git worktree elsewhere may still use the deleted memory."
                         .into()
                 }
             },
@@ -1101,7 +1086,15 @@ fn describe(request: &Request, preview: &Preview) -> Vec<Line> {
         o.exclusions.iter().map(ToString::to_string).collect()
     });
     section(&mut lines, "Is kept", |o| {
-        o.kept.iter().map(kept_text).collect()
+        o.kept
+            .iter()
+            .filter(|kept| {
+                !o.deferred_results
+                    .as_ref()
+                    .is_some_and(|d| d.includes_folder(&kept.path))
+            })
+            .map(kept_text)
+            .collect()
     });
     if !plan.operations.is_empty() {
         lines.push(Line::heading("Commands, files and folders"));
@@ -1133,6 +1126,21 @@ fn describe(request: &Request, preview: &Preview) -> Vec<Line> {
         }
         let folders = operation.folders.iter();
         lines.extend(folders.map(|f| Line::text(format!("Folder: {}", path_text(&f.path)))));
+        if let Some(deferred) = &operation.deferred_results {
+            lines.extend(
+                deferred
+                    .files
+                    .iter()
+                    .map(|file| &file.file.path)
+                    .chain(deferred.folders.iter().map(|folder| &folder.path))
+                    .map(|path| {
+                        Line::text(format!(
+                            "After selected consumers are gone: {}",
+                            path_text(path)
+                        ))
+                    }),
+            );
+        }
         #[cfg(target_os = "linux")]
         lines.extend(
             operation
@@ -1502,8 +1510,6 @@ struct Lines {
     /// Where each line ends, for this width.
     ends: Vec<f32>,
     width: f32,
-    /// A line whose end was not in view yet, although the user has to accept what it says.
-    unread: Option<usize>,
 }
 
 impl Lines {
@@ -1549,15 +1555,6 @@ impl Lines {
         let (all, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
         let clip = ui.clip_rect().translate(-all.min.to_vec2());
         let visible = clip.y_range();
-        if let Some(at) = self.unread
-            && known
-            && ui.is_visible()
-            // The last line can be read a little before all of it is in view.
-            && visible.contains(self.ends[at] - theme::S1)
-        {
-            self.unread = None;
-            ui.ctx().request_repaint();
-        }
         let first = self.ends.partition_point(|end| *end < visible.min);
         for (at, line) in self.lines.iter().enumerate().skip(first) {
             let start = at.checked_sub(1).map_or(0.0, |before| self.ends[before]);

@@ -802,7 +802,7 @@ fn stop_waits_for_the_current_item_and_skips_the_rest() {
     assert!(shows(&harness, "you stopped the batch"));
     assert_eq!(lab.log(), [A]);
     assert!(lab.fixture.rollout(B).exists());
-    wait_for(&mut harness, "still selected.");
+    wait_for(&mut harness, "2 sessions are still selected.");
 }
 
 #[test]

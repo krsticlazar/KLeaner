@@ -199,6 +199,14 @@ pub fn execute(plan: ConfirmedPlan, access: &Access, cache: Cache) -> Vec<ItemRe
         });
     }
 
+    if plan
+        .operations
+        .iter()
+        .any(|op| op.deferred_results.is_some())
+    {
+        executor.cache = Cache::default();
+        executor.finish_deferred_results(stopped.is_some(), &mut results);
+    }
     let data = executor.collect();
     let listed: HashSet<&str> = data
         .projects
@@ -481,6 +489,71 @@ struct Executor<'a> {
 }
 
 impl Executor<'_> {
+    fn finish_deferred_results(&mut self, stopped: bool, results: &mut [ItemResult]) {
+        #[cfg(target_os = "linux")]
+        let locked = cleanup::lock(&self.collect());
+        self.cache = Cache::default();
+        let data = self.collect();
+        let usable = !stopped
+            && same_roots(self.plan, &data).is_ok()
+            && data.running.is_empty()
+            && data.blocked.is_empty()
+            && !data
+                .notes
+                .iter()
+                .any(|n| n.contains("project folder") || n.contains("projects folder"));
+        #[cfg(target_os = "linux")]
+        let usable = usable && locked.is_ok();
+        for (operation, result) in self.plan.operations.iter().zip(results) {
+            let Some(deferred) = &operation.deferred_results else {
+                continue;
+            };
+            if result.status != Status::Deleted {
+                continue;
+            }
+            let id = operation.subject.primary_id().expect("deferred session");
+            let required =
+                |found: &str| found == id || deferred.consumers.iter().any(|dep| dep == found);
+            let still_used = data.projects.iter().flat_map(|p| &p.sessions).any(|s| {
+                required(&s.id)
+                    || required(s.id.split('/').next().unwrap_or_default())
+                    || s.tool_result_sources.iter().any(|source| source == id)
+                    || (s.tool_result_scan_incomplete
+                        && s.files
+                            .iter()
+                            .any(|f| f.path.starts_with(&deferred.storage)))
+            });
+            let finished = if usable
+                && !still_used
+                && !data.has_other_owner(id)
+                && !deferred
+                    .consumers
+                    .iter()
+                    .any(|dep| data.has_other_owner(dep.split('/').next().unwrap_or_default()))
+                && (self.access.processes)().claude_running().is_none()
+            {
+                deferred.check().and_then(|()| {
+                    remove(&deferred.files, &deferred.folders, self.access.processes)
+                })
+            } else {
+                Err("the selected source and its consumers could not all be verified gone".into())
+            };
+            if let Err(reason) = finished {
+                result.status = Status::Partial;
+                add_reason(&mut result.reason, &reason);
+                result.leftovers.extend(
+                    deferred
+                        .files
+                        .iter()
+                        .map(|file| &file.file.path)
+                        .chain(deferred.folders.iter().map(|folder| &folder.path))
+                        .filter_map(|path| file_remaining(path)),
+                );
+            }
+            result.after = space(operation);
+        }
+    }
+
     /// `next` is the operation that follows in the plan.
     fn operation(&mut self, operation: &Operation, next: Option<&Operation>) -> Done {
         match (&operation.subject, &operation.method) {
@@ -677,7 +750,6 @@ impl Executor<'_> {
             let what = match new {
                 Acknowledgement::NewerVersion => "the program's version has changed",
                 Acknowledgement::ProjectPurge => "it became the purge of a project",
-                Acknowledgement::MemoryUnchecked => "the project's folder is gone",
             };
             return Err(format!("{what} since the preview"));
         }
@@ -1428,6 +1500,12 @@ fn space(operation: &Operation) -> Option<u64> {
     let files = operation
         .files
         .iter()
+        .chain(
+            operation
+                .deferred_results
+                .iter()
+                .flat_map(|effect| &effect.files),
+        )
         .map(|planned| size(&planned.file.path));
     #[cfg(target_os = "linux")]
     let files = files.chain(
@@ -3596,6 +3674,221 @@ fn main() {
                 );
                 assert_eq!(fs::read_to_string(&fork).unwrap(), format!("{row}\n"));
             }
+        }
+    }
+
+    #[test]
+    fn mutually_referring_claude_sessions_release_results_after_both_transcripts_go() {
+        for stop in [false, true] {
+            let mut lab = claude();
+            if stop {
+                lab.stop_after = 1;
+            }
+            let f = &lab.fixture;
+            let output = |id| f.home(&format!("projects/p/{id}/tool-results/result.txt"));
+            for (id, consumer) in [(A, B), (B, A)] {
+                write(&output(id), "synthetic tool result");
+                let row = serde_json::json!({
+                    "type": "user", "sessionId": consumer, "cwd": f.path("my app"),
+                    "message": output(id)
+                });
+                write(
+                    &f.home(&format!("projects/p/{consumer}.jsonl")),
+                    &format!("{row}\n"),
+                );
+            }
+            let results = lab.delete(&[A, B]);
+            if stop {
+                assert_eq!(statuses(&results), [Partial, Skipped], "{results:?}");
+                assert_eq!(
+                    fs::read_to_string(output(A)).unwrap(),
+                    "synthetic tool result"
+                );
+            } else {
+                assert_eq!(statuses(&results), [Deleted, Deleted], "{results:?}");
+                for id in [A, B] {
+                    assert!(!f.home(&format!("projects/p/{id}")).exists());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unrelated_claude_transcripts_and_settings_preserve_legacy_delete_and_purge() {
+        let cases = [
+            "missing cwd",
+            "unfinished row",
+            "oversized row",
+            "invalid project settings",
+            "invalid home settings",
+            #[cfg(target_os = "linux")]
+            "linked project settings",
+            #[cfg(target_os = "linux")]
+            "linked home settings",
+        ];
+        for case in cases {
+            for purge in [false, true] {
+                let lab = purge_lab();
+                nothing_after(&lab);
+                let f = &lab.fixture;
+                let other = f.path("other");
+                let control = f.home(&format!("projects/other/{C}.jsonl"));
+                let row = serde_json::json!({"type": "user", "sessionId": C, "cwd": other});
+                let data = match case {
+                    "missing cwd" => format!("{{\"type\":\"user\",\"sessionId\":\"{C}\"}}\n"),
+                    "unfinished row" => format!("{row}\n{{\"type\":"),
+                    "oversized row" => format!("{row}\n{}", "x".repeat(8 * 1024 * 1024 + 1)),
+                    _ => format!("{row}\n"),
+                };
+                write(&control, &data);
+                match case {
+                    "invalid project settings" => write(&other.join(".claude/settings.json"), "{"),
+                    "invalid home settings" => write(&f.home("settings.json"), "{"),
+                    #[cfg(target_os = "linux")]
+                    "linked project settings" | "linked home settings" => {
+                        let target = f.path("dotfiles/settings.json");
+                        write(&target, "{}");
+                        if case == "linked project settings" {
+                            fs::create_dir_all(&other).unwrap();
+                            std::os::unix::fs::symlink(
+                                target.parent().unwrap(),
+                                other.join(".claude"),
+                            )
+                            .unwrap();
+                        } else {
+                            std::os::unix::fs::symlink(&target, f.home("settings.json")).unwrap();
+                        }
+                    }
+                    _ => (),
+                }
+                let output = f.home(&format!("projects/p/{A}/tool-results/result.txt"));
+                let tasks = f.home(&format!("tasks/{A}/1.json"));
+                write(&output, "synthetic tool result");
+                let plan = if purge {
+                    lab.purge(lab.dry_run())
+                } else {
+                    lab.plan(Request::Delete(&ids(&[A])))
+                };
+                if purge {
+                    assert!(
+                        matches!(plan.operations[0].method, Method::Purge { .. }),
+                        "{case}"
+                    );
+                }
+                let results = lab.execute(&plan);
+                assert!(
+                    matches!(results[0].status, Deleted | Partial),
+                    "{case}: {results:?}"
+                );
+                assert!(!f.home(&format!("projects/p/{A}.jsonl")).exists(), "{case}");
+                assert!(!output.exists() && !tasks.exists(), "{case}");
+                if purge {
+                    assert!(
+                        lab.log().iter().any(|line| line.ends_with("--yes")),
+                        "{case}"
+                    );
+                    assert!(!f.home("projects/p/memory").exists(), "{case}");
+                }
+                assert_eq!(fs::read_to_string(control).unwrap(), data);
+            }
+        }
+    }
+
+    #[test]
+    fn a_reference_on_an_unfinished_line_and_a_known_override_are_protected() {
+        for override_only in [false, true] {
+            let lab = purge_lab();
+            let f = &lab.fixture;
+            let other = f.path("other");
+            let control = f.home(&format!("projects/other/{C}.jsonl"));
+            let row = serde_json::json!({"type": "user", "sessionId": C, "cwd": other});
+            let output = f.home(&format!("projects/p/{A}/tool-results/result.txt"));
+            let tasks = f.home(&format!("tasks/{A}/1.json"));
+            let protected = if override_only {
+                write(
+                    &other.join(".claude/settings.json"),
+                    &format!(r#"{{"env":{{"CLAUDE_CODE_TASK_LIST_ID":"{A}"}}}}"#),
+                );
+                write(&control, &format!("{row}\n"));
+                &tasks
+            } else {
+                let path = serde_json::to_string(&output).unwrap();
+                write(&control, &format!("{row}\n{{\"message\":{path}"));
+                write(&output, "synthetic tool result");
+                &output
+            };
+            let bytes = fs::read(&control).unwrap();
+            let [_, data] = f.collect();
+            let project = f.path("my app");
+            let plan = tested(
+                &data,
+                Request::Purge {
+                    project: &project,
+                    dry_run: lab.dry_run(),
+                },
+            );
+            assert!(
+                plan.operations
+                    .iter()
+                    .all(|op| !matches!(op.method, Method::Purge { .. }))
+            );
+            let reason = explain_blocks(&plan.blocked[0].reasons);
+            assert!(
+                reason.contains(if override_only {
+                    "task-list override"
+                } else {
+                    "can still use these tool results"
+                }),
+                "{reason}"
+            );
+            assert_eq!(statuses(&lab.delete(&[A])), [Deleted]);
+            assert!(protected.is_file());
+            assert_eq!(fs::read(control).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn a_worktree_record_or_a_known_repository_subproject_protects_memory() {
+        for worktree in [true, false] {
+            let lab = purge_lab();
+            let f = &lab.fixture;
+            let project = f.path("my app");
+            fs::create_dir(project.join(".git")).unwrap();
+            if worktree {
+                write(
+                    &project.join(".git/worktrees/disconnected/gitdir"),
+                    "synthetic stale worktree",
+                );
+            } else {
+                let child = project.join("child");
+                f.settings(&[project.to_str().unwrap(), child.to_str().unwrap()]);
+            }
+            let [_, data] = f.collect();
+            let plan = tested(
+                &data,
+                Request::Purge {
+                    project: &project,
+                    dry_run: lab.dry_run(),
+                },
+            );
+            assert!(
+                explain_blocks(&plan.blocked[0].reasons).contains("cannot verify that the memory")
+            );
+            #[cfg(windows)]
+            assert!(plan.operations.is_empty());
+            #[cfg(target_os = "linux")]
+            {
+                assert_eq!(plan.operations.len(), 2);
+                assert!(
+                    plan.operations
+                        .iter()
+                        .all(|o| matches!(o.method, Method::DeleteFiles))
+                );
+                let result = lab.execute(&plan);
+                assert_eq!(statuses(&result), [Deleted, Deleted, Skipped], "{result:?}");
+            }
+            assert!(f.home("projects/p/memory/MEMORY.md").exists());
+            assert!(lab.log().iter().all(|line| line.ends_with("--dry-run")));
         }
     }
 

@@ -329,7 +329,7 @@ pub(crate) fn restricted_memory(
     deletes: &[Operation],
 ) -> Option<Operation> {
     closed_inventory(data).ok()?;
-    if !super::exclusive_memory(data, project) {
+    if !super::exclusive_memory(data, project, false) {
         return None;
     }
     let project = plan::purge_path(project);
@@ -410,6 +410,7 @@ pub(crate) fn restricted_memory(
         method: plan::Method::RestrictedMemory,
         files: Vec::new(),
         folders: Vec::new(),
+        deferred_results: None,
         reclaimed: claude_cleanup.iter().map(Leaf::size).sum(),
         claude_cleanup,
         memory: if files.is_empty() {

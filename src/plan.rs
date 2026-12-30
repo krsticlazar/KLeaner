@@ -84,8 +84,6 @@ pub enum Acknowledgement {
     NewerVersion,
     /// A purge removes more than sessions: memory, prompts and the project's settings.
     ProjectPurge,
-    /// Without the project's folder, nobody can say whether a worktree uses the memory that goes.
-    MemoryUnchecked,
 }
 
 /// Read-only: its contents can be seen, but not changed.
@@ -182,6 +180,7 @@ pub struct Operation {
     pub files: Vec<PlannedFile>,
     /// Each before its parent. A folder may go only once it is empty.
     pub folders: Vec<PlannedFolder>,
+    pub(crate) deferred_results: Option<DeferredResults>,
     /// Additional, guarded Linux removals, independently rechecked after the session goes.
     #[cfg(target_os = "linux")]
     pub(crate) claude_cleanup: Vec<crate::claude::cleanup::Leaf>,
@@ -194,6 +193,43 @@ pub struct Operation {
     pub kept: Vec<Kept>,
     /// Data outside the operation's deletion scope, and places we cannot verify.
     pub exclusions: Vec<Exclusion>,
+}
+
+/// Legacy session paths held until all selected consumers of their tool results are gone.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DeferredResults {
+    pub consumers: Vec<String>,
+    pub storage: PathBuf,
+    pub files: Vec<PlannedFile>,
+    pub folders: Vec<PlannedFolder>,
+    identities: Vec<store::Identity>,
+}
+
+impl DeferredResults {
+    fn identities(&self) -> std::io::Result<Vec<store::Identity>> {
+        self.files
+            .iter()
+            .map(|file| store::checked_file(&file.root, &file.file.path))
+            .chain(
+                self.folders
+                    .iter()
+                    .map(|folder| store::checked_directory(&folder.root, &folder.path)),
+            )
+            .map(|entry| entry.map(|(_, identity)| identity))
+            .collect()
+    }
+
+    pub(crate) fn check(&self) -> Result<(), String> {
+        check_paths(&self.files, &self.folders)?;
+        if self.identities().ok().as_ref() != Some(&self.identities) {
+            return Err("the retained files or folders changed after review".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn includes_folder(&self, path: &Path) -> bool {
+        self.folders.iter().any(|folder| folder.path == path)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -825,6 +861,7 @@ pub fn plan(
                     method: Method::PruneStorage,
                     files: Vec::new(),
                     folders: Vec::new(),
+                    deferred_results: None,
                     claude_cleanup,
                     reclaimed: 0,
                     memory: MemoryEffect::Unchanged,
@@ -863,6 +900,7 @@ pub fn plan(
                             method: Method::CleanOrphan,
                             files: Vec::new(),
                             folders: Vec::new(),
+                            deferred_results: None,
                             #[cfg(target_os = "linux")]
                             claude_cleanup: Vec::new(),
                             reclaimed: 0,
@@ -922,11 +960,7 @@ pub fn plan(
                             .extend(notes.map(|note| format!("Claude Code says: {note}")));
                     }
                     plan.acknowledgements.push(Acknowledgement::ProjectPurge);
-                    if warnings.memory_unchecked.is_some() {
-                        plan.acknowledgements.push(Acknowledgement::MemoryUnchecked);
-                    }
-                    plan.warnings.extend(warnings.memory_unchecked);
-                    plan.warnings.extend(warnings.others);
+                    plan.warnings.extend(warnings);
                     plan.operations.push(operation);
                 }
                 Err((kind, failure)) => {
@@ -1083,6 +1117,9 @@ pub fn plan(
             );
         }
     }
+    if data.provider == Provider::Claude && action == Action::Delete {
+        defer_selected_tool_results(data, &graph, &mut plan.operations);
+    }
     #[cfg(target_os = "linux")]
     if data.provider == Provider::Claude
         && action == Action::Delete
@@ -1212,17 +1249,16 @@ fn protected_claude(
             .flat_map(|p| &p.sessions)
             .filter(outside)
     };
-    let unclear = data
-        .notes
-        .iter()
-        .any(|note| note.contains("project folder") || note.contains("projects folder"))
-        || survivors().any(|s| s.tool_result_scan_incomplete);
     let home = ready_root(&data.roots, RootKind::ClaudeHome);
     let mut kept = Vec::new();
     for member in members.iter().filter(|m| m.role == Role::Session) {
         let s = member.session;
-        if (unclear || survivors().any(|other| other.tool_result_sources.contains(&s.id)))
-            && let Some((_, folder)) = transcript(s)
+        if let Some((_, folder)) = transcript(s)
+            && survivors().any(|other| {
+                other.tool_result_sources.contains(&s.id)
+                    || (other.tool_result_scan_incomplete
+                        && other.files.iter().any(|f| f.path.starts_with(folder)))
+            })
         {
             let owned = folder.join(&s.id);
             for entry in s.folders.iter().filter(|p| {
@@ -1249,6 +1285,84 @@ fn protected_claude(
         }
     }
     kept
+}
+
+fn defer_selected_tool_results(data: &ProviderData, graph: &Graph, operations: &mut [Operation]) {
+    let selected: HashSet<_> = operations
+        .iter()
+        .flat_map(|op| &op.sessions)
+        .map(|member| member.id.clone())
+        .collect();
+    let sessions = || data.projects.iter().flat_map(|p| &p.sessions);
+    for operation in operations {
+        let Some(id) = operation.subject.primary_id() else {
+            continue;
+        };
+        let Some([source]) = graph.sessions.get(id).map(Vec::as_slice) else {
+            continue;
+        };
+        let Some((_, folder)) = transcript(source) else {
+            continue;
+        };
+        let protected: Vec<_> = operation
+            .kept
+            .iter()
+            .filter(|entry| entry.reason == crate::claude::TOOL_RESULTS_SHARED)
+            .map(|entry| entry.path.as_path())
+            .collect();
+        if protected.is_empty() {
+            continue;
+        }
+        let consumers: Vec<_> = sessions()
+            .filter(|s| s.tool_result_sources.iter().any(|source| source == id))
+            .collect();
+        if consumers.is_empty()
+            || consumers.iter().any(|s| !selected.contains(&s.id))
+            || sessions().any(|s| {
+                !selected.contains(&s.id)
+                    && s.tool_result_scan_incomplete
+                    && s.files.iter().any(|file| file.path.starts_with(folder))
+            })
+        {
+            continue;
+        }
+        let Ok(members) = graph.check(id) else {
+            continue;
+        };
+        let Ok((files, folders)) = owned(data, &members) else {
+            continue;
+        };
+        let mut deferred = DeferredResults {
+            consumers: consumers
+                .iter()
+                .map(|s| s.id.split('/').next().unwrap_or_default().to_owned())
+                .collect(),
+            storage: folder.to_path_buf(),
+            files: files
+                .into_iter()
+                .filter(|f| protected.iter().any(|path| f.file.path.starts_with(path)))
+                .collect(),
+            folders: folders
+                .into_iter()
+                .filter(|f| {
+                    protected
+                        .iter()
+                        .any(|path| f.path.starts_with(path) || path.starts_with(&f.path))
+                })
+                .collect(),
+            identities: Vec::new(),
+        };
+        let mut all_files = operation.files.clone();
+        all_files.extend(deferred.files.iter().cloned());
+        let mut all_folders = operation.folders.clone();
+        all_folders.extend(deferred.folders.iter().cloned());
+        if check_paths(&all_files, &all_folders).is_ok()
+            && let Ok(identities) = deferred.identities()
+        {
+            deferred.identities = identities;
+            operation.deferred_results = Some(deferred);
+        }
+    }
 }
 
 fn exclude_protected(
@@ -1321,6 +1435,11 @@ fn session_operation(
             method = Method::DeleteFiles;
             memory = MemoryEffect::Kept;
             exclusions = claude_leftovers(data, &main.id);
+            if main.task_list_settings_unchecked {
+                exclusions.push(Exclusion::Unverified(
+                    "Some settings could not be checked for task-list overrides".into(),
+                ));
+            }
         }
         Provider::Codex => {
             match action {
@@ -1399,6 +1518,7 @@ fn session_operation(
         },
         files,
         folders,
+        deferred_results: None,
         #[cfg(target_os = "linux")]
         claude_cleanup,
         memory,
@@ -1616,13 +1736,6 @@ pub fn purge_path(path: &Path) -> PathBuf {
     text.into()
 }
 
-/// What the user must know about a purge in addition to its operation.
-struct PurgeWarnings {
-    /// Must be accepted on its own.
-    memory_unchecked: Option<String>,
-    others: Vec<String>,
-}
-
 struct PurgeFailure {
     reasons: Vec<String>,
     #[cfg(target_os = "linux")]
@@ -1673,7 +1786,7 @@ fn purge(
     dry_run: &DryRun,
     check_paths: PathCheck,
     version: Option<Version>,
-) -> Result<(Operation, PurgeWarnings), PurgeFailure> {
+) -> Result<(Operation, Vec<String>), PurgeFailure> {
     let mut members = Vec::new();
     // Each reason once, with the sessions that have it.
     let mut found: Vec<(String, Vec<&str>)> = Vec::new();
@@ -2019,7 +2132,7 @@ fn purge(
             "the dry run and the inventory disagree on which projects share the folder".into(),
         );
     }
-    if memory_goes && !crate::claude::exclusive_memory(data, path) {
+    if memory_goes && !crate::claude::exclusive_memory(data, path, true) {
         too_broad = true;
         reasons.push(format!(
             "KLeaner cannot verify that the memory for {} is exclusive; that memory stays",
@@ -2092,24 +2205,17 @@ fn purge(
         None if let Some(path) = empty_memory => MemoryEffect::RemoveEmpty(path.clone()),
         None => MemoryEffect::Shared,
     };
-    let mut warnings = PurgeWarnings {
-        memory_unchecked: None,
-        others: Vec::new(),
-    };
-    let missing = match project.folder_missing {
-        Some(false) => None,
-        Some(true) => Some("This folder no longer exists"),
-        None => Some("This folder was not checked"),
-    };
-    if let Some(missing) = missing.filter(|_| memory_goes) {
-        let memory = purged_memory(&files, &transcripts);
-        warnings.memory_unchecked = Some(format!(
-            "{missing}, so KLeaner cannot check whether a Git worktree elsewhere uses this memory. \
-             Purge deletes these memory files: {memory}"
+    let mut warnings = Vec::new();
+    if members
+        .iter()
+        .any(|member| member.session.task_list_settings_unchecked)
+    {
+        exclusions.push(Unverified(
+            "Some settings could not be checked for task-list overrides".into(),
         ));
     }
     if let Err(reason) = data.entries {
-        warnings.others.push(format!(
+        warnings.push(format!(
             "KLeaner could not check completely which projects are below this folder or share its \
              memory: {reason}"
         ));
@@ -2117,7 +2223,7 @@ fn purge(
     if dry_run.items.iter().any(|i| i.kind == ItemKind::Filter) {
         let mut seen = HashSet::new();
         let known = entries.filter(|p| below(p) && seen.insert(key(p)));
-        warnings.others.extend(known.map(|p| {
+        warnings.extend(known.map(|p| {
             format!(
                 "{} is below this folder, so the prompts typed there are removed too",
                 p.display()
@@ -2170,6 +2276,7 @@ fn purge(
         reclaimed,
         files,
         folders: purged_folders,
+        deferred_results: None,
         #[cfg(target_os = "linux")]
         claude_cleanup,
         memory,
@@ -2178,20 +2285,6 @@ fn purge(
         exclusions,
     };
     Ok((operation, warnings))
-}
-
-/// The paths of the memory files, in one line.
-fn purged_memory(files: &[PlannedFile], transcripts: &[(&Path, bool)]) -> String {
-    let memory = |path: &Path| {
-        let mut going = transcripts.iter().filter(|(_, goes)| *goes);
-        going.any(|(folder, _)| path.starts_with(folder.join("memory")))
-    };
-    let paths = files.iter().map(|planned| &planned.file.path);
-    let paths: Vec<_> = paths
-        .filter(|path| memory(path))
-        .map(|path| path.display().to_string())
-        .collect();
-    paths.join(", ")
 }
 
 #[cfg(test)]

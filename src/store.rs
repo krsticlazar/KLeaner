@@ -246,17 +246,20 @@ pub fn read_lines(
 }
 
 /// Bounded records for read-only evidence, including a valid final line without a newline.
-pub fn inspect_records(
+pub fn inspect_records(reader: impl BufRead, mut feed: impl FnMut(Option<&str>)) -> io::Result<()> {
+    inspect_raw_records(reader, |line| {
+        feed(line.and_then(|line| std::str::from_utf8(line).ok()));
+    })
+}
+
+/// Bounded records for evidence that can be read even in malformed JSON or UTF-8.
+pub fn inspect_raw_records(
     mut reader: impl BufRead,
-    mut feed: impl FnMut(Option<&str>),
+    mut feed: impl FnMut(Option<&[u8]>),
 ) -> io::Result<()> {
     let mut line = Vec::new();
     while let count @ 1.. = read_line(&mut reader, &mut line)? {
-        feed(
-            (count <= LIMIT)
-                .then(|| std::str::from_utf8(&line).ok())
-                .flatten(),
-        );
+        feed((count <= LIMIT).then_some(line.as_slice()));
     }
     Ok(())
 }

@@ -97,7 +97,6 @@ fn describe(plan: &Plan, _program: Option<Program>) -> String {
         let needed = match acknowledgement {
             Acknowledgement::NewerVersion => "the newer version",
             Acknowledgement::ProjectPurge => "that a purge removes more than sessions",
-            Acknowledgement::MemoryUnchecked => "that a Git worktree may still use the memory",
         };
         line(format!("must be accepted: {needed}"));
     }
@@ -142,6 +141,19 @@ fn describe(plan: &Plan, _program: Option<Program>) -> String {
         for folder in &operation.folders {
             line(format!("  folder: {}", folder.path.display()));
         }
+        if let Some(deferred) = &operation.deferred_results {
+            for path in deferred
+                .files
+                .iter()
+                .map(|file| &file.file.path)
+                .chain(deferred.folders.iter().map(|folder| &folder.path))
+            {
+                line(format!(
+                    "  after selected consumers are gone: {}",
+                    path.display()
+                ));
+            }
+        }
         #[cfg(target_os = "linux")]
         for entry in &operation.claude_cleanup {
             line(format!("  exact cleanup: {}", entry.path.display()));
@@ -151,6 +163,13 @@ fn describe(plan: &Plan, _program: Option<Program>) -> String {
             line(format!("  also: {change}"));
         }
         for kept in &operation.kept {
+            if operation
+                .deferred_results
+                .as_ref()
+                .is_some_and(|d| d.includes_folder(&kept.path))
+            {
+                continue;
+            }
             line(format!("  kept: {}, {}", kept.path.display(), kept.reason));
         }
         for leftover in &operation.exclusions {
