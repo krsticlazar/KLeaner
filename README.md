@@ -87,23 +87,23 @@ KLeaner checks each item before and after it deletes it. The result shows how ma
 | Action | Codex | Claude Code | What it does |
 |---|:---:|:---:|---|
 | **Delete** | Yes | Yes | Permanently deletes the selected sessions and their subagents. |
-| **Purge** | No | Yes | Permanently deletes all sessions of one project and more of its Claude Code data. |
+| **Purge** | No | Yes | Permanently deletes all sessions of the chosen projects and more of their Claude Code data. |
 | **Archive** | Yes | No | Hides a session without deleting it. |
 | **Unarchive** | Yes | No | Moves an archived session back to the active ones. |
 
 ### Delete
 
 - Keeps Claude Code project memory.
-- For Codex, runs Codex's own delete command. KLeaner never edits Codex's files or databases itself.
+- For Codex, runs Codex's own delete command. KLeaner does not edit Codex's databases or history files. On Linux with a tested Codex version it can also remove the deleted session's empty marker file.
 - For Claude Code, which has no documented command to delete one local session, removes the session's files itself.
 
 ### Purge
 
-Only for Claude Code, one project at a time. It runs Claude Code's own `claude purge` command and needs its own confirmation. Besides all sessions of the project, it removes:
+Only for Claude Code. You can review several projects at once, and each one is purged separately with Claude Code's own `claude purge` command after its own confirmation. Besides all sessions of a project, it removes:
 
-- Project memory. Subfolders and worktrees of a Git repository use the same memory and lose it too. If another project shares the data folder, the shared memory stays, and the plan says so.
+- Project memory. Subfolders and worktrees of a Git repository use the same memory and lose it too. Memory in a storage folder shared by different project names stays protected, and the plan says so.
 - The prompts typed in the project folder and in every folder below it. These can be prompts of other projects.
-- The project's entry in `.claude.json`: trust, history and MCP servers.
+- The project's entry in `.claude.json`: trust, history, MCP servers and saved approvals. The confirmation names what goes, never the values.
 
 ### Archive and Unarchive
 
