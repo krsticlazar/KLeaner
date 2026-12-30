@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, io, time::SystemTime};
 
 pub(crate) type DryRuns = BTreeMap<PathBuf, Result<DryRun, String>>;
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Selection {
     pub selected: Vec<String>,
     pub visible: HashSet<String>,
@@ -16,7 +16,6 @@ pub(crate) struct Selection {
 
 impl Selection {
     /// Project details carry the displayed project's exact members and no footer selection.
-    #[allow(dead_code)] // TASK-031 connects the project details action.
     pub(crate) fn details(
         project: PathBuf,
         members: Vec<String>,
@@ -31,7 +30,6 @@ impl Selection {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // The choice controls are supplied by TASK-031.
 pub(crate) enum Choice {
     Purge(Whole),
     Verified(Whole),
@@ -40,7 +38,6 @@ pub(crate) enum Choice {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // The include-all choice is supplied by TASK-031.
 pub(crate) enum Whole {
     Selected,
     /// Exactly the top-level IDs shown when the user chose to include the whole project.
@@ -62,11 +59,11 @@ pub(crate) struct ProjectReview {
     pub operations: Vec<usize>,
     pub reasons: Vec<BlockReason>,
     pub native_blocks: Vec<BlockReason>,
-    choice: Choice,
+    pub choice: Choice,
 }
 
 impl ProjectReview {
-    pub(super) fn whole(&self) -> bool {
+    pub(crate) fn whole(&self) -> bool {
         let (Choice::Purge(whole) | Choice::Verified(whole)) = &self.choice else {
             return false;
         };

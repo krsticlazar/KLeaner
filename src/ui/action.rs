@@ -26,12 +26,16 @@ use super::{
     widgets,
 };
 use crate::{
-    execute::{self, Access, ItemResult, Status, TIMEOUT},
+    execute::{
+        self, Access, EffectResult, ItemResult, Status, TIMEOUT, batch_execution::RemainingBatch,
+    },
     inventory::{self, Cache, key},
     model::{Provider, Session, Subject},
     plan::{
         self, Acknowledgement, BlockReason, Contents, MemoryEffect, Method, Operation, Plan,
-        PlannedSession, Role, check_paths, explain_blocks,
+        PlannedSession, Role, SharedEffect,
+        batch::{Choice, Selection, Whole},
+        check_paths, explain_blocks,
     },
 };
 
@@ -55,10 +59,21 @@ pub enum Request {
     Delete(Vec<String>),
     /// Every session of the project, without its memory.
     DeleteProject(PathBuf),
-    Purge(PathBuf),
+    Purge {
+        selection: Selection,
+        picker: bool,
+    },
+    Retry(Arc<RemainingBatch>),
+    #[cfg(target_os = "linux")]
+    RemoveEmpty(Vec<PathBuf>),
+    CleanOrphans(Vec<String>),
 }
 
 impl Request {
+    fn project_review(&self) -> bool {
+        matches!(self, Self::Purge { .. } | Self::Retry(_))
+    }
+
     fn deletes(&self) -> bool {
         !matches!(self, Self::Archive(_) | Self::Unarchive(_))
     }
@@ -73,6 +88,7 @@ struct Preview {
     /// How many sessions and subagents each project has, by its `project`.
     totals: HashMap<String, usize>,
     program: String,
+    available_projects: Vec<(PathBuf, Vec<String>)>,
 }
 
 impl Preview {
@@ -135,7 +151,7 @@ struct Accept {
 
 enum Step {
     Progress(Vec<ItemResult>),
-    Finished(Vec<ItemResult>),
+    Finished(Vec<ItemResult>, Option<Arc<RemainingBatch>>),
 }
 
 enum Stage {
@@ -152,6 +168,7 @@ enum Stage {
     },
     Done {
         results: Vec<ItemResult>,
+        remaining: Option<Arc<RemainingBatch>>,
         /// The lines of the header, the title first.
         header: Vec<String>,
         /// Everything that is shown, for the clipboard.
@@ -193,7 +210,8 @@ pub struct Action {
     /// Why the confirmed plan did not start.
     refused: Option<String>,
     /// The user wants a new plan instead of one that can do nothing.
-    again: bool,
+    next: Option<Request>,
+    reviewing: bool,
     /// When the plan arrived, and from when it can be confirmed, in egui's time.
     planned: f64,
     confirm_from: Option<f64>,
@@ -220,7 +238,8 @@ impl Action {
             cache: Cache::default(),
             closing: false,
             refused: None,
-            again: false,
+            next: None,
+            reviewing: matches!(request, Request::Purge { .. }),
             planned: 0.0,
             confirm_from: None,
         };
@@ -281,6 +300,7 @@ impl Action {
                 ..
             } => {
                 let mut finished = false;
+                let mut remaining = None;
                 loop {
                     match steps.try_recv() {
                         Ok(Step::Progress(now)) => {
@@ -290,7 +310,8 @@ impl Action {
                             self.short = Lines::new(problems(preview, results));
                             self.lines = Lines::new(progress(preview, results));
                         }
-                        Ok(Step::Finished(all)) => {
+                        Ok(Step::Finished(all, rest)) => {
+                            remaining = rest;
                             *results = all;
                             finished = true;
                             break;
@@ -326,7 +347,7 @@ impl Action {
                     short.extend(left_out_short(preview));
                 }
                 self.short = Lines::new(short);
-                self.lines = Lines::new(outcome(&self.request, preview, results));
+                self.lines = Lines::new(outcome(&self.request, preview, results, true));
                 let results = std::mem::take(results);
                 // What went wrong stays on the screen, also if the user wanted to leave.
                 let expected = |r: &ItemResult| is_clean(r) || r.status == Status::Skipped;
@@ -336,13 +357,15 @@ impl Action {
                 let confirmed = question(&self.request, preview);
                 let header =
                     result_header(self.provider, &self.request, &confirmed, preview, &results);
-                let lines = self.lines.lines.iter().map(|line| match line.style {
+                let copied = outcome(&self.request, preview, &results, false);
+                let lines = copied.into_iter().map(|line| match line.style {
                     Style::Text => format!("  {}", line.text),
-                    _ => line.text.clone(),
+                    _ => line.text,
                 });
                 let copy: Vec<_> = header.iter().cloned().chain(lines).collect();
                 self.stage = Stage::Done {
                     results,
+                    remaining,
                     header,
                     copy: copy.join("\n"),
                 };
@@ -361,7 +384,10 @@ impl Action {
             return;
         }
         let accepted: Vec<_> = accepts.iter().filter_map(|accept| accept.what).collect();
-        let Some(plan) = preview.plan.confirm(&accepted) else {
+        let large = accepts
+            .iter()
+            .any(|accept| accept.what.is_none() && accept.accepted);
+        let Some(plan) = preview.plan.confirm_batch(&accepted, large) else {
             return;
         };
         // Refuse to start while an update holds the exclusive lock.
@@ -391,8 +417,13 @@ impl Action {
                     !thread_stop.load(Relaxed)
                 },
             };
-            let results = execute::execute(plan, &access, cache);
-            let _ = sender.send(Step::Finished(results));
+            let (results, remaining) = if plan.batch.is_some() {
+                let outcome = execute::execute_batch(plan, &access, cache);
+                (outcome.results, outcome.remaining)
+            } else {
+                (execute::execute(plan, &access, cache), None)
+            };
+            let _ = sender.send(Step::Finished(results, remaining.map(Arc::new)));
             thread_ctx.request_repaint();
         });
         forget_focus(ctx);
@@ -418,6 +449,7 @@ impl Action {
         // Each stage has its own IDs, so that a key press meant for one never reaches the next.
         let stage = match &self.stage {
             Stage::Planning(_) | Stage::Broken => "action-planning",
+            Stage::Confirm(..) if self.reviewing => "action-review",
             Stage::Confirm(..) => "action-confirm",
             Stage::Running { .. } => "action-running",
             Stage::Done { .. } => "action-done",
@@ -468,7 +500,7 @@ impl Action {
             foot.show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = theme::S2;
-                (leave, run) = self.buttons(ui);
+                (leave, run) = self.buttons(ui, selected.is_some());
             });
             let pinned = head + ui.min_rect().bottom() - top;
             if self.pinned != pinned {
@@ -480,8 +512,8 @@ impl Action {
             self.run(ui.ctx());
         }
         let running = matches!(self.stage, Stage::Running { .. });
-        if self.again {
-            return Some(Exit::Again(self.request.clone()));
+        if let Some(request) = self.next.take() {
+            return Some(Exit::Again(request));
         }
         let mut escape = ui.input(|input| input.key_pressed(Key::Escape));
         // The first one only closes the details, if they can be closed.
@@ -499,7 +531,7 @@ impl Action {
     /// The title, and the question of a confirmation.
     fn head(&self, ui: &mut Ui) {
         let (icon, color) = match self.request {
-            Request::Purge(_) => (icons::ALERT, theme::DANGER),
+            _ if self.request.project_review() => (icons::ALERT, theme::DANGER),
             _ if self.request.deletes() => (icons::TRASH, theme::DANGER),
             _ => (icons::INBOX, theme::ACCENT),
         };
@@ -509,11 +541,14 @@ impl Action {
         let (icon, color, text) = match &self.stage {
             Stage::Planning(_) => (icon, quiet, "Making the plan".into()),
             Stage::Broken => (icons::ALERT, theme::INTERRUPTED, "There is no plan".into()),
+            Stage::Confirm(..) if self.reviewing => {
+                (icon, quiet, "Review Claude project data".into())
+            }
             Stage::Confirm(preview, _) if preview.plan.operations.is_empty() => {
                 let done = match self.request {
                     Request::Archive(_) => "archived",
                     Request::Unarchive(_) => "unarchived",
-                    Request::Purge(_) => "purged",
+                    _ if self.request.project_review() => "removed",
                     _ => "deleted",
                 };
                 let text = format!("Nothing can be {done}");
@@ -538,7 +573,10 @@ impl Action {
             Stage::Done {
                 results, header, ..
             } => {
-                debug_assert_eq!(header[0] == ALL_DONE, results.iter().all(is_clean));
+                debug_assert_eq!(
+                    header[0] == ALL_DONE,
+                    !results.is_empty() && results.iter().all(is_clean)
+                );
                 let (icon, color) = match header[0].as_str() {
                     ALL_DONE => (icons::CHECK, theme::RUNNING),
                     NOTHING_DONE => (icons::X, theme::FAILED),
@@ -566,16 +604,24 @@ impl Action {
             Stage::Planning(_) => {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Reading the sessions again. Nothing changes yet.");
+                    ui.label("Checking the current storage before review.");
                 });
                 return;
             }
             Stage::Broken => {
                 widgets::wrapped(
                     ui,
-                    "Planning stopped unexpectedly. Nothing was changed. Go back and try again.",
+                    "Planning stopped unexpectedly. Go back and check again.",
                 );
                 return;
+            }
+            Stage::Confirm(preview, _) if self.reviewing => {
+                let Request::Purge { selection, picker } = &self.request else {
+                    unreachable!();
+                };
+                self.next = review(ui, preview, selection, *picker);
+                toggle = Some("What will happen?");
+                warnings = preview.plan.warnings.len() + preview.plan.notes.len();
             }
             Stage::Confirm(preview, _) if preview.plan.operations.is_empty() => {
                 widgets::wrapped(ui, &summary(&self.request, preview));
@@ -621,7 +667,18 @@ impl Action {
                 ui.ctx()
                     .accesskit_node_builder(bar.id, |node| node.set_label("Progress"));
             }
-            Stage::Done { header, .. } => {
+            Stage::Done {
+                header,
+                results,
+                remaining,
+                ..
+            } => {
+                if results.iter().any(needs_attention) && remaining.is_none() {
+                    widgets::wrapped(
+                        ui,
+                        "Open Details for each result. Return to the list to review any sessions still present or open Leftover data for eligible records.",
+                    );
+                }
                 for text in &header[2..] {
                     ui.add(egui::Label::new(large(text)).wrap());
                 }
@@ -667,7 +724,7 @@ impl Action {
     }
 
     /// Whether the user leaves, and whether the plan is confirmed.
-    fn buttons(&mut self, ui: &mut Ui) -> (bool, bool) {
+    fn buttons(&mut self, ui: &mut Ui, scan_done: bool) -> (bool, bool) {
         let question = match &self.stage {
             Stage::Confirm(preview, _) => question(&self.request, preview),
             _ => String::new(),
@@ -678,31 +735,69 @@ impl Action {
                 widgets::large_button(ui, None, "Back", "Back").clicked(),
                 false,
             ),
+            Stage::Confirm(preview, _) if self.reviewing => {
+                if preview.plan.operations.is_empty() {
+                    widgets::wrapped(
+                        ui,
+                        "Choose an available scope above, or go back to adjust the selection.",
+                    );
+                }
+                let buttons = ui.horizontal_wrapped(|ui| {
+                    let back = cancel(ui);
+                    if widgets::button(ui, Some(icons::REFRESH), "Check again").clicked() {
+                        self.next = Some(self.request.clone());
+                    }
+                    if !preview.plan.operations.is_empty()
+                        && widgets::primary_button(ui, None, "Continue to confirmation").clicked()
+                    {
+                        self.reviewing = false;
+                        self.open = false;
+                        self.planned = ui.input(|input| input.time);
+                        self.confirm_from = None;
+                        forget_focus(ui.ctx());
+                    }
+                    back
+                });
+                (buttons.inner, false)
+            }
             Stage::Confirm(preview, _) if preview.plan.operations.is_empty() => {
                 let back = ui.horizontal(|ui| {
                     let back = widgets::large_button(ui, None, "Back", "Back").clicked();
                     let (icon, again) = (Some(icons::REFRESH), "Check again");
-                    self.again = widgets::large_button(ui, icon, again, again).clicked();
+                    if widgets::large_button(ui, icon, again, again).clicked() {
+                        self.next = Some(self.request.clone());
+                    }
                     back
                 });
                 (back.inner, false)
             }
-            Stage::Done { copy, .. } => {
-                let back = ui.horizontal(|ui| {
+            Stage::Done {
+                copy, remaining, ..
+            } => {
+                let back = ui.horizontal_wrapped(|ui| {
                     let text = "Back to sessions";
                     let back = widgets::large_button(ui, None, text, text).clicked();
+                    if remaining.is_some() && !scan_done {
+                        ui.label("Retry available after the scan.");
+                    }
+                    if let Some(remaining) = remaining
+                        && scan_done
+                        && widgets::button(ui, Some(icons::REFRESH), "Retry remaining").clicked()
+                    {
+                        self.next = Some(Request::Retry(remaining.clone()));
+                    }
                     widgets::copy_button(ui, "copy-results", "Copy results", copy);
                     back
                 });
                 (back.inner, false)
             }
             Stage::Running { stop, .. } => {
-                ui.add_enabled_ui(!stop.load(Relaxed), |ui| {
+                if !stop.load(Relaxed) {
                     let text = "Stop after this item";
                     if widgets::large_button(ui, None, text, text).clicked() {
                         stop.store(true, Relaxed);
                     }
-                });
+                }
                 (false, false)
             }
             Stage::Confirm(preview, accepts) => {
@@ -710,8 +805,20 @@ impl Action {
                 let spacing = ui.spacing_mut();
                 spacing.interact_size.y = 24.0;
                 spacing.item_spacing.y = 2.0;
-                if self.request.deletes() {
-                    memory(ui, &self.request, preview);
+                if self.request.project_review() {
+                    widgets::wrapped(
+                        ui,
+                        "Only the reviewed project and session effects will be attempted. Open What will happen? for the scope.",
+                    );
+                } else if self.request.deletes() && preview.sessions().next().is_some() {
+                    widgets::wrapped(
+                        ui,
+                        if self.provider == Provider::Claude {
+                            "Delete keeps project memory and the settings entry. An exact last-session pointer can be cleared."
+                        } else {
+                            "Codex may keep memories made from these sessions."
+                        },
+                    );
                 }
                 if let Some(reason) = &self.refused {
                     problem(ui, theme::WAITING, reason);
@@ -734,13 +841,28 @@ impl Action {
                 }
                 let ready = wait <= 0.0 && accepts.iter().all(|accept| accept.accepted);
                 let deletes = self.request.deletes();
+                if !ready {
+                    widgets::wrapped(
+                        ui,
+                        if wait > 0.0 {
+                            "Confirmation will be ready in a moment."
+                        } else {
+                            "Tick the acknowledgements above to continue."
+                        },
+                    );
+                }
                 egui::Sides::new().show(ui, cancel, |ui| {
                     ui.add_enabled_ui(ready, |ui| {
                         // The title has the whole question, which can be long.
                         let (icon, text) = match self.request {
                             Request::Archive(_) => (icons::INBOX, "Archive"),
                             Request::Unarchive(_) => (icons::INBOX, "Unarchive"),
-                            Request::Purge(_) => (icons::ALERT, "Purge"),
+                            _ if self.request.project_review() => {
+                                (icons::ALERT, project_verb(preview))
+                            }
+                            Request::CleanOrphans(_) => (icons::TRASH, "Remove orphan records"),
+                            #[cfg(target_os = "linux")]
+                            Request::RemoveEmpty(_) => (icons::TRASH, "Remove empty folders"),
                             _ => (icons::TRASH, "Permanently delete"),
                         };
                         if deletes {
@@ -782,41 +904,237 @@ fn question(request: &Request, preview: &Preview) -> String {
         Request::DeleteProject(path) => {
             format!("Permanently delete {sessions} of {}", project(path))
         }
-        Request::Purge(path) => format!("Purge Claude Code data of {}", project(path)),
+        Request::Purge { .. } | Request::Retry(_) => {
+            format!(
+                "{} · {}",
+                project_verb(preview),
+                count_text(preview.plan.operations.len(), "item")
+            )
+        }
+        Request::CleanOrphans(_) => format!(
+            "Clean orphan records for {}",
+            count_text(preview.plan.operations.len(), "ID")
+        ),
+        #[cfg(target_os = "linux")]
+        Request::RemoveEmpty(_) => format!(
+            "Remove {}",
+            count_text(preview.plan.operations.len(), "empty folder")
+        ),
     }
 }
 
-/// What the plan does to memory. Beside the buttons, so that it cannot be scrolled away.
-fn memory(ui: &mut Ui, request: &Request, preview: &Preview) {
-    let (icon, color) = match request {
-        Request::Purge(_) => (icons::ALERT, theme::WAITING),
-        _ => (icons::INBOX, theme::TEXT_PRIMARY),
+fn project_verb(preview: &Preview) -> &'static str {
+    let operations = &preview.plan.operations;
+    if operations
+        .iter()
+        .all(|op| matches!(op.method, Method::Purge { .. }))
+    {
+        "Purge project data"
+    } else {
+        "Delete verified items"
+    }
+}
+
+fn review(ui: &mut Ui, preview: &Preview, selection: &Selection, picker: bool) -> Option<Request> {
+    let mut next = None;
+    widgets::wrapped(
+        ui,
+        "Purge covers whole Claude projects and can remove private memory, prompts and project settings. Review what stays before confirming.",
+    );
+    let batch = preview.plan.batch.as_ref()?;
+    if !picker && selection.selected.is_empty() {
+        widgets::wrapped(ui, "This review uses the project opened in Details.");
+    }
+    let projects = batch
+        .projects
+        .iter()
+        .filter(|row| row.choice != Choice::Omit)
+        .count();
+    if projects > 0 {
+        ui.label(format!(
+            "{} in review · {} originally selected",
+            count_text(projects, "project"),
+            count_text(selection.selected.len(), "session")
+        ));
+    }
+    if batch.projects.is_empty() && preview.available_projects.is_empty() {
+        widgets::wrapped(
+            ui,
+            "There are no known project paths to purge. Use Delete for eligible sessions or open Leftover data.",
+        );
+    }
+    if !selection.selected.is_empty()
+        && widgets::button(ui, Some(icons::TRASH), "Delete selected instead").clicked()
+    {
+        next = Some(Request::Delete(selection.selected.clone()));
+    }
+    let mut change = |path: &Path, choice| {
+        let mut selection = selection.clone();
+        selection.projects.insert(path.to_path_buf(), choice);
+        next = Some(Request::Purge { selection, picker });
     };
-    let operations = preview.plan.operations.iter();
-    let purges = matches!(request, Request::Purge(_));
-    let short = |o: &'_ Operation| match (&o.method, purges) {
-        (Method::Purge { .. }, true) => purged_memory(&o.memory).to_owned(),
-        _ => o.memory.to_string(),
-    };
-    let mut texts: Vec<_> = operations.map(short).collect();
-    // All sessions of a provider say the same.
-    texts.dedup();
-    for text in texts {
-        ui.horizontal(|ui| {
-            widgets::icon(ui, icon, theme::BODY, color);
-            let text = RichText::new(text).font(fonts::semibold(theme::BODY));
-            ui.add(egui::Label::new(text.color(color)).wrap());
+    if picker {
+        widgets::section_heading(ui, "Choose projects");
+        for (path, members) in &preview.available_projects {
+            if batch
+                .projects
+                .iter()
+                .any(|row| row.path == *path && row.choice != Choice::Omit)
+            {
+                continue;
+            }
+            let label = format!(
+                "Review {} · {}",
+                path_text(path),
+                count_text(members.len(), "session")
+            );
+            if ui.button(label).clicked() {
+                change(path, Choice::Purge(Whole::IncludeAll(members.clone())));
+            }
+        }
+    }
+    if !picker {
+        for row in batch
+            .projects
+            .iter()
+            .filter(|row| row.choice == Choice::Omit)
+        {
+            let label = format!("Review {} again", path_text(&row.path));
+            if ui.button(label).clicked() {
+                change(&row.path, Choice::Purge(Whole::Selected));
+            }
+        }
+    }
+    for row in batch
+        .projects
+        .iter()
+        .filter(|row| row.choice != Choice::Omit)
+    {
+        ui.separator();
+        widgets::section_heading(ui, &path_text(&row.path));
+        let latest = row.latest.map_or("unknown".into(), |time| {
+            format!("{} UTC", date_text(Some(time)))
+        });
+        widgets::wrapped(
+            ui,
+            &format!(
+                "{} of {} sessions selected · {} hidden by filters · {} additional · {} dependent · {} · latest {latest}",
+                row.selected.len(),
+                row.total.len(),
+                row.hidden.len(),
+                row.additional.len(),
+                row.dependencies.len(),
+                size_text(row.bytes),
+            ),
+        );
+        for storage in &row.storage {
+            widgets::wrapped(ui, &format!("Storage folder · {}", path_text(storage)));
+        }
+        let show_members = |ui: &mut Ui, heading, ids: &[String]| {
+            if !ids.is_empty() {
+                ui.collapsing(heading, |ui| {
+                    for id in ids {
+                        widgets::wrapped(ui, &preview.label(id));
+                    }
+                });
+            }
+        };
+        ui.push_id(&row.path, |ui| {
+            show_members(ui, "Show hidden sessions", &row.hidden);
+            show_members(ui, "Show additional sessions", &row.additional);
+            show_members(ui, "Show dependent sessions", &row.dependencies);
+            for reason in &row.reasons {
+                problem(ui, theme::WAITING, &reason.detail);
+            }
+            if matches!(row.choice, Choice::Verified(_)) {
+                for reason in &row.native_blocks {
+                    widgets::wrapped(ui, &format!("Native purge unavailable · {}", reason.detail));
+                }
+            }
+            let scope = match row.choice {
+                Choice::DeleteSelected => "Delete selected sessions in this project",
+                Choice::Verified(_) => "Delete verified items",
+                Choice::Purge(_) if row.whole() => "Whole project review",
+                _ => "Waiting for whole-project selection",
+            };
+            widgets::wrapped(ui, scope);
+            if let Some(count) = row.prompt_count {
+                ui.label(format!("{} in scope", count_text(count, "prompt record")));
+            } else {
+                ui.label("Prompt count unavailable");
+            }
+            if row.operations.is_empty() {
+                ui.label("Memory and settings effects await an eligible scope.");
+            } else {
+                let operations = row
+                    .operations
+                    .iter()
+                    .map(|&at| &preview.plan.operations[at]);
+                let memory = operations
+                    .clone()
+                    .map(|op| match &op.memory {
+                        MemoryEffect::Remove(path) => {
+                            format!("Review removes verified memory at {}", path_text(path))
+                        }
+                        MemoryEffect::RemoveEmpty(path) => format!(
+                            "Review removes the empty memory folder at {}",
+                            path_text(path)
+                        ),
+                        MemoryEffect::Shared => "Shared project memory stays".into(),
+                        MemoryEffect::Kept => "Project memory stays".into(),
+                        MemoryEffect::ProviderManaged => "Memory remains provider-managed".into(),
+                        MemoryEffect::Unchanged => "Memory does not change".into(),
+                    })
+                    .collect::<std::collections::BTreeSet<_>>();
+                for effect in memory {
+                    widgets::wrapped(ui, &effect);
+                }
+                let settings = operations
+                    .flat_map(|op| &op.shared_changes)
+                    .any(|effect| matches!(effect, SharedEffect::ClaudeProjectSettings { .. }));
+                ui.label(if settings {
+                    "Review removes the recognized project settings entry."
+                } else {
+                    "The project settings entry is outside this scope."
+                });
+            }
+            ui.horizontal_wrapped(|ui| {
+                if !row.whole() {
+                    let label = format!("Include all {} sessions", row.total.len());
+                    if widgets::button(ui, None, &label).clicked() {
+                        change(
+                            &row.path,
+                            Choice::Purge(Whole::IncludeAll(row.total.clone())),
+                        );
+                    }
+                } else if matches!(row.choice, Choice::Purge(_)) && row.operations.is_empty() {
+                    if widgets::button(ui, None, "Review verified items").clicked() {
+                        change(
+                            &row.path,
+                            Choice::Verified(Whole::IncludeAll(row.total.clone())),
+                        );
+                    }
+                } else if matches!(row.choice, Choice::Verified(_))
+                    && widgets::button(ui, None, "Review native purge again").clicked()
+                {
+                    change(
+                        &row.path,
+                        Choice::Purge(Whole::IncludeAll(row.total.clone())),
+                    );
+                }
+                if !row.selected.is_empty()
+                    && row.choice != Choice::DeleteSelected
+                    && widgets::button(ui, None, "Delete selected in this project").clicked()
+                {
+                    change(&row.path, Choice::DeleteSelected);
+                }
+                if widgets::ghost_button(ui, None, "Leave project out").clicked() {
+                    change(&row.path, Choice::Omit);
+                }
+            });
         });
     }
-}
-
-/// A short summary of the planned memory effect for Claude purge.
-fn purged_memory(memory: &MemoryEffect) -> &'static str {
-    if matches!(memory, MemoryEffect::Kept | MemoryEffect::Shared) {
-        "Also deletes prompts. Project memory is KEPT."
-    } else {
-        "Also deletes project memory and prompts."
-    }
+    next
 }
 
 /// Without this, Enter could press a button that appears where the focus was.
@@ -830,32 +1148,68 @@ fn forget_focus(ctx: &egui::Context) {
 
 /// Reads the storage again and plans. It changes nothing.
 fn prepare(world: &World, provider: Provider, request: &Request, cache: &mut Cache) -> Preview {
-    let program = (world.find)(provider, &world.folder);
-    let mut collect = || inventory::collect_one(&*world.env, provider, cache, world.processes);
-    let request = match request {
-        Request::Archive(ids) => plan::Request::Archive(ids),
-        Request::Unarchive(ids) => plan::Request::Unarchive(ids),
-        Request::Delete(ids) => plan::Request::Delete(ids),
-        Request::DeleteProject(path) => plan::Request::DeleteProject(path),
-        Request::Purge(project) => plan::Request::Purge {
-            project,
-            dry_run: match &program {
-                Ok(program) => {
-                    execute::dry_run(program, &collect(), project, &world.folder, TIMEOUT)
-                }
-                Err(error) => Err(format!("the program was not found: {error}")),
-            },
-        },
+    let find = || (world.find)(provider, &world.folder);
+    let access = Access {
+        env: &*world.env,
+        processes: &world.processes,
+        find: &find,
+        folder: &world.folder,
+        timeout: TIMEOUT,
+        proceed: &|_| false,
     };
-    let data = collect();
-    let version = program.as_ref().ok().and_then(|program| program.version);
-    let plan = plan::plan(&data, version, &request, &check_paths);
+    let reviewed = match request {
+        Request::Purge { selection, .. } => Some(execute::preview_batch(selection, &access)),
+        Request::Retry(remaining) => Some(remaining.preview(&access)),
+        _ => None,
+    };
+    let data = inventory::collect_one(&*world.env, provider, cache, world.processes);
+    #[cfg(target_os = "linux")]
+    let direct_storage = matches!(request, Request::RemoveEmpty(_));
+    #[cfg(windows)]
+    let direct_storage = false;
+    let program = (reviewed.is_none() && !direct_storage).then(find);
+    let version = program
+        .as_ref()
+        .and_then(|result| result.as_ref().ok())
+        .and_then(|program| program.version);
+    let plan = reviewed.unwrap_or_else(|| {
+        let request = match request {
+            Request::Archive(ids) => plan::Request::Archive(ids),
+            Request::Unarchive(ids) => plan::Request::Unarchive(ids),
+            Request::Delete(ids) => plan::Request::Delete(ids),
+            Request::DeleteProject(path) => plan::Request::DeleteProject(path),
+            Request::CleanOrphans(ids) => plan::Request::CleanOrphans(ids),
+            #[cfg(target_os = "linux")]
+            Request::RemoveEmpty(paths) => plan::Request::PruneStorage(paths),
+            Request::Purge { .. } | Request::Retry(_) => unreachable!(),
+        };
+        plan::plan(&data, version, &request, &check_paths)
+    });
+    let mut available_projects = Vec::new();
+    if matches!(request, Request::Purge { picker: true, .. }) {
+        let graph = plan::Graph::new(&data);
+        for project in data.projects.iter().chain(&data.without_sessions) {
+            if let Some(path) = &project.path {
+                let members = project
+                    .sessions
+                    .iter()
+                    .filter(|session| !graph.is_subagent(&session.id))
+                    .map(|session| session.id.clone())
+                    .collect();
+                available_projects.push((path.clone(), members));
+            }
+        }
+    }
     let sessions = || data.projects.iter().flat_map(|project| &project.sessions);
     let mut totals = HashMap::new();
     for session in sessions() {
         *totals.entry(project(session.cwd.as_deref())).or_default() += 1;
     }
     let active = |s: &Session| Some((s.id.clone(), s.last_activity()?));
+    let plan_program = plan
+        .batch
+        .as_ref()
+        .and_then(|batch| Some((batch.program.clone()?, batch.version)));
     Preview {
         plan,
         names: sessions()
@@ -863,15 +1217,30 @@ fn prepare(world: &World, provider: Provider, request: &Request, cache: &mut Cac
             .collect(),
         active: sessions().filter_map(active).collect(),
         totals,
-        program: match program {
-            Ok(program) => {
-                let version = program.version.map(|version| version.to_string());
-                let version = version.unwrap_or("with an unknown version".into());
-                format!("{} {version}: {}", name(provider), path_text(&program.path))
-            }
-            Err(error) => format!("{} was not found: {error}", name(provider)),
+        available_projects,
+        program: if direct_storage {
+            "KLeaner checks and removes only the listed empty directories.".into()
+        } else {
+            program_text(provider, program, plan_program)
         },
     }
+}
+
+fn program_text(
+    provider: Provider,
+    program: Option<std::io::Result<crate::run::Program>>,
+    reviewed: Option<(PathBuf, Option<plan::Version>)>,
+) -> String {
+    let (path, version) = match (reviewed, program) {
+        (Some(reviewed), _) => reviewed,
+        (_, Some(Ok(program))) => (program.path, program.version),
+        (_, Some(Err(error))) => return format!("{} was not found: {error}", name(provider)),
+        _ => return format!("{} could not be verified for this review", name(provider)),
+    };
+    let version = version.map_or("with an unknown version".into(), |version| {
+        version.to_string()
+    });
+    format!("{} {version} · {}", name(provider), path_text(&path))
 }
 
 fn accepts(request: &Request, preview: &Preview) -> Vec<Accept> {
@@ -899,7 +1268,9 @@ fn accepts(request: &Request, preview: &Preview) -> Vec<Accept> {
         .collect();
     let (sessions, subagents) = preview.counts();
     let count = sessions + subagents;
-    if request.deletes() && (count >= LARGE_COUNT || plan.reclaimed() >= LARGE_SIZE) {
+    if request.deletes()
+        && (plan.large_batch() || count >= LARGE_COUNT || plan.reclaimed() >= LARGE_SIZE)
+    {
         accepts.push(Accept {
             what: None,
             text: format!(
@@ -967,20 +1338,27 @@ fn blocked(preview: &Preview) -> Vec<(&[BlockReason], Vec<&Subject>)> {
     groups
 }
 
-fn left_out(lines: &mut Vec<Line>, preview: &Preview) {
+fn left_out(lines: &mut Vec<Line>, preview: &Preview, show_names: bool) {
+    let label = |item: &Subject| {
+        if show_names {
+            preview.subject_label(item)
+        } else {
+            item.to_string()
+        }
+    };
     if !preview.plan.blocked.is_empty() {
         lines.push(Line::heading("Left out, because it is blocked"));
     }
     for (reasons, items) in blocked(preview) {
         if let [item] = items.as_slice() {
-            lines.push(Line::item(preview.subject_label(item)));
+            lines.push(Line::item(label(item)));
             lines.extend(reasons.iter().map(|reason| Line::text(&reason.detail)));
         } else {
             let count = preview.short_label(&items);
             lines.push(Line::item(format!("{count} for the same reason")));
             lines.extend(reasons.iter().map(|reason| Line::text(&reason.detail)));
             lines.extend(items.into_iter().map(|item| {
-                let label = preview.subject_label(item);
+                let label = label(item);
                 let kind = if item.primary_id().is_some() {
                     "Session"
                 } else {
@@ -1041,7 +1419,7 @@ fn describe(request: &Request, preview: &Preview) -> Vec<Line> {
     lines.extend(unseen.map(|note| Line::warning(format!("Not everything was read: {note}"))));
 
     projects(&mut lines, request, preview);
-    left_out(&mut lines, preview);
+    left_out(&mut lines, preview, true);
     let section = |lines: &mut Vec<Line>, title: &str, of: fn(&Operation) -> Vec<String>| {
         // Many sessions say the same.
         let mut seen = HashSet::new();
@@ -1232,9 +1610,21 @@ fn progress(preview: &Preview, results: &[ItemResult]) -> Vec<Line> {
 }
 
 /// It ended as planned, and there is nothing to explain.
+fn needs_attention(result: &ItemResult) -> bool {
+    result.leftovers.iter().any(|effect| {
+        matches!(
+            effect,
+            EffectResult::Failed(_) | EffectResult::Unverified(_)
+        )
+    }) || !result.reason.is_empty()
+        || !matches!(
+            result.status,
+            Status::Deleted | Status::Archived | Status::Unarchived
+        )
+}
+
 fn is_clean(result: &ItemResult) -> bool {
-    use Status::{Archived, Deleted, Unarchived};
-    matches!(result.status, Deleted | Archived | Unarchived) && result.reason.is_empty()
+    !needs_attention(result)
 }
 
 fn status_text(status: Status) -> &'static str {
@@ -1273,7 +1663,7 @@ fn problems(preview: &Preview, results: &[ItemResult]) -> Vec<Line> {
     groups.sort_by_key(|(r, _)| r.status == Status::Skipped);
     let line = |(result, items): (&ItemResult, Vec<&Subject>)| {
         let (icon, color) = look(result);
-        let status = status_text(result.status);
+        let status = result_status(result);
         let mut text = format!("{status}: {}", preview.short_label(&items));
         if !result.reason.is_empty() {
             text.push_str(&format!(" · {}", result.reason));
@@ -1285,32 +1675,38 @@ fn problems(preview: &Preview, results: &[ItemResult]) -> Vec<Line> {
 
 fn result_line(result: &ItemResult, label: &str) -> Line {
     let (icon, color) = look(result);
-    Line::note(
-        icon,
-        color,
-        format!("{}: {label}", status_text(result.status)),
-    )
+    Line::note(icon, color, format!("{}: {label}", result_status(result)))
+}
+
+fn result_status(result: &ItemResult) -> &'static str {
+    if result.status == Status::Deleted {
+        if result.leftovers.iter().any(|effect| {
+            matches!(
+                effect,
+                EffectResult::Failed(_) | EffectResult::Unverified(_)
+            )
+        }) {
+            return "Deleted · cleanup incomplete or unverified";
+        }
+        if !result.leftovers.is_empty() {
+            return "Deleted · protected data kept";
+        }
+    }
+    status_text(result.status)
 }
 
 /// How many results there are of each kind.
 fn totals(provider: Provider, results: &[ItemResult]) -> String {
-    use Status::*;
-    let mut parts = vec![name(provider).to_owned()];
-    for status in [
-        Deleted,
-        Archived,
-        Unarchived,
-        Partial,
-        Failed,
-        Unknown,
-        Unsupported,
-        Skipped,
-    ] {
-        let count = results.iter().filter(|r| r.status == status).count();
-        if count > 0 {
-            parts.push(format!("{}: {count}", status_text(status)));
-        }
+    let mut counts = BTreeMap::new();
+    for result in results {
+        *counts.entry(result_status(result)).or_insert(0) += 1;
     }
+    let mut parts = vec![name(provider).to_owned()];
+    parts.extend(
+        counts
+            .into_iter()
+            .map(|(status, count)| format!("{status}: {count}")),
+    );
     parts.join(" · ")
 }
 
@@ -1339,13 +1735,18 @@ fn affected(request: &Request, preview: &Preview, results: &[ItemResult]) -> Str
         .count();
     if bare_projects > 0 {
         parts.push(format!(
-            "Purged data for {}",
+            "Removed project data for {}",
             count_text(bare_projects, "project")
         ));
     }
     if request.deletes() {
-        let freed = results.iter().filter_map(ItemResult::reclaimed).sum();
-        parts.push(format!("{} freed (measured)", size_text(freed)));
+        if let Some(freed) = results
+            .iter()
+            .filter_map(ItemResult::reclaimed)
+            .reduce(|a, b| a + b)
+        {
+            parts.push(format!("{} freed (measured)", size_text(freed)));
+        }
         let missing = |r: &&ItemResult| r.status != Status::Skipped && r.reclaimed().is_none();
         let missing = results.iter().filter(missing).count();
         if missing > 0 {
@@ -1380,7 +1781,7 @@ fn result_header(
         use Status::{Failed, Skipped, Unsupported};
         matches!(r.status, Failed | Skipped | Unsupported)
     };
-    let clean = results.iter().all(is_clean);
+    let clean = !results.is_empty() && results.iter().all(is_clean);
     let title = if clean {
         ALL_DONE
     } else if results.iter().all(nothing) {
@@ -1398,7 +1799,12 @@ fn result_header(
 }
 
 /// Every result with its reason and what was found afterwards.
-fn outcome(request: &Request, preview: &Preview, results: &[ItemResult]) -> Vec<Line> {
+fn outcome(
+    request: &Request,
+    preview: &Preview,
+    results: &[ItemResult],
+    show_names: bool,
+) -> Vec<Line> {
     let mut lines = Vec::new();
     let removed = |r: &ItemResult| matches!(r.status, Status::Deleted | Status::Partial);
     if request.deletes() && results.iter().any(removed) {
@@ -1407,10 +1813,15 @@ fn outcome(request: &Request, preview: &Preview, results: &[ItemResult]) -> Vec<
         ));
     }
     // What needs attention comes first; `results` itself stays in the order of the operations.
-    let mut ordered: Vec<_> = results.iter().collect();
-    ordered.sort_by_key(|r| (is_clean(r), r.status == Status::Skipped));
-    for result in ordered {
-        lines.push(result_line(result, &preview.subject_label(&result.subject)));
+    let mut ordered: Vec<_> = results.iter().enumerate().collect();
+    ordered.sort_by_key(|(_, r)| (is_clean(r), r.status == Status::Skipped));
+    for (at, result) in ordered {
+        let label = if show_names {
+            preview.subject_label(&result.subject)
+        } else {
+            result.subject.to_string()
+        };
+        lines.push(result_line(result, &label));
         if !result.reason.is_empty() {
             lines.push(Line::text(&result.reason));
         }
@@ -1420,8 +1831,70 @@ fn outcome(request: &Request, preview: &Preview, results: &[ItemResult]) -> Vec<
         {
             lines.push(Line::text(format!("Freed: {}", size_text(freed))));
         }
-        let found = result.leftovers.iter();
-        lines.extend(found.map(|line| Line::text(format!("Left: {line}"))));
+        for effect in &result.leftovers {
+            let label = match effect {
+                EffectResult::Kept(_) => "Protected data kept",
+                EffectResult::Failed(_) => "Remaining",
+                EffectResult::Unverified(_) => "Could not verify",
+            };
+            lines.push(Line::text(format!("{label} · {effect}")));
+        }
+        if let Some(operation) = preview.plan.operations.get(at) {
+            let verified = result.status == Status::Deleted;
+            if !operation.sessions.is_empty() && request.deletes() {
+                for session in &operation.sessions {
+                    let label = if show_names {
+                        preview.label(&session.id)
+                    } else {
+                        session.id.clone()
+                    };
+                    lines.push(Line::text(if verified {
+                        format!("Session verified absent · {label}")
+                    } else {
+                        format!("Session in this operation · {label}")
+                    }));
+                }
+            }
+            if verified && request.deletes() {
+                if !operation.files.is_empty() || !operation.folders.is_empty() {
+                    lines.push(Line::text(format!(
+                        "Verified removed · {} and {}",
+                        count_text(operation.files.len(), "reviewed file"),
+                        count_text(operation.folders.len(), "reviewed folder"),
+                    )));
+                }
+                for edit in &operation.shared_changes {
+                    if matches!(
+                        edit,
+                        SharedEffect::Cleanup(_)
+                            | SharedEffect::ClaudePromptFilter { .. }
+                            | SharedEffect::ClaudeProjectSettings { .. }
+                    ) {
+                        lines.push(Line::text(format!("Reviewed effect · {edit}")));
+                    }
+                }
+            }
+            if let Some(project) = preview
+                .plan
+                .batch
+                .iter()
+                .flat_map(|batch| &batch.projects)
+                .find(|row| row.operations.contains(&at))
+            {
+                lines.push(Line::text(format!(
+                    "Project · {}",
+                    path_text(&project.path)
+                )));
+            }
+            for kept in operation.kept.iter().filter(|kept| {
+                !operation
+                    .deferred_results
+                    .as_ref()
+                    .is_some_and(|d| d.includes_folder(&kept.path))
+            }) {
+                lines.push(Line::text(format!("Protected · {}", kept_text(kept))));
+            }
+        }
     }
     let mut seen = HashSet::new();
     let operations = preview.plan.operations.iter().zip(results);
@@ -1439,7 +1912,7 @@ fn outcome(request: &Request, preview: &Preview, results: &[ItemResult]) -> Vec<
         );
     }
     if !lists_blocked(preview, results) {
-        left_out(&mut lines, preview);
+        left_out(&mut lines, preview, show_names);
     }
     lines
 }
@@ -1595,18 +2068,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn purge_memory_summary_uses_the_planned_effect() {
-        let kept = "Also deletes prompts. Project memory is KEPT.";
-        assert_eq!(purged_memory(&MemoryEffect::Shared), kept);
-        for effect in [
-            MemoryEffect::Remove("memory".into()),
-            MemoryEffect::RemoveEmpty("memory".into()),
-        ] {
-            assert_eq!(
-                purged_memory(&effect),
-                "Also deletes project memory and prompts."
-            );
-        }
+    fn a_deleted_item_can_still_have_unverified_effects() {
+        let mut result = ItemResult {
+            subject: Subject::session("reviewed"),
+            status: Status::Deleted,
+            leftovers: vec![EffectResult::Kept("shared".into())],
+            reason: String::new(),
+            before: None,
+            after: None,
+        };
+        assert!(is_clean(&result));
+        result
+            .leftovers
+            .push(EffectResult::Unverified("busy".into()));
+        assert!(!is_clean(&result));
+        assert_eq!(
+            result_status(&result),
+            "Deleted · cleanup incomplete or unverified"
+        );
     }
 
     #[test]

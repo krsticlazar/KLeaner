@@ -2,7 +2,6 @@
 use super::*;
 
 #[derive(Debug)]
-#[allow(dead_code)] // TASK-031 displays both the results and the retry control.
 pub(crate) struct BatchOutcome {
     pub results: Vec<ItemResult>,
     pub remaining: Option<RemainingBatch>,
@@ -15,7 +14,6 @@ pub(crate) struct RemainingBatch {
 }
 
 /// A batch result retains the original authority for a fresh, bounded retry review.
-#[allow(dead_code)] // TASK-031 exposes the batch outcome and retry review.
 pub(crate) fn execute_batch(plan: ConfirmedPlan, access: &Access, cache: Cache) -> BatchOutcome {
     let approved = (*plan).clone();
     let results = execute(plan, access, cache);
@@ -37,7 +35,6 @@ pub(super) fn finishes_reviewed(_method: &Method) -> bool {
     false
 }
 
-#[allow(dead_code)] // TASK-031 opens this preview from the result view.
 impl RemainingBatch {
     pub(crate) fn preview(&self, access: &Access) -> plan::Plan {
         let mut contents = self.approved.clone();

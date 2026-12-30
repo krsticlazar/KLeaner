@@ -2,13 +2,12 @@
 //! disk and the databases show afterwards decides the result, never an exit code.
 
 #[path = "execute/batch.rs"]
-mod batch_execution;
+pub(crate) mod batch_execution;
 #[cfg(target_os = "linux")]
 #[path = "execute/cleanup.rs"]
 mod cleanup;
 #[path = "execute/mutation.rs"]
 pub(crate) mod mutation;
-#[allow(unused_imports)] // TASK-031 calls the typed batch and retry entry points.
 pub(crate) use batch_execution::execute_batch;
 
 #[cfg(target_os = "linux")]
@@ -349,6 +348,7 @@ fn add_reason(reason: &mut String, more: &str) {
 }
 
 /// `claude purge PROJECT --dry-run`, for the preview and again right before the purge.
+#[cfg(test)]
 pub fn dry_run(
     program: &Program,
     data: &ProviderData,
@@ -362,7 +362,6 @@ pub fn dry_run(
 }
 
 /// Makes all eligible provider previews under the same storage lock and plans from a fresh scan.
-#[allow(dead_code)] // TASK-031 uses this entry point for the batch review.
 pub(crate) fn preview_batch(selection: &batch::Selection, access: &Access) -> plan::Plan {
     let collect = || {
         inventory::collect_one(
@@ -4465,7 +4464,7 @@ fn main() {
         let f = &lab.fixture;
         let path = f.home("projects/-old-project");
         fs::create_dir_all(path.join("memory")).unwrap();
-        let plan = lab.plan(Request::PruneStorage(&path));
+        let plan = lab.plan(Request::PruneStorage(std::slice::from_ref(&path)));
         let hidden = path.join("memory/.hidden");
         write(&hidden, "");
         assert_eq!(statuses(&lab.execute(&plan)), [Skipped]);

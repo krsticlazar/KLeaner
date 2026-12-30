@@ -300,8 +300,7 @@ fn the_filter_of_a_project_that_is_gone_stays_and_can_be_cleared() {
     assert!(shown(&harness, "gone") && !shown(&harness, "All projects"));
     harness.get_by_label("No session matches the filters");
     // It would take the sessions of the other project.
-    harness.get_by_label("Select all shown").click();
-    harness.run();
+    assert!(harness.query_by_label("Select all shown").is_none());
     assert!(harness.state().selection().is_empty());
     harness.get_by_label("Clear filters").click();
     harness.run();
@@ -311,8 +310,7 @@ fn the_filter_of_a_project_that_is_gone_stays_and_can_be_cleared() {
     // The footer counts the projects of what is selected.
     harness.get_by_label("Select all").click();
     harness.run();
-    ask(&mut harness, "About these actions");
-    harness.get_by_label("Selected: 2 sessions in 1 project.");
+    harness.get_by_label_contains("2 selected in 1 project");
 }
 
 #[test]
@@ -436,10 +434,9 @@ fn both_widths_fit_with_zero_one_and_both_providers() {
                 "Refresh",
                 "Sort",
                 "Age filter",
-                "Select all",
-                "Deselect all",
+                "Leftover data",
             ] {
-                let right = harness.get_by_label(label).rect().right();
+                let right = harness.get_by_label_contains(label).rect().right();
                 assert!(right <= width, "{label} at {width}: {right}");
             }
             let codex = harness.get_by_label_contains("Codex:").rect();
@@ -450,10 +447,8 @@ fn both_widths_fit_with_zero_one_and_both_providers() {
             let tab = &mut harness.state_mut().tabs[0];
             tab.filter.text = "x".into();
             harness.run();
-            for label in ["Clear filters", "Select all shown", "Deselect all"] {
-                let right = harness.get_by_label(label).rect().right();
-                assert!(right <= width, "{label} at {width}: {right}");
-            }
+            let right = harness.get_by_label("Clear filters").rect().right();
+            assert!(right <= width, "Clear filters at {width}: {right}");
         }
     }
 }
@@ -505,7 +500,7 @@ fn projects_without_sessions_are_listed_apart_and_cannot_be_selected() {
         .get_by_label_contains("Details of tiny")
         .rect()
         .bottom();
-    let bar = harness.get_by_label("Delete selected").rect().top();
+    let bar = harness.get_by_label("Purge project data…").rect().top();
     assert!(bottom <= bar, "{bottom} {bar}");
     harness.set_size(egui::vec2(680.0, 680.0));
     harness.run();
@@ -515,7 +510,7 @@ fn projects_without_sessions_are_listed_apart_and_cannot_be_selected() {
     harness.get_by_label_contains("Details of old app").click();
     harness.run();
     assert!(harness.query_by_label("Delete all sessions").is_none());
-    let purge = "Purge project data and memory";
+    let purge = "Review this project's purge";
     {
         let right = harness
             .get_all_by_label(purge)
@@ -629,7 +624,7 @@ fn the_first_scan_shows_a_spinner_in_the_empty_list() {
     harness.run_steps(3);
     let below = |harness: &Harness<App>| {
         let text = harness.get_by_label("Reading session data…").rect();
-        text.top() > harness.get_by_label("Refresh").rect().bottom()
+        text.top() > harness.get_by_label("Help and information").rect().bottom()
     };
     assert!(below(&harness));
     let mut data = fixture().collect().map(Loaded::new).into_iter();
@@ -639,7 +634,7 @@ fn the_first_scan_shows_a_spinner_in_the_empty_list() {
     harness.run_steps(3);
     harness.get_by_label_contains("Codex: 2 sessions");
     harness.get_by_label("Claude Code: Scanning…");
-    harness.get_by_label("Select all");
+    harness.get_by_label("Actions are available after the storage scan finishes.");
     assert!(!below(&harness));
     let loaded = data.next().unwrap();
     assert!(claude.send((Cache::default(), loaded)).is_ok());
@@ -692,7 +687,7 @@ fn the_smallest_window_shows_three_rows() {
     assert!(again.right() <= 680.0, "{again}");
     let blocked = harness.get_by_label_contains("Sessions that are or may be open");
     assert!(blocked.rect().right() <= again.left());
-    let footer = harness.get_by_label("Delete selected").rect().top();
+    let footer = harness.get_by_label("Select all").rect().top();
     let rows = harness.get_all_by_label_contains("Details of");
     let whole = rows.filter(|row| row.rect().bottom() < footer).count();
     assert!(whole >= 3, "{whole} rows");
@@ -1045,24 +1040,19 @@ fn purge_requires_one_complete_project_even_for_seventeen_missing_project_sessio
     app.current = 1;
     for selection in [&ids[..1], &ids[..7], &ids[..9], &ids[..]] {
         app.tabs[1].selected = selection.iter().cloned().collect();
-        // Current footer gate. A later task will allow independently reviewed whole projects.
-        assert_eq!(
-            app.purge_target(),
-            Err("To purge, select all sessions of one project.")
-        );
+        let scope = app.purge_selection(true);
+        assert_eq!(scope.selected, selection);
+        assert!(scope.projects.is_empty());
     }
     app.tabs[1].selected = ids[..8].iter().cloned().collect();
-    assert_eq!(app.purge_target(), Ok(fixture.path(projects[0])));
     let loaded = app.loaded[1].as_ref().unwrap();
     let tab = &mut app.tabs[1];
     tab.filter.text = "cannot match any session".into();
     tab.arrange(loaded);
     assert!(tab.matching.is_empty());
     assert_eq!(tab.hidden, 8);
-    assert_eq!(app.purge_target(), Ok(fixture.path(projects[0])));
-    app.tabs[1].filter.status = view::Status::NoSessions;
-    assert_eq!(
-        app.purge_target(),
-        Err("To purge, open the details of a project.")
-    );
+    let scope = app.purge_selection(true);
+    assert_eq!(scope.selected, ids[..8]);
+    assert!(scope.visible.is_empty());
+    assert!(app.purge_selection(false).selected.is_empty());
 }

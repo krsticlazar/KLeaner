@@ -491,7 +491,7 @@ mod tests {
         let actions = of("Actions").blocks.iter();
         assert_eq!(
             actions.filter(|b| matches!(b, Block::Row(_))).count(),
-            5,
+            6,
             "one row for each action"
         );
 

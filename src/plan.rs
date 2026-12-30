@@ -67,8 +67,7 @@ pub enum Request<'a> {
     CleanOrphans(&'a [String]),
     /// Explicit selection of a physical storage directory discovered empty.
     #[cfg(target_os = "linux")]
-    #[allow(dead_code)] // The confirmation UI for the physical directory is a later step.
-    PruneStorage(&'a Path),
+    PruneStorage(&'a [PathBuf]),
     /// Every session of the project. Its memory stays.
     DeleteProject(&'a Path),
     /// `claude purge`, with the result of a dry run for the same project.
@@ -76,7 +75,6 @@ pub enum Request<'a> {
         project: &'a Path,
         dry_run: Result<DryRun, String>,
     },
-    #[allow(dead_code)] // TASK-031 supplies the selection and review UI.
     PurgeBatch {
         selection: &'a batch::Selection,
         dry_runs: &'a batch::DryRuns,
@@ -161,6 +159,7 @@ impl Plan {
     }
 
     /// The user's answer. `None` if the plan is empty or something was not accepted.
+    #[cfg(test)]
     pub fn confirm(&self, accepted: &[Acknowledgement]) -> Option<ConfirmedPlan> {
         self.confirm_batch(accepted, false)
     }
@@ -349,19 +348,23 @@ pub enum MemoryEffect {
 impl fmt::Display for MemoryEffect {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Kept => f.write_str("Project memory is KEPT."),
+            Self::Kept => f.write_str("Project memory stays."),
             Self::Shared => f.write_str(
-                "Project memory is KEPT. If this is a Git repository, its subfolders and worktrees use the same memory.",
+                "Shared project memory stays. Repository subfolders and worktrees may use it.",
             ),
             Self::Remove(path) => write!(
                 f,
-                "Project memory is DELETED. It is in {}. If this is a Git repository, its subfolders and \
-                 worktrees use the same memory and lose it too. Folders with a similar name, such as \
-                 my-app and my_app, also use the same one. KLeaner knows of no other here.",
+                "The reviewed operation will remove verified project memory in {}.",
                 path.display()
             ),
-            Self::RemoveEmpty(path) => write!(f, "The empty project memory folder {} is DELETED.", path.display()),
-            Self::ProviderManaged => f.write_str("Codex may keep memories that it made from this session."),
+            Self::RemoveEmpty(path) => write!(
+                f,
+                "The reviewed operation will remove the empty memory folder {}.",
+                path.display()
+            ),
+            Self::ProviderManaged => {
+                f.write_str("Codex may keep memories that it made from this session.")
+            }
             Self::Unchanged => f.write_str("Memory does not change."),
         }
     }
@@ -389,7 +392,7 @@ impl fmt::Display for SharedEffect {
                 "Codex may also remove unused lock files of other sessions in thread-writer-locks",
             ),
             Self::ClaudeProjectSettings { .. } => {
-                f.write_str("Claude Code removes the whole project entry in .claude.json, including any MCP servers, their stored credentials and tool permissions. Claude Code can also reset onboarding flags")
+                f.write_str("Claude Code removes the reviewed project entry from .claude.json. Provider onboarding flags can also change")
             }
             Self::ClaudePromptFilter {
                 history,
@@ -840,6 +843,16 @@ impl<'a> Graph<'a> {
         parents.any(|(_, role)| *role == Role::Subagent)
     }
 
+    pub(crate) fn subagent_parent(&self, id: &str) -> Option<&'a str> {
+        let mut parents = self
+            .parents
+            .get(id)?
+            .iter()
+            .filter(|(_, role)| *role == Role::Subagent);
+        let &(parent, _) = parents.next()?;
+        parents.next().is_none().then_some(parent)
+    }
+
     /// Every session that this one goes with, at any distance.
     fn ancestors(&self, id: &str) -> Vec<&'a str> {
         let mut found: Vec<&str> = Vec::new();
@@ -972,35 +985,38 @@ fn plan_with(
         }
         Request::Delete(ids) => (Action::Delete, ids.iter().map(String::as_str).collect()),
         #[cfg(target_os = "linux")]
-        Request::PruneStorage(path) => {
-            match crate::claude::cleanup::old_storage(data, path) {
-                Ok(claude_cleanup) => plan.operations.push(Operation {
-                    subject: data
-                        .empty_storage
-                        .iter()
-                        .find(|entry| entry.path == *path)
-                        .expect("reviewed storage entry")
-                        .subject(),
-                    sessions: Vec::new(),
-                    method: Method::PruneStorage,
-                    files: Vec::new(),
-                    folders: Vec::new(),
-                    deferred_results: None,
-                    claude_cleanup,
-                    reclaimed: 0,
-                    memory: MemoryEffect::Unchanged,
-                    shared_changes: Vec::new(),
-                    kept: Vec::new(),
-                    exclusions: Vec::new(),
-                }),
-                Err(reason) => block(
-                    Subject::StorageDirectory {
-                        root: path.parent().unwrap_or(path).into(),
-                        path: path.to_path_buf(),
-                    },
-                    BlockKind::Storage,
-                    vec![reason],
-                ),
+        Request::PruneStorage(paths) => {
+            let mut seen = HashSet::new();
+            for path in paths.iter().filter(|path| seen.insert(*path)) {
+                match crate::claude::cleanup::old_storage(data, path) {
+                    Ok(claude_cleanup) => plan.operations.push(Operation {
+                        subject: data
+                            .empty_storage
+                            .iter()
+                            .find(|entry| entry.path == **path)
+                            .expect("reviewed storage entry")
+                            .subject(),
+                        sessions: Vec::new(),
+                        method: Method::PruneStorage,
+                        files: Vec::new(),
+                        folders: Vec::new(),
+                        deferred_results: None,
+                        claude_cleanup,
+                        reclaimed: 0,
+                        memory: MemoryEffect::Unchanged,
+                        shared_changes: Vec::new(),
+                        kept: Vec::new(),
+                        exclusions: Vec::new(),
+                    }),
+                    Err(reason) => block(
+                        Subject::StorageDirectory {
+                            root: path.parent().unwrap_or(path).into(),
+                            path: path.to_path_buf(),
+                        },
+                        BlockKind::Storage,
+                        vec![reason],
+                    ),
+                }
             }
             return Plan(plan);
         }
@@ -3567,10 +3583,7 @@ pub mod tests {
         // With the memory.
         assert_eq!(operation.files.len(), 6);
         assert_eq!(operation.shared_changes.len(), 2);
-        assert!(
-            operation.memory.to_string().contains("is DELETED")
-                && operation.memory.to_string().contains("worktrees")
-        );
+        assert!(matches!(operation.memory, MemoryEffect::Remove(_)));
         let files: u64 = operation.files.iter().map(|f| f.file.size).sum();
         #[cfg(target_os = "linux")]
         let files = files
@@ -3834,11 +3847,8 @@ pub mod tests {
         assert_eq!(plan.acknowledgements, [Acknowledgement::ProjectPurge]);
         assert_eq!(plan.warnings.len(), 1);
         let operation = &plan.operations[0];
-        let memory = fixture.home("projects/p/memory").display().to_string();
-        assert!(
-            operation.memory.to_string().contains(&memory)
-                && operation.memory.to_string().contains("my_app")
-        );
+        let memory = fixture.home("projects/p/memory");
+        assert_eq!(operation.memory, MemoryEffect::Remove(memory));
         let prompts = operation.shared_changes[1].to_string();
         assert!(prompts.contains("0 prompt(s)"));
 
@@ -4053,12 +4063,10 @@ pub mod tests {
         let plan = purge(&data, None, &[], note);
         assert_eq!(plan.blocked, []);
         assert!(plan.operations[0].files.is_empty());
-        assert!(
-            plan.operations[0]
-                .memory
-                .to_string()
-                .starts_with("Project memory is KEPT")
-        );
+        assert!(matches!(
+            plan.operations[0].memory,
+            MemoryEffect::Shared | MemoryEffect::Kept
+        ));
 
         // Something else is in the folder.
         let extra = folder.join("extra.txt");
@@ -4384,7 +4392,7 @@ pub mod tests {
         assert!(operation.sessions.iter().all(|session| session.id != C));
         let other = fixture.home(&format!("projects/p/{C}.jsonl"));
         assert!(operation.files.iter().all(|f| f.file.path != other));
-        assert!(operation.memory.to_string().contains("is KEPT"));
+        assert!(operation.memory.to_string().contains("memory stays"));
         // Only what the plan does not say itself, from both outputs.
         assert_eq!(
             plan.warnings[1..],

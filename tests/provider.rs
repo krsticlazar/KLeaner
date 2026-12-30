@@ -1,4 +1,7 @@
 mod common;
+#[cfg(target_os = "linux")]
+#[path = "common/hand_test.rs"]
+mod kit;
 // KLeaner has no library, so the executor's tests compile its modules again.
 #[allow(dead_code)]
 #[path = "../src/claude.rs"]
