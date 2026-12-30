@@ -56,9 +56,10 @@ impl fmt::Display for Subject {
                     records.count, records.session_id
                 )?;
                 match &records.location {
-                    ResidualLocation::Jsonl(path) | ResidualLocation::File(path) => {
-                        path.display().fmt(f)
-                    }
+                    ResidualLocation::Jsonl(path)
+                    | ResidualLocation::File(path)
+                    | ResidualLocation::Directory(path) => path.display().fmt(f),
+                    ResidualLocation::ClaudeSettings { path, .. } => path.display().fmt(f),
                     ResidualLocation::Sqlite { database, table } => {
                         write!(f, "{}, table {table}", database.display())
                     }
@@ -78,11 +79,35 @@ pub struct VerifiedResidual {
 
 /// Locations a future residual check can verify with an exact owner and a known layout.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[allow(dead_code)]
 pub enum ResidualLocation {
     Jsonl(PathBuf),
     Sqlite { database: PathBuf, table: String },
     File(PathBuf),
+    Directory(PathBuf),
+    ClaudeSettings { path: PathBuf, project: PathBuf },
+}
+
+/// A physical directory observed empty, including its optional empty `memory` child.
+/// No checkout path can be derived from this evidence.
+#[derive(Debug, Clone)]
+pub struct EmptyStorage {
+    pub root: PathBuf,
+    pub path: PathBuf,
+    #[allow(dead_code)]
+    pub root_identity: crate::store::Identity,
+    #[allow(dead_code)]
+    pub identity: crate::store::Identity,
+    pub memory_identity: Option<crate::store::Identity>,
+}
+
+impl EmptyStorage {
+    #[allow(dead_code)]
+    pub fn subject(&self) -> Subject {
+        Subject::StorageDirectory {
+            root: self.root.clone(),
+            path: self.path.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,6 +207,9 @@ pub struct Inventory {
     /// Data that belongs to no listed session.
     pub unassigned: Vec<Kept>,
     pub memories: Vec<Memory>,
+    pub empty_storage: Vec<EmptyStorage>,
+    /// Protected metadata which can still refer to a recoverable session.
+    pub other_owners: Vec<String>,
     /// Whether Claude's projects directory is known to distinguish case.
     pub case_sensitive_projects: bool,
     /// What the inventory could not see.

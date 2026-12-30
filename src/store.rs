@@ -48,6 +48,89 @@ pub fn on_local_drive(_: &Path) -> bool {
     true
 }
 
+/// Physical identity, independent of the spelling of the path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Identity {
+    pub device: u64,
+    pub file: u128,
+    // On Linux a bind mount can share both the device and inode.
+    pub mount: u64,
+}
+
+#[cfg(target_os = "linux")]
+pub use linux::{checked_directory, checked_file};
+#[cfg(target_os = "linux")]
+pub(crate) use linux::{checked_file_at, physical};
+#[cfg(windows)]
+pub use windows::{checked_directory, checked_file};
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn checked_directory(_: &Path, _: &Path) -> io::Result<(File, Identity)> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn checked_file(_: &Path, _: &Path) -> io::Result<(File, Identity)> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// List the checked directory, using its open handle on Linux, and verify the path again.
+pub fn checked_entries(root: &Path, path: &Path) -> io::Result<(Identity, Vec<OsString>)> {
+    let (file, identity) = checked_directory(root, path)?;
+    #[cfg(target_os = "linux")]
+    let names = {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = rustix::fs::Dir::read_from(&file)?;
+        dir.filter_map(|entry| match entry {
+            Ok(entry) if matches!(entry.file_name().to_bytes(), b"." | b"..") => None,
+            Ok(entry) => Some(Ok(std::ffi::OsStr::from_bytes(
+                entry.file_name().to_bytes(),
+            )
+            .into())),
+            Err(error) => Some(Err(io::Error::from(error))),
+        })
+        .collect::<io::Result<_>>()?
+    };
+    #[cfg(not(target_os = "linux"))]
+    let names = fs::read_dir(path)?
+        .map(|entry| entry.map(|e| e.file_name()))
+        .collect::<io::Result<_>>()?;
+    // Keep the first handle alive until the path is checked again, including on Windows.
+    let (_, now) = checked_directory(root, path)?;
+    drop(file);
+    if now != identity {
+        return Err(refused("the listed directory changed"));
+    }
+    Ok((identity, names))
+}
+
+/// Reads approved evidence from a regular, singly linked file and checks that it stayed put.
+pub fn inspect<T>(
+    root: &Path,
+    path: &Path,
+    read: impl FnOnce(&mut File) -> io::Result<T>,
+) -> io::Result<T> {
+    let (mut file, identity) = checked_file(root, path)?;
+    let before = file.metadata()?;
+    let data = read(&mut file)?;
+    let (after, now) = checked_file(root, path).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            refused("the inspected file disappeared")
+        } else {
+            error
+        }
+    })?;
+    let after = after.metadata()?;
+    #[cfg(target_os = "linux")]
+    let same = crate::proc::linux::unchanged(&before, &after);
+    #[cfg(not(target_os = "linux"))]
+    let same = (before.len(), before.modified()?) == (after.len(), after.modified()?);
+    if identity != now || !same {
+        return Err(refused("the inspected file changed"));
+    }
+    Ok(data)
+}
+
 /// Checks every component of `path` below `root` and that it ends in a regular file.
 pub fn file_metadata(root: &Path, path: &Path) -> io::Result<Metadata> {
     let metadata = metadata_below(root, path)?;
@@ -158,6 +241,22 @@ pub fn read_lines(
         if !feed(text.map(|text| text.trim_end_matches('\r'))) {
             break;
         }
+    }
+    Ok(())
+}
+
+/// Bounded records for read-only evidence, including a valid final line without a newline.
+pub fn inspect_records(
+    mut reader: impl BufRead,
+    mut feed: impl FnMut(Option<&str>),
+) -> io::Result<()> {
+    let mut line = Vec::new();
+    while let count @ 1.. = read_line(&mut reader, &mut line)? {
+        feed(
+            (count <= LIMIT)
+                .then(|| std::str::from_utf8(&line).ok())
+                .flatten(),
+        );
     }
     Ok(())
 }

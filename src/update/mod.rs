@@ -930,14 +930,25 @@ mod tests {
                     let dir = tempfile::tempdir().unwrap();
                     let copy = dir.path().join("kleaner-retry-test");
                     fs::copy(&launch, &copy).unwrap();
-                    let status = std::process::Command::new(&copy)
-                        .env("KLEANER_TEST_UPDATE_COPY", &copy)
-                        .args([
-                            "--exact",
-                            "update::tests::http::linux_install::retry_in_running_copy",
-                        ])
-                        .status()
-                        .unwrap();
+                    let mut child = std::process::Command::new(&copy);
+                    child.env("KLEANER_TEST_UPDATE_COPY", &copy).args([
+                        "--exact",
+                        "update::tests::http::linux_install::retry_in_running_copy",
+                    ]);
+                    // A parallel test can briefly retain the copy's writable descriptor
+                    // across fork until exec closes it. Retry only that launch failure.
+                    let mut status = child.status();
+                    for _ in 0..10 {
+                        if !status
+                            .as_ref()
+                            .is_err_and(|e| e.raw_os_error() == Some(libc::ETXTBSY))
+                        {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        status = child.status();
+                    }
+                    let status = status.unwrap();
                     assert!(status.success());
                     assert_ne!(copy.metadata().unwrap().mode() & 0o100, 0);
                     assert_eq!(fs::read(copy).unwrap(), PROGRAM);

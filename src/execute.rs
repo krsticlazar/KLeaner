@@ -1,6 +1,9 @@
 //! Carries out a confirmed plan. Everything is checked again right before it changes, and what the
 //! disk and the databases show afterwards decides the result, never an exit code.
 
+#[path = "execute/mutation.rs"]
+mod mutation;
+
 use crate::{
     claude, codex,
     inventory::{self, Cache, ProviderData, key},

@@ -220,11 +220,19 @@ impl OpenFiles {
         Self::scan(Path::new("/proc"))
     }
 
+    pub(crate) fn read_for_write(own_fd: i32) -> io::Result<Self> {
+        Self::scan_with(Path::new("/proc"), Some(own_fd))
+    }
+
     pub(crate) fn contains(&self, file: &fs::Metadata) -> bool {
         self.0.contains(&(file.dev(), file.ino()))
     }
 
     fn scan(root: &Path) -> io::Result<Self> {
+        Self::scan_with(root, None)
+    }
+
+    fn scan_with(root: &Path, own_fd: Option<i32>) -> io::Result<Self> {
         let mut files = Self(HashSet::new());
         let mut saw_self = false;
         for entry in fs::read_dir(root)? {
@@ -241,7 +249,11 @@ impl OpenFiles {
                 let Some((_, start)) = stat(&dir)? else {
                     return Ok(None);
                 };
-                if let Err(error) = files.descriptors(&dir) {
+                let skip = own_fd.filter(|_| pid == std::process::id());
+                if let Err(error) = files.descriptors(&dir, skip) {
+                    if own_fd.is_some() {
+                        return Err(error);
+                    }
                     // systemd --user and (sd-pam) can hide their descriptors.
                     // Require readable comm and argv[0] and rule out providers
                     // and script runtimes before accepting that exception.
@@ -266,10 +278,14 @@ impl OpenFiles {
             .ok_or(io::ErrorKind::InvalidData.into())
     }
 
-    fn descriptors(&mut self, dir: &Path) -> io::Result<()> {
+    fn descriptors(&mut self, dir: &Path, skip: Option<i32>) -> io::Result<()> {
         let mut result = Ok(());
         for entry in fs::read_dir(dir.join("fd"))? {
-            let path = entry?.path();
+            let entry = entry?;
+            if skip.is_some_and(|fd| entry.file_name() == fd.to_string().as_str()) {
+                continue;
+            }
+            let path = entry.path();
             // Follow the proc link with stat, never open its target. A descriptor
             // can close between readdir and stat. Keep all other observations.
             use rustix::fs::{AtFlags, CWD, StatxFlags, makedev, statx};

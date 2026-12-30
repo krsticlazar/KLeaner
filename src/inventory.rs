@@ -1,17 +1,20 @@
 //! Joins what the providers' adapters found into one list of projects.
 
+#[path = "inventory/leftovers.rs"]
+pub(crate) mod leftovers;
+
 use crate::{
     claude, codex,
     model::{
-        Inventory, Kept, Memory, Project, Provider, Root, RootKind, Session, SubagentLink,
-        ready_root,
+        EmptyStorage, Inventory, Kept, Memory, Project, Provider, Root, RootKind, Session,
+        SubagentLink, ready_root,
     },
     plan::purge_path,
     proc::{self, LiveRecord, Processes, Running},
     store::{self, Env, Memo},
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs, io,
     path::{Component, Path, PathBuf, Prefix},
 };
@@ -30,6 +33,8 @@ pub struct ProviderData {
     pub codex_state: codex::State,
     pub unassigned: Vec<Kept>,
     pub memories: Vec<Memory>,
+    pub empty_storage: Vec<EmptyStorage>,
+    pub other_owners: Vec<String>,
     pub case_sensitive_projects: bool,
     pub notes: Vec<&'static str>,
     /// Programs of the provider, which can have sessions open.
@@ -40,6 +45,12 @@ pub struct ProviderData {
     pub entries: Result<Vec<String>, &'static str>,
     /// The projects of `entries` that are not in `projects`, so these have no sessions.
     pub without_sessions: Vec<Project>,
+}
+
+impl ProviderData {
+    pub(crate) fn leftovers(&self) -> leftovers::Leftovers {
+        leftovers::Leftovers::read(self)
+    }
 }
 
 /// The content of session files that do not change between two inventories. Reading them, above all
@@ -148,7 +159,40 @@ impl Found {
                 .push("the list of running programs cannot be read");
         }
         let target = |root: &Root| fs::canonicalize(root.ready()?).ok();
+        inventory
+            .other_owners
+            .extend(records.iter().map(|r| r.session_id.clone()));
         let projects = group(inventory.sessions);
+        let storage_name = |name: &str| {
+            if inventory.case_sensitive_projects {
+                name.to_owned()
+            } else {
+                name.to_ascii_lowercase()
+            }
+        };
+        let active_storage_names: HashSet<_> = projects
+            .iter()
+            .filter(|_| !inventory.empty_storage.is_empty())
+            .flat_map(|p| &p.sessions)
+            .filter_map(|session| session.cwd.as_deref().filter(|path| path.is_absolute()))
+            .map(|path| storage_name(&claude::folder_name(path)))
+            .collect();
+        let (protected, mut empty_storage): (Vec<_>, Vec<_>) =
+            inventory.empty_storage.into_iter().partition(|entry| {
+                entry
+                    .path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_none_or(|name| active_storage_names.contains(&storage_name(name)))
+            });
+        inventory
+            .unassigned
+            .extend(protected.into_iter().map(|entry| Kept {
+                size: Some(0),
+                path: entry.path,
+                reason: "a listed project can share this storage name",
+            }));
+        empty_storage.sort_by(|a, b| a.path.cmp(&b.path));
         ProviderData {
             provider,
             without_sessions: without_sessions(entries.as_deref().unwrap_or_default(), &projects),
@@ -160,6 +204,8 @@ impl Found {
             codex_state: state,
             unassigned: inventory.unassigned,
             memories: inventory.memories,
+            empty_storage,
+            other_owners: inventory.other_owners,
             case_sensitive_projects: inventory.case_sensitive_projects,
             notes: inventory.notes,
             running: processes.running(provider),

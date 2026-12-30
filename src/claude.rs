@@ -1,17 +1,20 @@
 use crate::{
-    inventory::key,
+    inventory::{
+        key,
+        leftovers::{Leftovers, deserialize_projects, read_optional},
+    },
     model::{
-        Inventory, Kept, Memory, Origin, OwnedFile, Root, RootKind, RootState, Session,
-        SubagentLink, is_session_id, ready_root, record_time,
+        EmptyStorage, Inventory, Kept, Memory, Origin, OwnedFile, ResidualLocation, Root, RootKind,
+        RootState, Session, SubagentLink, is_session_id, ready_root, record_time,
     },
     store::{self, Env, Memo},
 };
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::{Map, Value};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs::{self, Metadata},
-    io::{self, BufReader},
+    io::{self, BufReader, Read},
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -103,6 +106,180 @@ pub fn entries(roots: &[Root]) -> Result<Vec<String>, &'static str> {
     Ok(keys)
 }
 
+/// Only the exact last-session pointer is evidence. Opaque settings are always protected.
+pub(crate) fn residual_settings(
+    roots: &[Root],
+    out: &mut Leftovers,
+    excluded: &impl Fn(&str) -> bool,
+    protection: Option<&'static str>,
+) {
+    #[derive(Deserialize)]
+    struct Config {
+        #[serde(default, deserialize_with = "deserialize_projects")]
+        projects: BTreeMap<String, EntryPointer>,
+    }
+    struct EntryPointer(Option<String>);
+
+    impl<'de> Deserialize<'de> for EntryPointer {
+        fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+            struct Pointer;
+            impl<'de> serde::de::Visitor<'de> for Pointer {
+                type Value = EntryPointer;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a project settings object")
+                }
+
+                fn visit_map<M: serde::de::MapAccess<'de>>(
+                    self,
+                    mut fields: M,
+                ) -> Result<Self::Value, M::Error> {
+                    let mut id = None;
+                    while let Some(key) = fields.next_key::<String>()? {
+                        if key == "lastSessionId" {
+                            if id.is_some() {
+                                return Err(serde::de::Error::duplicate_field("lastSessionId"));
+                            }
+                            id = Some(fields.next_value()?);
+                        } else {
+                            fields.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                    Ok(EntryPointer(id.flatten()))
+                }
+            }
+            de.deserialize_map(Pointer)
+        }
+    }
+    let Some(root) = roots.iter().find(|r| r.kind == RootKind::ClaudeHome) else {
+        return;
+    };
+    let Some(home) = root.ready() else { return };
+    let alternate = home.join(".config.json");
+    match fs::symlink_metadata(&alternate) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        _ => {
+            out.unclear(&alternate, None, "alternate account settings are protected");
+            return;
+        }
+    }
+    let settings = if root.origin == Origin::Default {
+        home.parent().unwrap_or(home)
+    } else {
+        home
+    };
+    let path = settings.join(".claude.json");
+    let Some(config) = read_optional(
+        settings,
+        &path,
+        |file| {
+            if file.metadata()?.len() > 8 * 1024 * 1024 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            // Use an entry point that requires an object. Derived structs also accept arrays.
+            let mut reader = BufReader::new(file.take(8 * 1024 * 1024 + 1));
+            use std::io::BufRead;
+            loop {
+                let bytes = reader.fill_buf()?;
+                let start = bytes.iter().position(|b| !b.is_ascii_whitespace());
+                if let Some(start) = start {
+                    if bytes[start] != b'{' {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    break;
+                }
+                let count = bytes.len();
+                if count == 0 {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                reader.consume(count);
+            }
+            serde_json::from_reader::<_, Config>(reader).map_err(io::Error::from)
+        },
+        out,
+    ) else {
+        return;
+    };
+    for (project, entry) in config.projects {
+        if let Some(id) = entry.0.filter(|id| !excluded(id)) {
+            if is_session_id(&id) && Path::new(&project).is_absolute() {
+                out.add(
+                    id,
+                    ResidualLocation::ClaudeSettings {
+                        path: path.clone(),
+                        project: project.into(),
+                    },
+                    1,
+                    protection.or(Some("account settings require separate verification")),
+                );
+            } else {
+                out.unclear(
+                    &path,
+                    Some(1),
+                    "a last-session pointer has an unexpected key or ID",
+                );
+            }
+        }
+    }
+}
+
+pub(crate) fn residual_files(
+    home: &Path,
+    out: &mut Leftovers,
+    excluded: &impl Fn(&str) -> bool,
+    protection: Option<&'static str>,
+) {
+    for kind in ["debug", "session-env", "file-history", "tasks"] {
+        let folder = home.join(kind);
+        let names = match store::checked_entries(home, &folder) {
+            Ok((_, names)) => names,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                out.unclear(&folder, None, "the storage folder could not be verified");
+                continue;
+            }
+        };
+        for name in names {
+            let Some(text) = name.to_str() else { continue };
+            let id = if kind == "debug" {
+                text.strip_suffix(".txt").unwrap_or_default()
+            } else {
+                text
+            };
+            if !is_session_id(id) || excluded(id) {
+                continue;
+            }
+            let path = folder.join(&name);
+            let (location, reason) = if kind == "debug" {
+                if store::checked_file(home, &path).is_err() {
+                    out.unclear(&path, Some(1), "the debug log could not be verified");
+                    continue;
+                }
+                (ResidualLocation::File(path), protection)
+            } else {
+                let names = match store::checked_entries(home, &path) {
+                    Ok((_, names)) => names,
+                    Err(_) => {
+                        out.unclear(
+                            &path,
+                            Some(1),
+                            "the session directory could not be verified",
+                        );
+                        continue;
+                    }
+                };
+                let reason = if kind == "session-env" && names.is_empty() {
+                    protection
+                } else {
+                    Some("the stored contents or exclusive ownership are unverified")
+                };
+                (ResidualLocation::Directory(path), reason)
+            };
+            out.add(id.into(), location, 1, reason);
+        }
+    }
+}
+
 /// The `env` block of the settings can move folders. Its values are not used: a mention, or
 /// settings that cannot be read, is enough to stop trusting the environment.
 fn mentions(settings: &Option<Vec<String>>, names: &[&str]) -> bool {
@@ -166,19 +343,32 @@ pub fn inventory(env: Env, roots: &[Root], transcripts: &mut Memo<Transcript>) -
             continue;
         }
         match list(&project.path) {
-            Ok(entries) => scan_project(
-                &mut reader,
-                &project.name,
-                entries,
-                &mut out,
-                &mut by_id,
-                &mut families,
-                &mut rest,
-            ),
+            Ok(entries) => {
+                if entries.is_empty()
+                    || matches!(entries.as_slice(), [child] if child.name == "memory")
+                {
+                    match empty_storage(home, &project.path) {
+                        Ok(Some(empty)) => out.empty_storage.push(empty),
+                        Ok(None) => {}
+                        Err(_) => out
+                            .unassigned
+                            .push(project.unmeasured("empty storage could not be verified")),
+                    }
+                }
+                scan_project(
+                    &mut reader,
+                    &project.name,
+                    entries,
+                    &mut out,
+                    &mut by_id,
+                    &mut families,
+                    &mut rest,
+                );
+            }
             Err(_) => {
                 out.notes.push(HIDDEN);
                 block_all.push(HIDDEN.into());
-                rest.push(project);
+                out.unassigned.push(project.unmeasured(HIDDEN));
             }
         }
     }
@@ -235,6 +425,11 @@ pub fn inventory(env: Env, roots: &[Root], transcripts: &mut Memo<Transcript>) -
 
     match jobs(home) {
         Ok(jobs) => {
+            out.other_owners.extend(
+                jobs.iter().flat_map(|(name, ids)| {
+                    std::iter::once(name.clone()).chain(ids.iter().cloned())
+                }),
+            );
             for session in &mut out.sessions {
                 for (name, ids) in &jobs {
                     // The folder name is a short ID, which may be the start of the session ID.
@@ -275,6 +470,46 @@ pub fn inventory(env: Env, roots: &[Root], transcripts: &mut Memo<Transcript>) -
         }
     }
     out
+}
+
+fn empty_storage(home: &Path, path: &Path) -> io::Result<Option<EmptyStorage>> {
+    let invalid = || io::Error::other("the project storage is not an isolated empty directory");
+    let root = home.join("projects");
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(invalid)?;
+    if path.parent() != Some(root.as_path())
+        || name.is_empty()
+        || !name.bytes().all(|b| b == b'-' || b.is_ascii_alphanumeric())
+    {
+        return Err(invalid());
+    }
+    let (_, root_identity) = store::checked_directory(home, &root)?;
+    let (identity, names) = store::checked_entries(home, path)?;
+    let memory_identity = match names.as_slice() {
+        [] => None,
+        [name] if name == "memory" => {
+            let (memory, children) = store::checked_entries(home, &path.join(name))?;
+            if !children.is_empty() {
+                return Ok(None);
+            }
+            Some(memory)
+        }
+        _ => return Err(invalid()),
+    };
+    if store::checked_directory(home, &root)?.1 != root_identity
+        || store::checked_entries(home, path)? != (identity, names)
+    {
+        return Err(invalid());
+    }
+    Ok(Some(EmptyStorage {
+        root,
+        path: path.into(),
+        root_identity,
+        identity,
+        memory_identity,
+    }))
 }
 
 /// A Linux directory can ignore case. Check an existing name without creating a probe file.
@@ -742,6 +977,14 @@ impl Entry {
             list(&self.path).ok()?.iter().map(Entry::size).sum()
         } else {
             Some(metadata.len())
+        }
+    }
+
+    fn unmeasured(&self, reason: &'static str) -> Kept {
+        Kept {
+            size: None,
+            path: self.path.clone(),
+            reason,
         }
     }
 
