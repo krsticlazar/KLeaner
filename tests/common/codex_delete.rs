@@ -1078,6 +1078,61 @@ fn codex_custom_log_location_matches_the_cleanup_scope() {
     lab.finish();
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "pinned Codex in a disposable provider container"]
+fn codex_executor_keeps_native_delete_with_optional_storage_errors() {
+    for malformed_index in [true, false] {
+        let mut lab = Lab::new(trust, |_| None);
+        lab.create("target", "one", &[]);
+        lab.create("survivor", "one", &[]);
+        let root = lab.sandbox.root();
+        let index = root.join("codex/session_index.jsonl");
+        let survivor = &lab.sessions[B].id;
+        let line =
+            serde_json::json!({"id":survivor,"thread_name":"survivor","updated_at":"2026-12-30"})
+                .to_string();
+        let extra = root.join("sqlite/turn_metadata_1.sqlite");
+        if malformed_index {
+            fs::write(&index, format!("{line}\nnot valid json\n")).unwrap();
+        } else {
+            let db = rusqlite::Connection::open(&extra).unwrap();
+            db.execute_batch("CREATE TABLE fixture_extra(value TEXT); INSERT INTO fixture_extra VALUES('survives')").unwrap();
+        }
+        let before = lab.state();
+        let answer = lab.executor(Mode::Execute, &[A]);
+        answer.assert_deleted(1);
+        let after = lab.state();
+        lab.assert_gone(A, &before, &after);
+        lab.assert_untouched(B, &[A], &before, &after);
+        if malformed_index {
+            assert!(
+                fs::read_to_string(&index)
+                    .unwrap()
+                    .lines()
+                    .any(|row| row == line)
+            );
+        } else {
+            let count: i64 = rusqlite::Connection::open(&extra)
+                .unwrap()
+                .query_row(
+                    "SELECT count(*) FROM fixture_extra WHERE value='survives'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1);
+            assert!(
+                answer
+                    .leftovers
+                    .iter()
+                    .any(|left| left.contains("unverified Codex database schema"))
+            );
+        }
+        lab.finish();
+    }
+}
+
 /// C's project folder is gone. KLeaner deletes C; D, from the same folder, stays.
 #[test]
 #[ignore]
@@ -1279,6 +1334,17 @@ fn codex_executor_deletes_an_archived_session() {
 #[test]
 #[ignore]
 fn codex_executor_skips_a_locked_session() {
+    delete_with_another_locked_session(false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore]
+fn codex_executor_deletes_when_another_session_is_open_before_preview() {
+    delete_with_another_locked_session(true);
+}
+
+fn delete_with_another_locked_session(open_before_preview: bool) {
     let held = Arc::new(AtomicBool::new(false));
     let holding = Arc::clone(&held);
     let mut lab = Lab::new(
@@ -1296,10 +1362,19 @@ fn codex_executor_skips_a_locked_session() {
     let before = lab.state();
     let answer = thread::scope(|scope| {
         let pause = || thread::sleep(Duration::from_millis(50));
-        let executor = scope.spawn(|| lab.executor(Mode::Wait, &[A, B]));
-        while !executor::is_planned(&lab.sandbox) {
-            assert!(!executor.is_finished(), "the executor made no plan");
-            pause();
+        let start_preview = || scope.spawn(|| lab.executor(Mode::Wait, &[A, B]));
+        let await_preview = |executor: &std::thread::ScopedJoinHandle<'_, Answer>| {
+            while !executor.is_finished() && !executor::is_planned(&lab.sandbox) {
+                pause();
+            }
+            assert!(
+                executor::is_planned(&lab.sandbox),
+                "the executor made no plan"
+            );
+        };
+        let mut executor = (!open_before_preview).then(start_preview);
+        if let Some(executor) = &executor {
+            await_preview(executor);
         }
         #[cfg(windows)]
         let run = scope.spawn(|| lab.resume(A, "Hold the session."));
@@ -1332,17 +1407,25 @@ fn codex_executor_skips_a_locked_session() {
             assert!(!run.is_finished(), "the session never reached the mock");
             pause();
         }
+        let executor = executor.take().unwrap_or_else(start_preview);
+        await_preview(&executor);
         executor::go(&lab.sandbox);
         assert_answered(&run.join().unwrap());
         executor.join().unwrap()
     });
     let after = lab.state();
     lab.show("delete", &[B], &before, &after);
-    let [[_, first, reason], [_, second, _]] = answer.results.as_slice() else {
-        panic!("expected two results: {answer:?}");
+    assert_eq!(answer.results.len(), 2, "{answer:?}");
+    let status = |n: usize| {
+        answer
+            .results
+            .iter()
+            .find(|[subject, _, _]| *subject == lab.sessions[n].id)
+            .unwrap()
     };
-    assert_eq!([first, second], ["Skipped", "Deleted"], "{answer:?}");
-    assert!(reason.contains("it is open"), "{reason}");
+    assert_eq!(status(A)[1], "Skipped", "{answer:?}");
+    assert!(status(A)[2].contains("it is open"), "{answer:?}");
+    assert_eq!(status(B)[1], "Deleted", "{answer:?}");
     assert!(!rollouts(&after.files, &lab.sessions[A].id).is_empty());
     lab.assert_gone(B, &before, &after);
     lab.assert_resumes(A);

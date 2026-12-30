@@ -93,16 +93,24 @@ pub(crate) fn account_file(roots: &[Root]) -> Result<PathBuf, &'static str> {
 
 /// Only project names leave the account-file parser.
 pub fn entries(roots: &[Root]) -> Result<Vec<String>, &'static str> {
+    #[derive(Deserialize)]
+    struct Settings {
+        #[serde(default)]
+        projects: HashMap<String, serde::de::IgnoredAny>,
+    }
     let path = account_file(roots)?;
     let unreadable = ".claude.json is missing or cannot be read";
-    let mut keys = store::inspect(path.parent().ok_or(unreadable)?, &path, |file| {
-        let text = crate::shared::config_bytes(file)?;
-        Ok(crate::shared::projects(&text)?
-            .into_iter()
-            .map(|p| p.key)
-            .collect::<Vec<_>>())
-    })
-    .map_err(|_| unreadable)?;
+    let text = store::read_settings(path.parent().ok_or(unreadable)?, ".claude.json")
+        .ok()
+        .flatten()
+        .ok_or(unreadable)?;
+    let settings: Settings = text
+        .trim_start()
+        .starts_with('{')
+        .then(|| serde_json::from_str(&text).ok())
+        .flatten()
+        .ok_or(unreadable)?;
+    let mut keys: Vec<_> = settings.projects.into_keys().collect();
     keys.sort();
     Ok(keys)
 }
@@ -1413,7 +1421,7 @@ pub mod tests {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join(".claude");
         fs::create_dir(&home).unwrap();
-        let text = r#"{"token": "SECRET", "projects": {"D:/b": {"env": "SECRET"}, "d:/b": {}}}"#;
+        let text = r#"{"token": "SECRET", "projects": {"D:/b": {"env": "SECRET"}, "d:/b": 1}}"#;
         fs::write(temp.path().join(".claude.json"), text).unwrap();
         let profile = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
         let default = || {

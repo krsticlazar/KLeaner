@@ -227,12 +227,10 @@ pub enum SharedEffect {
     Cleanup(residue::Edit),
     ClaudeProjectSettings {
         entry: String,
-        fingerprint: crate::shared::Fingerprint,
     },
     ClaudePromptFilter {
         history: PathBuf,
         reported_count: String,
-        fingerprints: Vec<crate::shared::Fingerprint>,
     },
 }
 
@@ -244,7 +242,7 @@ impl fmt::Display for SharedEffect {
                 "Codex may also remove unused lock files of other sessions in thread-writer-locks",
             ),
             Self::ClaudeProjectSettings { .. } => {
-                f.write_str("the reviewed project entry in .claude.json is removed")
+                f.write_str("Claude Code removes the whole project entry in .claude.json, including any MCP servers, their stored credentials and tool permissions. Claude Code can also reset onboarding flags")
             }
             Self::ClaudePromptFilter {
                 history,
@@ -252,7 +250,7 @@ impl fmt::Display for SharedEffect {
                 ..
             } => write!(
                 f,
-                "{reported_count} prompt(s) typed in this folder and in every folder below it are removed from {}",
+                "Claude Code reports {reported_count} prompt(s) for its path filter in {}, including prompts from this folder and its subfolders. Entries under other spellings can stay",
                 history.display()
             ),
         }
@@ -280,7 +278,7 @@ impl fmt::Display for Exclusion {
             Self::Path(path) => write!(f, "{} stays", path.display()),
             Self::InterruptedStage(path) => write!(
                 f,
-                "{} may be a staged copy from an interrupted edit. It does not block new edits. Verify that KLeaner created it before removing it; it can contain private data.",
+                "{} may be a staged copy from an interrupted edit. This is private data and may contain prompts or a copy of .claude.json. It does not block new edits. Verify its origin before removing it.",
                 path.display()
             ),
         }
@@ -1509,21 +1507,6 @@ fn purge(
     let home = ready_root(&data.roots, RootKind::ClaudeHome)
         .ok_or_else(|| one("the Claude home cannot be read".into()))?;
     let (mut files, mut folders) = owned(data, &members).map_err(one)?;
-    let ids: Vec<_> = members
-        .iter()
-        .map(|member| member.session.id.as_str())
-        .collect();
-    let review = residue::purge(&data.roots, Path::new(argument), &ids);
-    if let Ok(review) = &review
-        && version != Some(Version(2, 1, 358))
-        && (!review.prompts.is_empty() || !review.projects.is_empty())
-    {
-        reasons
-            .push("purging shared records has been checked only with Claude Code 2.1.358".into());
-    }
-    let mut config_listed = Vec::new();
-    let mut prompts_listed = 0;
-
     let is = |a: &Path, b: &Path| key(a) == key(b);
     let entries = data.entries.iter().flatten().map(Path::new);
     let two_spellings = |a: &str, b: &str| {
@@ -1601,16 +1584,9 @@ fn purge(
             ItemKind::Config => {
                 let name = item.value.strip_prefix("projects[\"");
                 let name = name.and_then(|name| name.strip_suffix("\"]"));
-                if let Some((_, fingerprint)) = review.as_ref().ok().and_then(|r| {
-                    r.projects
-                        .iter()
-                        .find(|(key, _)| Some(key.as_str()) == name)
-                }) {
-                    shared_changes.push(SharedEffect::ClaudeProjectSettings {
-                        entry: item.value.clone(),
-                        fingerprint: *fingerprint,
-                    });
-                }
+                shared_changes.push(SharedEffect::ClaudeProjectSettings {
+                    entry: item.value.clone(),
+                });
                 if let Some(other) = name.filter(|name| {
                     #[cfg(target_os = "linux")]
                     {
@@ -1628,22 +1604,14 @@ fn purge(
                     ));
                     continue;
                 }
-                if let Some(name) = name {
-                    config_listed.push(name);
-                }
                 name.is_some()
             }
             ItemKind::Filter => {
                 let count = item.description.split_once(" prompt(s)");
                 let count = count.map_or("all", |(count, _)| count);
-                prompts_listed = count.parse().unwrap_or(usize::MAX);
                 shared_changes.push(SharedEffect::ClaudePromptFilter {
                     history: value.into(),
                     reported_count: count.into(),
-                    fingerprints: review
-                        .as_ref()
-                        .map(|r| r.prompts.clone())
-                        .unwrap_or_default(),
                 });
                 is(value, &home.join("history.jsonl"))
             }
@@ -1669,22 +1637,6 @@ fn purge(
             ));
         }
         listed.push(value);
-    }
-
-    match review {
-        Ok(review) => {
-            let mut expected_configs: Vec<_> = review
-                .projects
-                .iter()
-                .map(|(key, _)| key.as_str())
-                .collect();
-            config_listed.sort_unstable();
-            expected_configs.sort_unstable();
-            if config_listed != expected_configs || prompts_listed != review.prompts.len() {
-                reasons.push("the dry run and the inspected shared records disagree".into());
-            }
-        }
-        Err(reason) => reasons.push(reason),
     }
 
     let mut kept: Vec<Kept> = Vec::new();
@@ -1829,6 +1781,14 @@ fn purge(
         return Err(reasons);
     }
     check_paths(&files, &folders).map_err(one)?;
+    #[cfg(target_os = "linux")]
+    let history_warning = {
+        let ids: Vec<_> = members
+            .iter()
+            .map(|member| member.session.id.as_str())
+            .collect();
+        residue::purge(data, Path::new(argument), &ids).map_err(one)?
+    };
 
     // The rest was not mentioned, such as the temp folder.
     let covered = |path: &Path| {
@@ -1912,6 +1872,8 @@ fn purge(
             )
         }));
     }
+    #[cfg(target_os = "linux")]
+    exclusions.extend(history_warning.map(Exclusion::Unverified));
     let sessions = planned(&members);
     let (edits, unverified) = residue::plan(data, version, &sessions);
     shared_changes.extend(edits);
@@ -2102,9 +2064,9 @@ pub mod tests {
             write(&path, &format!("{row}\n"));
         }
 
-        /// Account data stays private. These project entries contain only supported settings.
+        /// The account file and every project entry contain a synthetic secret.
         pub fn settings(&self, projects: &[&str]) {
-            let entry = serde_json::json!({"mcpServers": {}, "hasTrustDialogAccepted": true});
+            let entry = serde_json::json!({"mcpServers": {"x": {"env": {"TOKEN": "SECRET"}}}});
             let entries = projects
                 .iter()
                 .map(|path| (path.to_string(), entry.clone()));
@@ -2116,7 +2078,7 @@ pub mod tests {
         /// A with a subagent and data in every place, and B in the same project.
         pub fn claude_project(&self) {
             fs::create_dir_all(self.path("my app")).unwrap();
-            self.settings(&[&settings_path(self.path("my app").to_str().unwrap())]);
+            self.settings(&[]);
             self.claude("my app", A);
             self.claude("my app", B);
             let agent = serde_json::json!({"type": "user", "sessionId": A, "agentId": "a1"});
@@ -3147,7 +3109,7 @@ pub mod tests {
             for suffix in ["/", "//", "/."] {
                 let text = good.replace(&config(&known), &config(&format!("{known}{suffix}")));
                 let result = purge(&data, TESTED_CLAUDE[1], &text);
-                assert!(!result.blocked.is_empty(), "{result:?}");
+                assert_eq!(result.blocked.is_empty(), suffix == "/", "{result:?}");
             }
             let other = known.replace("my app", "My app");
             let text = fixture.dry_run(" and memory/", &[&config(&other)], "");
@@ -3310,7 +3272,7 @@ pub mod tests {
                 && operation.memory.to_string().contains("my_app")
         );
         let prompts = operation.shared_changes[1].to_string();
-        assert!(prompts.starts_with("0 prompt(s) typed in this folder and in every folder below"));
+        assert!(prompts.contains("0 prompt(s)"));
 
         // What blocks every session blocks the project once.
         data.blocked = vec!["reason".into(), "reason".into()];
@@ -3362,8 +3324,12 @@ pub mod tests {
         write(&fixture.home(".claude.json"), "{\"projects\": SECRET");
         let [_, data] = fixture.collect();
         let plan = purge(&data, "");
-        assert!(plan.operations.is_empty());
-        assert!(plan.blocked[0].reasons[0].detail.contains("unrecognized"));
+        assert_eq!(plan.operations.len(), 1);
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|warning| warning.contains("could not check completely"))
+        );
         assert!(!format!("{plan:?}").contains("SECRET"));
 
         fixture.settings(&[&settings_path(project.to_str().unwrap())]);
@@ -3387,6 +3353,40 @@ pub mod tests {
 
     const ALL: &str = "project transcripts (.jsonl) and memory/";
     const TRANSCRIPTS: &str = "project transcripts (.jsonl)";
+
+    #[test]
+    fn a_bare_project_can_purge_history_without_a_surviving_owner() {
+        let fixture = Fixture::new();
+        fixture.bare_project();
+        let project = fixture.path("my app");
+        write(
+            &fixture.home("history.jsonl"),
+            &format!(
+                "{}\n{}\n",
+                serde_json::json!({"project":project,"display":"no ID","timestamp":1}),
+                serde_json::json!({"project":project,"display":"old ID","timestamp":1,"sessionId":C}),
+            ),
+        );
+        let [_, data] = fixture.collect();
+        let output = fixture
+            .bare_dry_run(Some(ALL), &[], "")
+            .replace("0 prompt(s)", "2 prompt(s)");
+        let plan = tested(
+            &data,
+            Request::Purge {
+                project: &project,
+                dry_run: DryRun::parse(&output, ""),
+            },
+        );
+        assert!(plan.blocked.is_empty(), "{:?}", plan.blocked);
+        assert!(
+            plan.operations[0]
+                .shared_changes
+                .iter()
+                .any(|effect| effect.to_string().contains("2 prompt(s)"))
+        );
+        assert!(!format!("{plan:?}").contains("SECRET"));
+    }
 
     #[test]
     fn a_project_without_sessions_can_be_purged() {

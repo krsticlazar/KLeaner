@@ -35,12 +35,29 @@ struct Directory {
 
 impl Directory {
     fn check(&self) -> io::Result<()> {
-        let (now, identity) = checked_directory(&self.path, &self.path)?;
-        if self.identity != identity || !private_directory(&now.metadata()?) {
+        let (_, identity) = checked_directory(&self.path, &self.path)?;
+        if self.identity != identity {
             return Err(refused("the storage directory changed"));
         }
         Ok(())
     }
+
+    fn check_private(&self) -> io::Result<()> {
+        self.check()?;
+        if !private_directory(&self.file.metadata()?) {
+            return Err(refused("the storage directory is not privately writable"));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn private_parent(path: &Path) -> io::Result<()> {
+    let parent = path.parent().ok_or_else(|| refused("missing parent"))?;
+    let (dir, _) = checked_directory(parent, parent)?;
+    if !private_directory(&dir.metadata()?) {
+        return Err(refused("the storage directory is not privately writable"));
+    }
+    Ok(())
 }
 
 fn private_directory(metadata: &Metadata) -> bool {
@@ -56,9 +73,6 @@ impl StorageLock {
         let mut directories = BTreeMap::new();
         for &path in paths {
             let (file, identity) = checked_directory(path, path)?;
-            if !private_directory(&file.metadata()?) {
-                return Err(refused("the storage directory is not privately writable"));
-            }
             directories
                 .entry((identity.device, identity.file))
                 .or_insert(Directory {
@@ -80,7 +94,10 @@ impl StorageLock {
 
     fn directory(&self, path: &Path) -> io::Result<&Directory> {
         let parent = path.parent().ok_or_else(|| refused("missing parent"))?;
-        let (_, identity) = checked_directory(parent, parent)?;
+        let (directory, identity) = checked_directory(parent, parent)?;
+        if !private_directory(&directory.metadata()?) {
+            return Err(refused("the storage directory is not privately writable"));
+        }
         self.0
             .iter()
             .find(|dir| dir.identity == identity)
@@ -257,7 +274,7 @@ pub(crate) fn remove_marker(
     let (file, id) = open()?;
     check()?;
     closed_file(Provider::Codex, &file)?;
-    dir.check()?;
+    dir.check_private()?;
     let (now, identity) = open()?;
     if expected.directory != dir.identity
         || expected.file != id
@@ -278,7 +295,7 @@ pub(crate) fn remove_marker(
 
 pub(crate) fn database_file(lock: &StorageLock, path: &Path) -> io::Result<(File, Identity)> {
     let dir = lock.directory(path)?;
-    dir.check()?;
+    dir.check_private()?;
     let name = path
         .file_name()
         .ok_or_else(|| refused("missing database name"))?;
@@ -296,7 +313,7 @@ pub(crate) fn database_unchanged(
     identity: Identity,
 ) -> io::Result<()> {
     let dir = lock.directory(path)?;
-    dir.check()?;
+    dir.check_private()?;
     let leaf = store::entry_metadata(path)?;
     if !leaf.is_file()
         || !owned(&leaf)
@@ -350,7 +367,7 @@ fn replace_with(
     let open = || checked_file_at(&dir.file, dir.identity, name);
     let (mut input, identity) = open()?;
     let check_location = |file: &File| {
-        dir.check()?;
+        dir.check_private()?;
         if open()?.1 != identity
             || identity != expected.file
             || !unchanged(&expected.stamp, &file.metadata()?)
@@ -424,7 +441,7 @@ fn replace_with(
     }
     let sync = (steps.directory_sync)(&dir.file);
     let verify_installed = || {
-        dir.check()?;
+        dir.check_private()?;
         let (mut installed, id) = open()?;
         let installed_stamp = installed.metadata()?;
         if id != stage_identity
@@ -436,7 +453,7 @@ fn replace_with(
             ));
         }
         verify(&mut installed)?;
-        dir.check()?;
+        dir.check_private()?;
         let (now, id) = open()?;
         if id != stage_identity || !unchanged(&installed_stamp, &now.metadata()?) {
             return Err(refused("the installed file changed during verification"));
@@ -712,7 +729,8 @@ mod tests {
     fn refuses_unsafe_permissions_and_extended_attributes() {
         let (temp, path, _) = fixture();
         fs::set_permissions(temp.path(), Permissions::from_mode(0o770)).unwrap();
-        assert!(StorageLock::acquire(&[temp.path()]).is_err());
+        assert!(StorageLock::acquire(&[temp.path()]).is_ok());
+        assert!(private_parent(&path).is_err());
         fs::set_permissions(temp.path(), Permissions::from_mode(0o700)).unwrap();
         for mode in [0o400, 0o660, 0o4640] {
             fs::set_permissions(&path, Permissions::from_mode(mode)).unwrap();

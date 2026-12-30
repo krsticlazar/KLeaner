@@ -160,6 +160,11 @@ impl Home {
         if self.default {
             env.push(DEFAULT);
         }
+        let project_settings = || {
+            let data: Value = serde_json::from_slice(&fs::read(self.config()).unwrap()).unwrap();
+            data["projects"].as_object().cloned().unwrap_or_default()
+        };
+        let old_settings = project_settings();
         let old = self.shared();
         let before = settled(self.root());
         let answer = executor::run(
@@ -173,6 +178,18 @@ impl Home {
         let after = settled(self.root());
         print_diff("KLeaner", &before, &after);
         let new = self.shared();
+        for (key, mut entry) in project_settings() {
+            let mut prior = old_settings[&key].clone();
+            // The pinned native purge also clears this onboarding flag in other entries.
+            // The comparison still covers every unrelated MCP field and the synthetic token.
+            for project in [&mut prior, &mut entry] {
+                if let Some(project) = project.as_object_mut() {
+                    project.remove("hasCompletedProjectOnboarding");
+                }
+            }
+            assert_eq!(prior, entry, "retained project settings changed");
+        }
+
         // Claude Code can change its settings and copy them.
         let settings = |path: &Path| {
             let path = self.root().join(path);
@@ -280,6 +297,11 @@ fn claude_leftover_parts() {
         home.entry(&entry);
         home.entry(&prompt);
         home.prompt(&prompt);
+        let no_id = home.folder("prompt without session ID");
+        home.entry(&no_id);
+        let history = fs::read_to_string(home.history()).unwrap();
+        let line = json!({"display": "a project prompt", "pastedContents": {}, "timestamp": 1766400000000u64, "project": no_id});
+        fs::write(home.history(), format!("{history}{line}\n")).unwrap();
         home.entry(&empty);
         fs::create_dir_all(home.data(&empty)).unwrap();
         for folder in [&all, &parent, &parent2] {
@@ -287,6 +309,7 @@ fn claude_leftover_parts() {
         }
         home.purges(&entry, &[]);
         home.purges(&prompt, &[]);
+        home.purges(&no_id, &[]);
         home.purges(&all, &home.with_memory(&all));
         // `purges` proves that `parent2` keeps everything.
         home.purges(&parent, &home.with_memory(&parent));
@@ -438,13 +461,17 @@ fn claude_leftover_git() {
         if missing {
             // Moved aside, not deleted, so Git's files need no cleanup here.
             fs::rename(main, home.root().join("temp/repo")).unwrap();
-            let (answer, gone) = home.purge(&repo);
-            answer.assert_deleted(1);
-            assert!(answer.accept.iter().any(|a| a == "MemoryUnchecked"));
-            assert_eq!(gone.entries, [slashes(&repo)]);
-            // The prompts of the subfolder go too, as the plan says.
-            assert_eq!(gone.prompts, [repo.clone(), sub]);
-            assert_eq!(gone.data, home.with_memory(&repo));
+            #[cfg(target_os = "linux")]
+            home.refuses(&repo, "another project below this folder");
+            #[cfg(windows)]
+            {
+                let (answer, gone) = home.purge(&repo);
+                answer.assert_deleted(1);
+                assert!(answer.accept.iter().any(|a| a == "MemoryUnchecked"));
+                assert_eq!(gone.entries, [slashes(&repo)]);
+                assert_eq!(gone.prompts, [repo.clone(), sub]);
+                assert_eq!(gone.data, home.with_memory(&repo));
+            }
         } else if real {
             home.refuses(&repo, "Transcripts stay for sessions in");
         } else {
@@ -476,11 +503,16 @@ fn claude_leftover_parent_folder() {
             home.session(&mock, &below);
             home.refuses(&parent, "is below this folder and has sessions");
         } else {
-            let (answer, gone) = home.purge(&parent);
-            answer.assert_deleted(1);
-            assert_eq!(gone.entries, [slashes(&parent)]);
-            assert_eq!(gone.prompts, [parent, below]);
-            assert_eq!(gone.data, [""; 0]);
+            #[cfg(target_os = "linux")]
+            home.refuses(&parent, "another project below this folder");
+            #[cfg(windows)]
+            {
+                let (answer, gone) = home.purge(&parent);
+                answer.assert_deleted(1);
+                assert_eq!(gone.entries, [slashes(&parent)]);
+                assert_eq!(gone.prompts, [parent, below]);
+                assert_eq!(gone.data, [""; 0]);
+            }
         }
         home.end();
     }

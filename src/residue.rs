@@ -5,7 +5,7 @@ use crate::{
     inventory::ProviderData,
     model::{Provider, Root, RootKind, ready_root},
     plan::{Exclusion, PlannedSession, SharedEffect, Version},
-    shared::{self, Fingerprint, Jsonl, Record},
+    shared::{self, Jsonl, Record},
     store,
 };
 use sha2::{Digest, Sha256};
@@ -207,12 +207,38 @@ pub(crate) fn plan(
     version: Option<Version>,
     members: &[PlannedSession],
 ) -> (Vec<SharedEffect>, Vec<Exclusion>) {
+    let mut exclusions = Vec::new();
+    let paths = paths(&data.roots, data.provider, members);
+    let parents: std::collections::BTreeSet<_> =
+        paths.iter().filter_map(|(path, _)| path.parent()).collect();
+    for parent in parents {
+        for file in interrupted(parent) {
+            exclusions.push(Exclusion::InterruptedStage(file));
+        }
+    }
     if !tested(data.provider, version) {
-        return (Vec::new(), vec![Exclusion::Unverified(disabled().into())]);
+        exclusions.push(Exclusion::Unverified(disabled().into()));
+        return (Vec::new(), exclusions);
+    }
+    if data.provider == Provider::Codex
+        && data
+            .unassigned
+            .iter()
+            .any(|entry| entry.reason == "a state database of an older Codex version")
+    {
+        exclusions.push(Exclusion::Unverified(
+            "An older Codex state database may still own these IDs. KLeaner leaves the shared records for this deletion.".into(),
+        ));
+        return (Vec::new(), exclusions);
     }
     let mut edits = Vec::new();
-    let mut exclusions = Vec::new();
-    if !data.running.is_empty() || !data.notes.is_empty() || !data.blocked.is_empty() {
+    if !data.running.is_empty()
+        || data
+            .notes
+            .iter()
+            .any(|note| *note != crate::codex::INDEX_UNREADABLE)
+        || !data.blocked.is_empty()
+    {
         exclusions.push(Exclusion::Unverified(
             "shared cleanup needs a complete inventory with the provider closed".into(),
         ));
@@ -223,16 +249,38 @@ pub(crate) fn plan(
     {
         exclusions.push(Exclusion::Unverified(reason.into()));
     }
-    let paths = paths(&data.roots, data.provider, members);
-    let parents: std::collections::BTreeSet<_> =
-        paths.iter().filter_map(|(path, _)| path.parent()).collect();
-    for parent in parents {
-        for file in interrupted(parent) {
-            exclusions.push(Exclusion::InterruptedStage(file));
-        }
-    }
     for (path, format) in paths {
-        match inspect(&path, format, members) {
+        if format == Format::Marker {
+            let home =
+                ready_root(&data.roots, RootKind::CodexHome).expect("marker path has a Codex home");
+            let parent = path.parent().expect("marker path has a parent");
+            if let Err(error) = store::checked_directory(home, parent) {
+                if error.kind() != io::ErrorKind::NotFound {
+                    exclusions.push(Exclusion::Unverified(format!(
+                        "{} is not in a verified capability marker folder ({error})",
+                        path.display()
+                    )));
+                }
+                continue;
+            }
+        }
+        let inspected = inspect(&path, format, members).and_then(|records| {
+            #[cfg(target_os = "linux")]
+            if !records.is_empty() {
+                crate::execute::mutation::private_parent(&path)?;
+                if matches!(
+                    format,
+                    Format::Jsonl(_) | Format::ClaudeSettings | Format::Marker
+                ) {
+                    crate::execute::mutation::Snapshot::read(
+                        path.parent().ok_or_else(shared::invalid)?,
+                        &path,
+                    )?;
+                }
+            }
+            Ok(records)
+        });
+        match inspected {
             Ok(records) if !records.is_empty() => edits.push(SharedEffect::Cleanup(Edit {
                 path,
                 format,
@@ -279,7 +327,7 @@ pub(crate) fn orphan(
         })
         .ok_or("there is no unambiguous history record for this orphan")?;
     if data.provider == Provider::Claude {
-        return Err("Claude history alone cannot prove a prior deletion or distinguish an incomplete restore".into());
+        return Err("Claude history alone cannot prove a prior deletion. A known Claude project path can be reviewed with Purge.".into());
     }
     if !records.iter().any(|r| {
         r.protection.is_none()
@@ -318,71 +366,103 @@ pub(crate) fn orphan(
     Ok((edits, exclusions))
 }
 
-pub(crate) struct PurgeReview {
-    pub prompts: Vec<Fingerprint>,
-    pub projects: Vec<(String, Fingerprint)>,
+/// The provider owns the native path filter and its preview count. Refuse a
+/// positively identified cross-project effect, even when the row is an older format.
+#[cfg(target_os = "linux")]
+pub(crate) fn purge(
+    data: &ProviderData,
+    project: &Path,
+    ids: &[&str],
+) -> Result<Option<String>, String> {
+    let home =
+        ready_root(&data.roots, RootKind::ClaudeHome).ok_or("the Claude home cannot be read")?;
+    let path = home.join("history.jsonl");
+    let project = project
+        .to_str()
+        .ok_or("the project path cannot be matched exactly")?
+        .trim_end_matches('/');
+    let known_projects = data
+        .projects
+        .iter()
+        .chain(&data.without_sessions)
+        .filter_map(|p| p.path.as_deref())
+        .filter_map(Path::to_str);
+    let owned_subfolders: std::collections::HashSet<_> = known_projects
+        .filter(|path| {
+            path.strip_prefix(project)
+                .is_some_and(|s| s.starts_with('/'))
+        })
+        .map(|path| path.trim_end_matches('/'))
+        .collect();
+    let survivors: std::collections::HashSet<_> = data
+        .projects
+        .iter()
+        .flat_map(|p| &p.sessions)
+        .flat_map(|s| std::iter::once(s.id.as_str()).chain(s.forked_from.as_deref()))
+        .chain(data.other_owners.iter().map(String::as_str))
+        .filter(|id| !ids.contains(id))
+        .collect();
+    let mut conflicting = false;
+    let mut unclear = false;
+    let observed = optional(store::open(home, &path).and_then(|file| {
+        store::inspect_records(std::io::BufReader::new(file), |line| {
+            let Some(line) = line else {
+                unclear = true;
+                return;
+            };
+            if line.trim().is_empty() {
+                return;
+            }
+            let Some(row) = line
+                .trim_start()
+                .starts_with('{')
+                .then(|| serde_json::from_str::<HistoryOwner>(line).ok())
+                .flatten()
+            else {
+                unclear = true;
+                return;
+            };
+            let Some(cwd) = row.project else {
+                unclear = true;
+                return;
+            };
+            if cwd == project
+                || cwd
+                    .strip_prefix(project)
+                    .is_some_and(|s| s.starts_with('/'))
+            {
+                let owned_elsewhere = row.session_id.as_deref().is_some_and(|id| {
+                    !ids.contains(&id)
+                        && (survivors.contains(id)
+                            || data
+                                .other_owners
+                                .iter()
+                                .any(|owner| !owner.is_empty() && id.starts_with(owner)))
+                });
+                conflicting |= owned_elsewhere
+                    || owned_subfolders.iter().any(|subfolder| {
+                        cwd == *subfolder
+                            || cwd
+                                .strip_prefix(subfolder)
+                                .is_some_and(|s| s.starts_with('/'))
+                    });
+            }
+        })
+    }));
+    if conflicting {
+        return Err("Claude Code would remove history that belongs to a surviving session or another project below this folder".into());
+    }
+    Ok((unclear || observed.is_err()).then(|| {
+        "Some history could not be checked independently. Claude Code applies its own path filter.".into()
+    }))
 }
 
-/// Independently inspect what the native path filter can touch. A dry-run count does not
-/// establish ownership. Browsing/adding new provider formats requires a new fixture.
-pub(crate) fn purge(roots: &[Root], project: &Path, ids: &[&str]) -> Result<PurgeReview, String> {
-    let home = ready_root(roots, RootKind::ClaudeHome).ok_or("the Claude home cannot be read")?;
-    let history = home.join("history.jsonl");
-    let path = project
-        .to_str()
-        .ok_or("the project path cannot be matched exactly")?;
-    #[cfg(windows)]
-    let normalized = path.replace('\\', "/");
-    #[cfg(windows)]
-    let path = normalized.as_str();
-    let path = path.trim_end_matches('/');
-    if path.is_empty() {
-        return Err("a root directory cannot be purged".into());
-    }
-    let mut prompts = Vec::new();
-    optional(store::inspect(home, &history, |file| {
-        Jsonl::ClaudeHistory.scan(file, |id, cwd, line| {
-            if cfg!(windows) && line.iter().any(|b| !b.is_ascii_whitespace()) {
-                return Err(io::Error::other(
-                    "the native Windows history filter needs a version-specific check",
-                ));
-            }
-            if let Some(cwd) = cwd
-                && (cwd == path || cwd.strip_prefix(path).is_some_and(|s| s.starts_with('/')))
-            {
-                if !id.as_deref().is_some_and(|id| ids.contains(&id)) {
-                    return Err(io::Error::other(
-                        "the native filter would remove a prompt without a selected owner",
-                    ));
-                }
-                prompts.push(Sha256::digest(line).into());
-            }
-            Ok(())
-        })
-    }))
-    .map_err(|e| format!("{}: {e}", history.display()))?;
-    let config = claude::account_file(roots)?;
-    let projects = optional(store::inspect(
-        config.parent().ok_or("missing account directory")?,
-        &config,
-        |file| {
-            let text = shared::config_bytes(file)?;
-            let mut entries = Vec::new();
-            for entry in shared::projects(&text)? {
-                if entry.key == path || entry.key.strip_suffix('/') == Some(path) {
-                    if !entry.can_purge() {
-                        return Err(io::Error::other(
-                            "the project's settings include protected or unrecognized fields",
-                        ));
-                    }
-                    entries.push((entry.key, entry.fingerprint));
-                }
-            }
-            Ok(entries)
-        },
-    ))
-    .map_err(|e| format!("{}: {e}", config.display()))?;
-    Ok(PurgeReview { prompts, projects })
+#[cfg(target_os = "linux")]
+#[derive(serde::Deserialize)]
+struct HistoryOwner {
+    project: Option<String>,
+    #[serde(rename = "sessionId")]
+    session_id: Option<String>,
 }
 
 /// Paths left by the very short publish window. The name alone is not proof of ownership.
@@ -426,33 +506,42 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn native_purge_does_not_accept_an_unowned_history_row_or_a_secret_project_entry() {
+    fn native_purge_allows_project_orphans_and_protects_surviving_owners() {
         let fixture = Fixture::new();
         fixture.claude_project();
         let project = fixture.path("my app");
         let path = fixture.home("history.jsonl");
-        let line = |id: &str| {
+        let line = |id: Option<&str>, cwd: &Path| {
             serde_json::json!({
-                "sessionId": id, "project": project, "display": "fixture", "timestamp": 1,
+                "sessionId": id, "project": cwd, "display": "fixture", "timestamp": 1,
             })
             .to_string()
         };
         let [_, data] = fixture.collect();
-        write(&path, &line(B));
-        assert!(
-            purge(&data.roots, &project, &[A])
-                .err()
-                .unwrap()
-                .contains("selected owner")
+        write(
+            &path,
+            &format!(
+                "{}\n{}",
+                line(None, &project),
+                line(Some(crate::plan::tests::C), &project)
+            ),
         );
-        assert_eq!(purge(&data.roots, &project, &[B]).unwrap().prompts.len(), 1);
-        let config = serde_json::json!({
-            "projects": { project.to_str().unwrap(): {"mcpServers": {"fixture": {"env": {"TOKEN": "secret-value"}}}}}
-        });
-        write(&fixture.home(".claude.json"), &config.to_string());
-        let reason = purge(&data.roots, &project, &[B]).err().unwrap();
-        assert!(reason.contains("protected or unrecognized"));
-        assert!(!reason.contains("secret-value"));
+        assert!(purge(&data, &project, &[A]).unwrap().is_none());
+        write(&path, &line(Some(B), &project));
+        assert!(
+            purge(&data, &project, &[A])
+                .unwrap_err()
+                .contains("surviving session")
+        );
+        let child = project.join("another-project");
+        fixture.settings(&[child.to_str().unwrap()]);
+        let [_, data] = fixture.collect();
+        write(&path, &line(None, &child));
+        assert!(
+            purge(&data, &project, &[A])
+                .unwrap_err()
+                .contains("another project")
+        );
     }
 
     #[test]

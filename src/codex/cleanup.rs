@@ -146,18 +146,6 @@ fn schema(db: &Connection, format: Format) -> rusqlite::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-fn consistent(db: &Connection) -> rusqlite::Result<()> {
-    if db.query_row("PRAGMA main.integrity_check(1)", [], |row| {
-        row.get::<_, String>(0)
-    })? != "ok"
-        || db.prepare("PRAGMA main.foreign_key_check")?.exists([])?
-    {
-        return Err(rusqlite::Error::InvalidQuery);
-    }
-    Ok(())
-}
-
 fn at(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(suffix);
@@ -205,12 +193,7 @@ pub(crate) fn review(
     format: Format,
     members: &[PlannedSession],
 ) -> io::Result<Vec<Record>> {
-    optional(read(path, format, |db| {
-        Ok(residue_rows(db, format)?
-            .into_iter()
-            .filter(|r| selected(r, members))
-            .collect())
-    }))
+    optional(read(path, format, |db| residue_rows(db, format, members)))
 }
 
 fn read<T>(
@@ -258,75 +241,71 @@ fn read<T>(
     })
 }
 
-fn selected(row: &Record, members: &[PlannedSession]) -> bool {
-    row.id
-        .as_deref()
-        .is_some_and(|id| members.iter().any(|s| s.id == id))
-}
-
-fn residue_rows(db: &Connection, format: Format) -> rusqlite::Result<Vec<Record>> {
+/// Read only the indexed target rows. In particular the logs table can be large
+/// and a preview commonly checks dozens of independent sessions.
+fn residue_rows(
+    db: &Connection,
+    format: Format,
+    members: &[PlannedSession],
+) -> rusqlite::Result<Vec<Record>> {
     let queries: &[(&str, &str)] = if format == Format::Turns {
         &[
-            ("turns", "SELECT rollout, turns.* FROM turns ORDER BY id"),
+            (
+                "turns",
+                "SELECT * FROM turns WHERE rollout=?1 COLLATE BINARY ORDER BY id",
+            ),
             (
                 "facts",
-                "SELECT turns.rollout, facts.* FROM facts LEFT JOIN turns ON turns.id=facts.turn ORDER BY facts.turn, ordinal, fact_index",
+                "SELECT facts.* FROM turns JOIN facts ON turns.id=facts.turn WHERE turns.rollout=?1 COLLATE BINARY ORDER BY facts.turn, ordinal, fact_index",
             ),
         ]
     } else {
-        &[
-            ("logs", "SELECT thread_id, logs.* FROM logs ORDER BY id"),
-            (
-                "migrations",
-                "SELECT NULL, _sqlx_migrations.* FROM _sqlx_migrations ORDER BY version",
-            ),
-            (
-                "sequence",
-                "SELECT NULL, sqlite_sequence.* FROM sqlite_sequence ORDER BY rowid",
-            ),
-        ]
+        &[(
+            "logs",
+            "SELECT * FROM logs WHERE thread_id=?1 COLLATE BINARY ORDER BY id",
+        )]
     };
     let mut all = Vec::new();
+    let ids: std::collections::BTreeSet<_> =
+        members.iter().map(|session| session.id.as_str()).collect();
     for (table, sql) in queries {
         let mut stmt = db.prepare(sql)?;
         let cols = stmt.column_count();
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            if all.len() == 1_000_000 {
-                return Err(rusqlite::Error::InvalidQuery);
-            }
-            let id = match row.get_ref(0)? {
-                ValueRef::Text(id) => str::from_utf8(id).ok().map(str::to_owned),
-                _ => None,
-            };
-            let mut hash = Sha256::new();
-            hash.update(table.as_bytes());
-            for col in 1..cols {
-                match row.get_ref(col)? {
-                    ValueRef::Null => hash.update([0]),
-                    ValueRef::Integer(n) => {
-                        hash.update([1]);
-                        hash.update(n.to_le_bytes());
-                    }
-                    ValueRef::Real(n) => {
-                        hash.update([2]);
-                        hash.update(n.to_bits().to_le_bytes());
-                    }
-                    value @ (ValueRef::Text(bytes) | ValueRef::Blob(bytes)) => {
-                        hash.update([if matches!(value, ValueRef::Text(_)) {
-                            3
-                        } else {
-                            4
-                        }]);
-                        hash.update((bytes.len() as u64).to_le_bytes());
-                        hash.update(bytes);
+        for id in &ids {
+            let mut rows = stmt.query([id])?;
+            while let Some(row) = rows.next()? {
+                if all.len() == 1_000_000 {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+                let mut hash = Sha256::new();
+                hash.update(table.as_bytes());
+                for col in 0..cols {
+                    match row.get_ref(col)? {
+                        ValueRef::Null => hash.update([0]),
+                        ValueRef::Integer(n) => {
+                            hash.update([1]);
+                            hash.update(n.to_le_bytes());
+                        }
+                        ValueRef::Real(n) => {
+                            hash.update([2]);
+                            hash.update(n.to_bits().to_le_bytes());
+                        }
+                        value @ (ValueRef::Text(bytes) | ValueRef::Blob(bytes)) => {
+                            hash.update([if matches!(value, ValueRef::Text(_)) {
+                                3
+                            } else {
+                                4
+                            }]);
+                            hash.update((bytes.len() as u64).to_le_bytes());
+                            hash.update(bytes);
+                        }
                     }
                 }
+                all.push(Record {
+                    id: Some((*id).into()),
+                    bytes: hash.finalize().into(),
+                });
             }
-            all.push(Record {
-                id,
-                bytes: hash.finalize().into(),
-            });
         }
     }
     Ok(all)
@@ -386,23 +365,17 @@ pub(crate) fn delete(
         schema(&tx, format).map_err(|e| {
             io::Error::other(format!("unverified Codex database schema: {}", sqlite(e)))
         })?;
-        consistent(&tx).map_err(sqlite)?;
     } else {
         return Err(io::Error::other(
             "the database lacks the tested WAL and foreign-key settings",
         ));
     }
-    let mut survivors = residue_rows(&tx, format).map_err(sqlite)?;
-    if !survivors
-        .iter()
-        .filter(|row| selected(row, members))
-        .eq(expected)
-    {
+    if residue_rows(&tx, format, members).map_err(sqlite)? != expected {
         return Err(io::Error::other(
             "the exact database rows changed before the transaction",
         ));
     }
-    survivors.retain(|row| !selected(row, members));
+    let initial_changes = tx.total_changes();
     let delete = if format == Format::Turns {
         "DELETE FROM main.turns WHERE rollout = ?1 COLLATE BINARY"
     } else {
@@ -414,12 +387,28 @@ pub(crate) fn delete(
         }
         tx.execute(delete, [&member.id]).map_err(sqlite)?;
     }
-    if residue_rows(&tx, format).map_err(sqlite)? != survivors {
+    // The verified schema has no triggers or other cascades. Count every write,
+    // including FK cascades, and require that no targeted row survives.
+    if tx.total_changes() - initial_changes != expected.len() as u64
+        || !residue_rows(&tx, format, members)
+            .map_err(sqlite)?
+            .is_empty()
+    {
         return Err(io::Error::other(
-            "the transaction would change other rows or leave targeted rows",
+            "the transaction would change unexpected rows or leave targeted rows",
         ));
     }
-    consistent(&tx).map_err(sqlite)?;
+    if format == Format::Turns
+        && tx
+            .prepare("PRAGMA main.foreign_key_check")
+            .map_err(sqlite)?
+            .exists([])
+            .map_err(sqlite)?
+    {
+        return Err(io::Error::other(
+            "the turn database has inconsistent foreign keys",
+        ));
+    }
     verify()?;
     mutation::database_unchanged(lock, path, identity)?;
     tx.commit().map_err(sqlite)?;
@@ -429,13 +418,70 @@ pub(crate) fn delete(
             "the SQLite commit completed but its database path changed; review before retrying",
         )
     })?;
-    match read(path, format, |db| {
-        consistent(db)?;
-        residue_rows(db, format)
-    }) {
-        Ok(after) if after == survivors => Ok(()),
+    match read(path, format, |db| residue_rows(db, format, members)) {
+        Ok(after) if after.is_empty() => Ok(()),
         _ => Err(io::Error::other(
             "the SQLite commit completed but the surviving rows could not be verified; review before retrying",
         )),
     }
+}
+
+#[cfg(target_os = "linux")]
+#[cfg(test)]
+#[test]
+#[ignore = "large synthetic SQLite performance fixture"]
+fn review_fifty_sessions_in_large_logs() {
+    use crate::plan::Role;
+    use std::time::Instant;
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("logs_2.sqlite");
+    let db = Connection::open(&path).unwrap();
+    for prefix in ["CREATE TABLE", "CREATE INDEX"] {
+        for (_, sql) in LOGS {
+            if sql.starts_with(prefix) && !sql.starts_with("CREATE TABLE sqlite_sequence") {
+                db.execute_batch(sql).unwrap();
+            }
+        }
+    }
+    for (version, description, checksum) in LOG_MIGRATIONS {
+        let sql = format!("INSERT INTO _sqlx_migrations VALUES(?1, ?2, 0, 1, X'{checksum}', 0)");
+        db.execute(&sql, rusqlite::params![version, description])
+            .unwrap();
+    }
+    db.execute_batch(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1100000)
+         INSERT INTO logs(ts, ts_nanos, level, target, thread_id, feedback_log_body)
+         SELECT i, 0, 'INFO', 'control', 'another thread', 'disposable log body' FROM n",
+    )
+    .unwrap();
+    let members: Vec<_> = (1..=50)
+        .map(|n| PlannedSession {
+            id: format!("aaaaaaaa-0000-4000-8000-{n:012x}"),
+            role: Role::Session,
+            project: None,
+            size: 0,
+        })
+        .collect();
+    for member in &members {
+        db.execute(
+            "INSERT INTO logs(ts, ts_nanos, level, target, thread_id) VALUES(1, 0, 'INFO', 'fixture', ?1)",
+            [&member.id],
+        ).unwrap();
+    }
+    drop(db);
+
+    let start = Instant::now();
+    for member in &members {
+        assert_eq!(
+            review(&path, Format::Logs, std::slice::from_ref(member))
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+    println!(
+        "50 independent previews in 1,100,050 logs: {:?}",
+        start.elapsed()
+    );
 }

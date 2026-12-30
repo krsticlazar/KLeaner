@@ -754,6 +754,17 @@ fn purges_a_project(driver: Driver, missing: bool, forward: bool) {
         remove_folder(&case.sandbox, &target.folder);
     }
     let path = target_path(&case.sandbox, &target.folder);
+    // Record structural names only. The fixture exercises real tool calls and
+    // project usage, and the provider owns the exact native project entry.
+    let config: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("claude/.claude.json")).unwrap()).unwrap();
+    let entry = config["projects"][slashes(target.path())]
+        .as_object()
+        .unwrap();
+    println!(
+        "pinned Claude project fields: {:?}",
+        entry.keys().collect::<Vec<_>>()
+    );
     let before = settled(root);
     assert_end(&case);
     let url = case.mock.url();

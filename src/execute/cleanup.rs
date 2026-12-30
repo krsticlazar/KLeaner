@@ -16,20 +16,17 @@ pub(super) fn lock(data: &ProviderData) -> io::Result<StorageLock> {
     let mut dirs: Vec<_> = data
         .roots
         .iter()
-        .filter(|root| root.kind != RootKind::ClaudeTemp)
-        .filter_map(|root| root.ready())
+        .zip(&data.targets)
+        .filter(|(root, _)| root.kind != RootKind::ClaudeTemp)
+        .filter_map(|(_, target)| target.as_deref())
         .collect();
     let account = crate::claude::account_file(&data.roots).ok();
-    let markers = if let Some(home) = ready_root(&data.roots, RootKind::CodexHome) {
+    let markers = ready_root(&data.roots, RootKind::CodexHome).and_then(|home| {
         let dir = home.join("tui-thread-reference-capabilities");
-        match store::checked_directory(home, &dir) {
-            Ok(_) => Some(dir),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
-        }
-    } else {
-        None
-    };
+        store::checked_directory(home, &dir).ok().map(|_| dir)
+    });
+    // Ancillary locations can be unsafe for direct cleanup. Omit such a location
+    // from the lock set so unrelated native operations still proceed.
     for dir in [
         account.as_deref().and_then(Path::parent),
         markers.as_deref(),
@@ -37,13 +34,23 @@ pub(super) fn lock(data: &ProviderData) -> io::Result<StorageLock> {
     .into_iter()
     .flatten()
     {
-        match dir.symlink_metadata() {
-            Ok(_) => dirs.push(dir),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+        if store::checked_directory(dir, dir).is_ok() {
+            dirs.push(dir);
         }
     }
     StorageLock::acquire(&dirs)
+}
+
+/// A legacy storage path can lack our coordination primitives. Active contention
+/// from another KLeaner job is different because it can have a live guarded write.
+pub(super) fn coordinate(data: &ProviderData) -> Result<Option<StorageLock>, String> {
+    match lock(data) {
+        Ok(lock) => Ok(Some(lock)),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            Err("another KLeaner operation is using this storage".into())
+        }
+        Err(_) => Ok(None),
+    }
 }
 
 struct Source {
@@ -62,26 +69,19 @@ struct Before {
 pub(super) struct Prepared(Vec<Source>);
 
 impl Prepared {
-    pub(super) fn new(
-        operation: &Operation,
-        data: &ProviderData,
-        members: &[PlannedSession],
-    ) -> Self {
-        let paths = residue::paths(&data.roots, data.provider, members);
-        let mut sources: Vec<_> = paths
-            .into_iter()
-            .map(|(path, format)| {
-                let mut edits = operation.shared_changes.iter();
-                let reviewed = edits
-                    .find_map(|effect| match effect {
-                        SharedEffect::Cleanup(edit)
-                            if edit.path == path && edit.format == format =>
-                        {
-                            Some(edit.records.clone())
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or_default();
+    pub(super) fn new(operation: &Operation, members: &[PlannedSession]) -> Self {
+        let mut sources: Vec<_> = operation
+            .shared_changes
+            .iter()
+            .filter_map(|effect| {
+                let SharedEffect::Cleanup(edit) = effect else {
+                    return None;
+                };
+                Some(edit)
+            })
+            .map(|edit| {
+                let (path, format, reviewed) =
+                    (edit.path.clone(), edit.format, edit.records.clone());
                 let before = Before::read(&path, format, members).and_then(|before| {
                     let selected = residue::matching(before.rows.clone(), members);
                     if selected != reviewed {
@@ -109,46 +109,6 @@ impl Prepared {
         Self(sources)
     }
 
-    pub(super) fn preflight_codex(
-        &self,
-        attempted: &std::collections::HashSet<String>,
-    ) -> io::Result<()> {
-        for source in &self.0 {
-            let check = || {
-                let format = source.format;
-                if !matches!(
-                    format,
-                    Format::Turns | Format::Logs | Format::Jsonl(shared::Jsonl::CodexIndex)
-                ) {
-                    return Ok(());
-                }
-                let before = source
-                    .before
-                    .as_ref()
-                    .map_err(|e| io::Error::other(e.to_string()))?;
-                if let Format::Jsonl(kind) = format {
-                    let parent = source.path.parent().ok_or_else(shared::invalid)?;
-                    let rows = residue::optional(store::inspect(parent, &source.path, |f| {
-                        kind.records(f)
-                    }))?;
-                    if !residue::index_residue(&before.rows, &rows, |id| attempted.contains(id)) {
-                        return Err(io::Error::other(
-                            "the session index changed outside the completed commands",
-                        ));
-                    }
-                }
-                Ok(())
-            };
-            if let Err(error) = check() {
-                return Err(io::Error::other(format!(
-                    "{} could not be preflighted ({error})",
-                    source.path.display()
-                )));
-            }
-        }
-        Ok(())
-    }
-
     pub(super) fn finish(
         self,
         lock: &StorageLock,
@@ -163,7 +123,7 @@ impl Prepared {
         let mut results = Vec::new();
         for source in self.0 {
             let reviewed = residue::matching(source.reviewed.clone(), gone);
-            if orphan && reviewed.is_empty() {
+            if reviewed.is_empty() {
                 continue;
             }
             if orphan
@@ -180,10 +140,7 @@ impl Prepared {
             if let Err(error) =
                 source.finish(lock, provider, gone, native_purge, native_codex, &verify)
             {
-                results.push(EffectResult::Unverified(format!(
-                    "{}: {error}",
-                    path.display()
-                )));
+                results.push(EffectResult::Failed(format!("{}: {error}", path.display())));
             }
         }
         results
@@ -234,9 +191,10 @@ impl Source {
         let targets = residue::matching(current.rows.clone(), members);
         let expected = residue::matching(reviewed, members);
 
-        let survivor_order_matters = native_codex
-            && matches!(format, Format::Jsonl(shared::Jsonl::CodexIndex))
-            || native_purge && matches!(format, Format::Jsonl(_));
+        // Claude's native path filter also owns independently reviewed project prompts
+        // that do not have a current session ID. Only the index has an ID-only contract.
+        let survivor_order_matters =
+            native_codex && matches!(format, Format::Jsonl(shared::Jsonl::CodexIndex));
         if survivor_order_matters && !residue::index_residue(&before.rows, &current.rows, gone) {
             return Err(io::Error::other(
                 "the native command may have changed unreviewed lines; repair was refused",
@@ -407,7 +365,10 @@ pub(super) fn gone(
         own && !super::is_gone(path)
     });
     same_roots(plan, data).is_ok()
-        && data.notes.is_empty()
+        && data
+            .notes
+            .iter()
+            .all(|note| *note == crate::codex::INDEX_UNREADABLE)
         && data.blocked.is_empty()
         && data.running.is_empty()
         && !known

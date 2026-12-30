@@ -592,6 +592,12 @@ fn claude_executor_cleans_interactive_history_and_settings() {
     let config_before = fs::read_to_string(&config).unwrap();
     let mut expected: Value = serde_json::from_str(&config_before).unwrap();
     let key = target.to_str().unwrap();
+    let fields: Vec<_> = expected["projects"][key]
+        .as_object()
+        .unwrap()
+        .keys()
+        .collect();
+    println!("pinned interactive Claude project fields: {fields:?}");
     assert_eq!(expected["projects"][key]["lastSessionId"], session.id);
     expected["projects"][key]
         .as_object_mut()

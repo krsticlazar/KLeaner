@@ -224,7 +224,7 @@ fn executor_process() {
     } else if project.is_absolute() {
         Request::Purge {
             project,
-            dry_run: execute::dry_run(&program, &data, project, &folder, timeout, &processes),
+            dry_run: execute::dry_run(&program, &data, project, &folder, timeout),
         }
     } else {
         match request["archive"].as_bool() {

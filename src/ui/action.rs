@@ -851,14 +851,9 @@ fn prepare(world: &World, provider: Provider, request: &Request, cache: &mut Cac
         Request::Purge(project) => plan::Request::Purge {
             project,
             dry_run: match &program {
-                Ok(program) => execute::dry_run(
-                    program,
-                    &collect(),
-                    project,
-                    &world.folder,
-                    TIMEOUT,
-                    &world.processes,
-                ),
+                Ok(program) => {
+                    execute::dry_run(program, &collect(), project, &world.folder, TIMEOUT)
+                }
                 Err(error) => Err(format!("the program was not found: {error}")),
             },
         },

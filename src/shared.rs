@@ -234,13 +234,11 @@ pub(crate) fn config_bytes(input: &mut dyn Read) -> io::Result<String> {
     Ok(text)
 }
 
-pub(crate) struct Project<'a> {
+pub(crate) struct Project {
     pub key: String,
     pub last: Option<String>,
     #[cfg_attr(all(windows, not(test)), allow(dead_code))]
     span: Option<Range<usize>>,
-    fields: Fields<'a>,
-    pub fingerprint: Fingerprint,
 }
 
 fn skip_space(text: &str, at: usize) -> usize {
@@ -263,7 +261,7 @@ fn member_span(object: &str, previous: Option<usize>, end: usize) -> Range<usize
     }
 }
 
-pub(crate) fn projects(text: &str) -> io::Result<Vec<Project<'_>>> {
+pub(crate) fn projects(text: &str) -> io::Result<Vec<Project>> {
     let top = fields(text)?;
     for (_, raw) in &top.0 {
         unique_nested(raw, 0)?;
@@ -299,56 +297,9 @@ pub(crate) fn projects(text: &str) -> io::Result<Vec<Project<'_>>> {
                 }
                 previous = Some(end);
             }
-            Ok(Project {
-                key,
-                last,
-                span,
-                fields: entry_fields,
-                fingerprint: Sha256::digest(entry.as_bytes()).into(),
-            })
+            Ok(Project { key, last, span })
         })
         .collect()
-}
-
-impl Project<'_> {
-    /// Whole-entry removal is limited to the scalar usage/settings fields seen in the
-    /// tested provider and empty containers. Any unknown field protects the entry.
-    pub(crate) fn can_purge(&self) -> bool {
-        self.fields.0.iter().all(|(key, value)| {
-            let raw = value.get();
-            match key.as_str() {
-                "lastSessionId" => self.last.is_some(),
-                "hasTrustDialogAccepted"
-                | "hasCompletedProjectOnboarding"
-                | "hasClaudeMdExternalIncludesApproved"
-                | "hasClaudeMdExternalIncludesWarningShown"
-                | "hasUsedExamples" => matches!(raw, "true" | "false"),
-                "lastCost"
-                | "lastAPIDuration"
-                | "lastAPIDurationWithoutRetries"
-                | "lastToolDuration"
-                | "lastDuration"
-                | "lastLinesAdded"
-                | "lastLinesRemoved"
-                | "lastTotalInputTokens"
-                | "lastTotalOutputTokens"
-                | "lastTotalCacheCreationInputTokens"
-                | "lastTotalCacheReadInputTokens"
-                | "lastTotalWebSearchRequests"
-                | "lastFpsAverage"
-                | "lastFpsLow1Pct"
-                | "projectOnboardingSeenCount" => serde_json::from_str::<f64>(raw).is_ok(),
-                "allowedTools"
-                | "mcpContextUris"
-                | "enabledMcpjsonServers"
-                | "disabledMcpjsonServers" => {
-                    serde_json::from_str::<Vec<&RawValue>>(raw).is_ok_and(|v| v.is_empty())
-                }
-                "mcpServers" => fields(raw).is_ok_and(|f| f.0.is_empty()),
-                _ => false,
-            }
-        })
-    }
 }
 
 /// Rewrites only the exact key and scalar witnessed at preview. Other projects, or other
@@ -458,10 +409,5 @@ mod tests {
         assert!(projects(r#"{"projects":{},"projects":{}}"#).is_err());
         assert!(projects(r#"{"projects":{"/a":{"unknown":{"a":0,"a":1}}}}"#).is_err());
         assert!(projects(r#"{"projects":{"/a":{"lastSessionId":3}}}"#).is_err());
-        assert!(
-            !projects(r#"{"projects":{"/a":{"mcpServers":{"x":{"env":{"TOKEN":"fixture"}}}}}}"#)
-                .unwrap()[0]
-                .can_purge()
-        );
     }
 }

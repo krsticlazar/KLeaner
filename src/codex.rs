@@ -249,7 +249,7 @@ fn add_without_files(found: &mut Found) {
 fn read_rollouts(home: &Path, found: &mut Found, headers: &mut Memo<Header>) {
     let inventory = &mut found.inventory;
     let names = names(home).unwrap_or_else(|_| {
-        inventory.notes.push("session_index.jsonl cannot be read");
+        inventory.notes.push(INDEX_UNREADABLE);
         HashMap::new()
     });
     let mut files = Vec::new();
@@ -484,6 +484,8 @@ fn parse_header(line: &str) -> Option<Fields> {
 
 /// Every ID in `session_index.jsonl`, also without a session or a usable name. Codex only appends
 /// to this file, so the last usable name of a session wins.
+pub(crate) const INDEX_UNREADABLE: &str = "session_index.jsonl cannot be read";
+
 pub fn names(home: &Path) -> io::Result<HashMap<String, Option<String>>> {
     let mut names = HashMap::<_, Option<String>>::new();
     let file = match store::open(home, &home.join("session_index.jsonl")) {
@@ -759,13 +761,19 @@ fn database_files(roots: &[Root]) -> Result<Vec<(&PathBuf, PathBuf)>, String> {
 }
 
 /// Every row with one of the IDs in any column, in all databases. Each file is read once.
-pub fn rows(roots: &[Root], ids: &[&str]) -> Result<Vec<Database>, String> {
+pub fn rows(
+    roots: &[Root],
+    ids: &[&str],
+    include: impl Fn(&Path) -> bool,
+) -> Result<Vec<Database>, String> {
     let files = database_files(roots)?.into_iter();
-    let databases = files.map(|(folder, path)| {
-        let rows = read_database(folder, &path, |transaction| count(transaction, ids))
-            .map_err(|(_, detail)| unreadable(&path, &detail));
-        Database { path, rows }
-    });
+    let databases = files
+        .filter(|(_, path)| include(path))
+        .map(|(folder, path)| {
+            let rows = read_database(folder, &path, |transaction| count(transaction, ids))
+                .map_err(|(_, detail)| unreadable(&path, &detail));
+            Database { path, rows }
+        });
     Ok(databases.collect())
 }
 
@@ -1729,7 +1737,7 @@ mod tests {
                 ))
                 .unwrap();
             drop(connection);
-            let found = rows(&codex_roots(temp.path(), &[&folder]), &[A]).unwrap();
+            let found = rows(&codex_roots(temp.path(), &[&folder]), &[A], |_| true).unwrap();
             let found = found[0].rows.as_ref().unwrap();
             assert_eq!(found.len(), 1, "{encoding}");
             assert_eq!((found[0].id.as_str(), found[0].count), (A, 1));

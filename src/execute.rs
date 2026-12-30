@@ -206,7 +206,10 @@ pub fn execute(plan: ConfirmedPlan, access: &Access, cache: Cache) -> Vec<ItemRe
         .flat_map(|project| &project.sessions)
         .map(|session| session.id.as_str())
         .collect();
-    let unseen = data.notes.iter().find(|note| !plan.notes.contains(note));
+    let unseen = data
+        .notes
+        .iter()
+        .find(|note| **note != codex::INDEX_UNREADABLE && !plan.notes.contains(note));
     // In another place, a session that is not listed proves nothing.
     let certain = unseen.is_none() && same_roots(&plan, &data).is_ok();
     for (result, operation) in results.iter_mut().zip(&plan.operations) {
@@ -295,12 +298,10 @@ pub fn dry_run(
     project: &Path,
     folder: &Path,
     timeout: Duration,
-    processes: &dyn Fn() -> Processes,
 ) -> Result<DryRun, String> {
     #[cfg(target_os = "linux")]
-    let _storage =
-        cleanup::lock(data).map_err(|error| format!("cannot lock shared storage: {error}"))?;
-    dry_run_locked(program, data, project, folder, timeout, processes)
+    let _storage = cleanup::coordinate(data)?;
+    dry_run_locked(program, data, project, folder, timeout)
 }
 
 fn dry_run_locked(
@@ -309,36 +310,13 @@ fn dry_run_locked(
     project: &Path,
     folder: &Path,
     timeout: Duration,
-    processes: &dyn Fn() -> Processes,
 ) -> Result<DryRun, String> {
-    if let Err(reason) = &data.entries {
-        return Err(format!("no dry run was made: {reason}"));
-    }
-    if !data.running.is_empty() || !data.blocked.is_empty() || !data.notes.is_empty() {
-        return Err("no dry run was made because Claude Code or its storage could not be verified as closed".into());
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let shared = linux::shared_paths(&data.roots)?;
-        linux::closed(processes(), &[], None, &shared)?;
-    }
-    #[cfg(windows)]
-    if let Some(reason) = processes().claude_running() {
-        return Err(reason.into());
-    }
-    let path = purge_path(project);
-    let own: Vec<_> = data
+    let known = data
         .projects
         .iter()
-        .filter(|p| p.path.as_deref().is_some_and(|p| key(p) == key(project)))
-        .flat_map(|p| &p.sessions)
-        .map(|s| s.id.as_str())
-        .collect();
-    let review = residue::purge(&data.roots, &path, &own)?;
-    if program.version != Some(plan::Version(2, 1, 358))
-        && (!review.prompts.is_empty() || !review.projects.is_empty())
-    {
-        return Err("purging shared records has been checked only with Claude Code 2.1.358".into());
+        .any(|p| p.path.as_deref().is_some_and(|p| key(p) == key(project)));
+    if !known && let Err(reason) = &data.entries {
+        return Err(format!("no dry run was made: {reason}"));
     }
     parse_dry_run(&run_dry_run(program, project, folder, timeout)?)
 }
@@ -565,7 +543,7 @@ impl Executor<'_> {
                 role: plan::Role::Session,
                 size: 0,
             }];
-            let leftovers = cleanup::Prepared::new(operation, &data, &members).finish(
+            let leftovers = cleanup::Prepared::new(operation, &members).finish(
                 &lock,
                 data.provider,
                 operation,
@@ -727,19 +705,15 @@ impl Executor<'_> {
                             Ok(found) => {
                                 #[cfg(target_os = "linux")]
                                 {
-                                    match cleanup::lock(&data) {
-                                        Ok(lock) => storage = Some(lock),
-                                        Err(error) => {
-                                            return Done::untouched(
-                                                Status::Skipped,
-                                                format!("cannot lock Codex storage: {error}"),
-                                            );
+                                    storage = match cleanup::coordinate(&data) {
+                                        Ok(lock) => lock,
+                                        Err(reason) => {
+                                            return Done::untouched(Status::Skipped, reason);
                                         }
-                                    }
+                                    };
                                     if residue::tested(data.provider, program.version) {
                                         cleanup = Some(cleanup::Prepared::new(
                                             operation,
-                                            &data,
                                             &operation.sessions,
                                         ));
                                     }
@@ -769,16 +743,6 @@ impl Executor<'_> {
                     return Done::untouched(Status::Skipped, reason);
                 }
                 failure = Some((Status::Failed, reason));
-                break;
-            }
-            #[cfg(target_os = "linux")]
-            if let Some(cleanup) = &cleanup
-                && let Err(error) = cleanup.preflight_codex(&attempted)
-            {
-                if at == 0 {
-                    return Done::untouched(Status::Skipped, error.to_string());
-                }
-                failure = Some((Status::Skipped, error.to_string()));
                 break;
             }
             let output = run::run(
@@ -840,13 +804,14 @@ impl Executor<'_> {
         let mut done = verify_codex(operation, &before, &rows, after, &reported, failure);
         #[cfg(target_os = "linux")]
         if repaired {
+            left.extend(remaining_shared(&before, operation, true));
             add_cleanup(&mut done, left);
         } else if done.status == Status::Deleted {
-            add_cleanup(&mut done, remaining_shared(&before, operation));
+            add_cleanup(&mut done, remaining_shared(&before, operation, false));
         }
         #[cfg(windows)]
         if done.status == Status::Deleted {
-            add_cleanup(&mut done, remaining_shared(&before, operation));
+            add_cleanup(&mut done, remaining_shared(&before, operation, false));
         }
         #[cfg(target_os = "linux")]
         if let Some(member) = unattempted_gone {
@@ -910,19 +875,9 @@ impl Executor<'_> {
             Err(reason) => return Done::untouched(Status::Skipped, reason),
         };
         #[cfg(target_os = "linux")]
-        let _storage = {
-            // Native archive changes the same Codex storage as deletion. A second
-            // KLeaner window must not start it during a guarded edit.
-            let roots: Vec<_> = before.roots.iter().filter_map(Root::ready).collect();
-            match mutation::StorageLock::acquire(&roots) {
-                Ok(lock) => lock,
-                Err(error) => {
-                    return Done::untouched(
-                        Status::Skipped,
-                        format!("cannot lock Codex storage: {error}"),
-                    );
-                }
-            }
+        let _storage = match cleanup::coordinate(&before) {
+            Ok(lock) => lock,
+            Err(reason) => return Done::untouched(Status::Skipped, reason),
         };
         let access = self.access;
         #[cfg(target_os = "linux")]
@@ -949,18 +904,13 @@ impl Executor<'_> {
             Err(reason) => return Done::untouched(Status::Skipped, reason),
         };
         #[cfg(target_os = "linux")]
-        let storage = match cleanup::lock(&before) {
+        let storage = match cleanup::coordinate(&before) {
             Ok(lock) => lock,
-            Err(error) => {
-                return Done::untouched(
-                    Status::Skipped,
-                    format!("cannot lock Claude Code storage: {error}"),
-                );
-            }
+            Err(reason) => return Done::untouched(Status::Skipped, reason),
         };
         #[cfg(target_os = "linux")]
         let prepared = residue::tested(before.provider, program.version)
-            .then(|| cleanup::Prepared::new(operation, &before, &operation.sessions));
+            .then(|| cleanup::Prepared::new(operation, &operation.sessions));
         #[cfg(windows)]
         let _ = program;
         let failure = remove(&operation.files, &operation.folders, self.access.processes)
@@ -974,14 +924,14 @@ impl Executor<'_> {
             judge(gone, total, failure, left, lost(operation, &before)),
         );
         #[cfg(target_os = "linux")]
-        if let Some(prepared) = prepared {
+        if let (Some(prepared), Some(storage)) = (prepared, storage) {
             self.finish_claude(operation, &before, &mut done, &storage, prepared);
         } else if done.status == Status::Deleted {
-            add_cleanup(&mut done, remaining_shared(&before, operation));
+            add_cleanup(&mut done, remaining_shared(&before, operation, false));
         }
         #[cfg(windows)]
         if done.status == Status::Deleted {
-            add_cleanup(&mut done, remaining_shared(&before, operation));
+            add_cleanup(&mut done, remaining_shared(&before, operation, false));
         }
         done
     }
@@ -1010,14 +960,13 @@ impl Executor<'_> {
             .cloned()
             .collect();
         if !gone.is_empty() {
-            add_cleanup(
-                done,
-                prepared.finish(storage, Provider::Claude, operation, &gone, || {
-                    self.verify_cleanup(operation, &gone)
-                }),
-            );
+            let mut results = prepared.finish(storage, Provider::Claude, operation, &gone, || {
+                self.verify_cleanup(operation, &gone)
+            });
+            results.extend(remaining_shared(before, operation, true));
+            add_cleanup(done, results);
         } else if done.status == Status::Deleted && !operation.sessions.is_empty() {
-            add_cleanup(done, remaining_shared(before, operation));
+            add_cleanup(done, remaining_shared(before, operation, false));
         }
     }
 
@@ -1042,24 +991,23 @@ impl Executor<'_> {
         // Reads the session files now, so that little time passes between the dry run and the purge.
         let data = self.collect();
         #[cfg(target_os = "linux")]
-        let storage = match cleanup::lock(&data) {
+        let storage = match cleanup::coordinate(&data) {
             Ok(lock) => lock,
-            Err(error) => return skipped(format!("cannot lock shared storage: {error}")),
+            Err(reason) => return skipped(reason),
         };
         let request = Request::Purge {
             project,
-            dry_run: dry_run_locked(
-                &program,
-                &data,
-                project,
-                access.folder,
-                access.timeout,
-                access.processes,
-            ),
+            dry_run: dry_run_locked(&program, &data, project, access.folder, access.timeout),
         };
         let before = match self.plan_again(&program, &request) {
             // Everything, also the notes of the dry run and the files of the memory.
-            Ok((data, fresh)) if fresh == *operation => data,
+            Ok((data, fresh))
+                if is_rest(operation, &fresh, 0)
+                    && fresh.memory == operation.memory
+                    && fresh.kept == operation.kept =>
+            {
+                data
+            }
             Ok((_, fresh)) if fresh.method != operation.method => {
                 return skipped("the dry run has changed since the preview".into());
             }
@@ -1077,10 +1025,7 @@ impl Executor<'_> {
         }
         #[cfg(target_os = "linux")]
         let prepared = residue::tested(before.provider, program.version)
-            .then(|| cleanup::Prepared::new(operation, &before, &operation.sessions));
-        if let Err(reason) = check_purge_shared(operation, &before, project) {
-            return skipped(reason);
-        }
+            .then(|| cleanup::Prepared::new(operation, &operation.sessions));
         let output = run::run(
             &program.path,
             &command[1..],
@@ -1108,12 +1053,20 @@ impl Executor<'_> {
         let mut done = judge(gone, total, failure, left, lost(operation, &before));
 
         #[cfg(target_os = "linux")]
-        if let Some(prepared) = prepared {
+        if let (Some(prepared), Some(storage)) = (prepared, storage) {
             self.finish_claude(operation, &before, &mut done, &storage, prepared);
+        } else if done.status == Status::Deleted && !operation.sessions.is_empty() {
+            add_cleanup(&mut done, remaining_shared(&before, operation, false));
+        }
+        #[cfg(windows)]
+        if done.status == Status::Deleted && !operation.sessions.is_empty() {
+            add_cleanup(&mut done, remaining_shared(&before, operation, false));
         }
 
         let again = |path| {
-            claude::entries(&before.roots).map_err(str::to_owned)?;
+            if before.entries.is_ok() {
+                claude::entries(&before.roots).map_err(str::to_owned)?;
+            }
             #[cfg(target_os = "linux")]
             linux::shared_paths(&before.roots)
                 .and_then(|shared| linux::closed((access.processes)(), &[], None, &shared))?;
@@ -1248,7 +1201,11 @@ fn codex_command_members(
 
 fn add_cleanup(done: &mut Done, leftovers: Vec<EffectResult>) {
     if !leftovers.is_empty() {
-        if done.status == Status::Deleted {
+        if done.status == Status::Deleted
+            && leftovers
+                .iter()
+                .any(|effect| matches!(effect, EffectResult::Failed(_)))
+        {
             done.status = Status::Partial;
             add_reason(
                 &mut done.reason,
@@ -1259,10 +1216,21 @@ fn add_cleanup(done: &mut Done, leftovers: Vec<EffectResult>) {
     }
 }
 
-fn remaining_shared(data: &ProviderData, operation: &Operation) -> Vec<EffectResult> {
+fn remaining_shared(
+    data: &ProviderData,
+    operation: &Operation,
+    unplanned_only: bool,
+) -> Vec<EffectResult> {
     residue::paths(&data.roots, data.provider, &operation.sessions)
         .into_iter()
         .filter_map(|(path, format)| {
+            let planned = operation.shared_changes.iter().any(|effect| {
+                matches!(effect,
+                SharedEffect::Cleanup(edit) if edit.path == path && edit.format == format)
+            });
+            if unplanned_only && planned {
+                return None;
+            }
             if cfg!(windows)
                 && matches!(format, residue::Format::Turns | residue::Format::Logs)
                 && is_gone(&path)
@@ -1271,61 +1239,28 @@ fn remaining_shared(data: &ProviderData, operation: &Operation) -> Vec<EffectRes
             }
             match residue::inspect(&path, format, &operation.sessions) {
                 Ok(rows) if rows.is_empty() => None,
-                Ok(rows) => Some(EffectResult::Kept(format!(
-                    "{} record(s) remain in {}",
-                    rows.len(),
-                    path.display()
-                ))),
-                Err(error) => Some(EffectResult::Unverified(format!(
-                    "{}: {error}",
-                    path.display()
-                ))),
+                Ok(rows) => {
+                    let detail = format!("{} record(s) remain in {}", rows.len(), path.display());
+                    Some(if planned {
+                        EffectResult::Failed(detail)
+                    } else {
+                        EffectResult::Kept(detail)
+                    })
+                }
+                Err(error) => {
+                    let detail = format!(
+                        "{} could not be checked for remaining data ({error})",
+                        path.display()
+                    );
+                    Some(if planned {
+                        EffectResult::Failed(detail)
+                    } else {
+                        EffectResult::Unverified(detail)
+                    })
+                }
             }
         })
         .collect()
-}
-
-fn check_purge_shared(
-    operation: &Operation,
-    data: &ProviderData,
-    project: &Path,
-) -> Result<(), String> {
-    let ids: Vec<_> = operation
-        .sessions
-        .iter()
-        .map(|member| member.id.as_str())
-        .collect();
-    let review = residue::purge(&data.roots, project, &ids)?;
-    let expected = operation
-        .shared_changes
-        .iter()
-        .find_map(|effect| match effect {
-            SharedEffect::ClaudePromptFilter { fingerprints, .. } => Some(fingerprints.as_slice()),
-            _ => None,
-        })
-        .unwrap_or_default();
-    let entries = operation
-        .shared_changes
-        .iter()
-        .filter_map(|effect| match effect {
-            SharedEffect::ClaudeProjectSettings { entry, fingerprint } => Some((
-                entry.strip_prefix("projects[\"")?.strip_suffix("\"]")?,
-                *fingerprint,
-            )),
-            _ => None,
-        });
-    let mut entries: Vec<_> = entries.collect();
-    entries.sort_unstable();
-    let mut actual: Vec<_> = review
-        .projects
-        .iter()
-        .map(|(key, hash)| (key.as_str(), *hash))
-        .collect();
-    actual.sort_unstable();
-    if review.prompts != expected || actual != entries {
-        return Err("the reviewed shared records changed before the purge".into());
-    }
-    Ok(())
 }
 
 /// The settings entry and the prompts that a later dry run still lists.
@@ -1709,7 +1644,11 @@ struct Found {
 fn scan(operations: &[&Operation], roots: &[Root]) -> Result<Vec<Found>, String> {
     let sessions = operations.iter().flat_map(|operation| &operation.sessions);
     let ids: Vec<_> = sessions.map(|session| session.id.as_str()).collect();
-    let databases = codex::rows(roots, &ids)?;
+    let databases = codex::rows(
+        roots,
+        &ids,
+        |path| !matches!(known_database(path), Some(("turn_metadata" | "logs", version, tested, _)) if version == tested),
+    )?;
     let found = operations.iter().map(|o| found(o, &databases));
     found.collect()
 }
@@ -1726,10 +1665,6 @@ fn found(operation: &Operation, databases: &[codex::Database]) -> Result<Found, 
             }
             Err(reason) => return Err(reason.clone()),
         };
-        if matches!(known_database(&database.path), Some(("turn_metadata" | "logs", version, tested, _)) if version == tested)
-        {
-            continue;
-        }
         let kind = known_database(&database.path).map(|(kind, ..)| kind);
         let steady = matches!(kind, Some("state" | "thread_history" | "goals" | "queue"));
         let own = |row: &&codex::Rows| operation.sessions.iter().any(|s| s.id == row.id);
@@ -2060,14 +1995,7 @@ fn main() {
             let project = self.fixture.path("my app");
             let folder = self.fixture.path("bin");
             let [_, data] = self.fixture.collect();
-            dry_run(
-                &self.program(),
-                &data,
-                &project,
-                &folder,
-                self.timeout,
-                &none,
-            )
+            dry_run(&self.program(), &data, &project, &folder, self.timeout)
         }
 
         fn purge(&self, dry_run: Result<DryRun, String>) -> Plan {
@@ -2389,12 +2317,8 @@ fn main() {
         write(&index, &(row(A) + &row(B)));
         lab.deletes(A, &[A], &[A]);
         let results = lab.delete(&[A]);
-        let expected = if cfg!(target_os = "linux") {
-            Skipped
-        } else {
-            Partial
-        };
-        assert_eq!(statuses(&results), [expected], "{results:?}");
+        assert_eq!(statuses(&results), [Deleted], "{results:?}");
+        assert_eq!(lab.log(), [A]);
         assert_eq!(fs::read_to_string(&index).unwrap(), row(A) + &row(B));
         assert!(
             results[0].reason.contains("unrecognized")
@@ -2415,13 +2339,73 @@ fn main() {
         let rename = format!("rename|{}|{}\n", folder.display(), index.display());
         fs::write(&script, text + &rename).unwrap();
         let results = lab.delete(&[A]);
-        assert_eq!(statuses(&results), [Partial], "{results:?}");
-        assert_reason(&results[0], "shared data");
+        assert_eq!(statuses(&results), [Deleted], "{results:?}");
         assert_eq!(results[0].leftovers.len(), 1, "{results:?}");
         assert!(
             results[0].leftovers[0]
                 .to_string()
                 .contains("session_index.jsonl")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linked_and_group_writable_homes_allow_legacy_operations() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        for linked in [false, true] {
+            let prepare = |lab: &Lab, home: PathBuf| {
+                if linked {
+                    let target = lab.fixture.path("physical storage");
+                    fs::rename(&home, &target).unwrap();
+                    symlink(target, home).unwrap();
+                } else {
+                    fs::set_permissions(home, fs::Permissions::from_mode(0o775)).unwrap();
+                }
+            };
+            let lab = Lab::codex(&[A]);
+            prepare(&lab, lab.fixture.path("codex č 東"));
+            lab.deletes(A, &[A], &[A]);
+            assert_eq!(statuses(&lab.delete(&[A])), [Deleted]);
+            let lab = Lab::codex(&[A]);
+            prepare(&lab, lab.fixture.path("codex č 東"));
+            moves(&lab, A, true, true, true);
+            assert_eq!(
+                statuses(&lab.execute(&lab.plan(Request::Archive(&ids(&[A]))))),
+                [Archived]
+            );
+
+            let lab = claude();
+            prepare(&lab, lab.fixture.home(""));
+            assert_eq!(statuses(&lab.delete(&[A])), [Deleted]);
+            let lab = purge_lab();
+            prepare(&lab, lab.fixture.home(""));
+            nothing_after(&lab);
+            assert_eq!(statuses(&lab.execute(&lab.purge(lab.dry_run()))), [Deleted]);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn optional_codex_storage_never_blocks_the_native_command() {
+        use std::os::unix::fs::PermissionsExt;
+        let lab = Lab::codex(&[A]);
+        let index = lab.fixture.path("codex č 東/session_index.jsonl");
+        let row =
+            serde_json::json!({"id":A,"thread_name":"test","updated_at":"2026-12-30"}).to_string();
+        write(&index, &row);
+        fs::set_permissions(&index, fs::Permissions::from_mode(0o664)).unwrap();
+        let database = lab.fixture.path("databases/turn_metadata_1.sqlite");
+        change(&database, "CREATE TABLE extra (x TEXT)");
+        lab.deletes(A, &[A], &[A]);
+        let results = lab.delete(&[A]);
+        assert_eq!(statuses(&results), [Deleted], "{results:?}");
+        assert_eq!(lab.log(), [A]);
+        assert_eq!(fs::read_to_string(&index).unwrap(), row);
+        assert!(
+            results[0]
+                .leftovers
+                .iter()
+                .any(|left| left.to_string().contains("turn_metadata_1.sqlite"))
         );
     }
 
@@ -3276,6 +3260,12 @@ fn main() {
     /// `claude_project` with a program that purges it.
     pub fn purge_lab() -> Lab {
         let lab = claude();
+        let project = lab.fixture.path("my app");
+        let entry = project
+            .to_str()
+            .unwrap()
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        lab.fixture.settings(&[&entry]);
         write(&lab.fixture.path("bin/settings"), r#"{"projects": {}}"#);
         let text = lab.fixture.dry_run(" and memory/", &[], "");
         write(&lab.fixture.path("bin/plan"), &text);
